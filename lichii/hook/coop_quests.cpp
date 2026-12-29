@@ -6,6 +6,8 @@
 #include <string_view>
 #include <utility>
 
+#include "coop_shop_sale.h"
+
 #ifdef LICHII_COOP
 #include "common/logging.h"
 #endif
@@ -91,9 +93,16 @@ namespace {
 // first player into the boss room put that step in every game's GameData (CoopQuest kept it from the live manager,
 // kHeld, but not from GameData), the host's autosave kept it, and the next load gave the manager a fight with our
 // Link outside its room: GameSafetyMgr asked for OutOfNoEscapeArea ("Cannot exit right now.") and warped Link into
-// the boss room at every continue. SageOfForest Step06 / Step06_1_1 stay shared: their setting
-// (SageOfForest_Step06) has IsCheckSafetyArea false, no box. Saves that already hold such a step: OutOfFight and
-// CoopBossBeaten::SavedFightStep (mended at our own save load, coop_hook.cpp).
+// the boss room at every continue. SageOfForest Step06 stays shared: its setting
+// (SageOfForest_Step06) has IsCheckSafetyArea false, no box, and it is no IsMiniGame step.
+//
+// A256 (saving refused for good): at an IsMiniGame step GameSafetyMgr refuses every save, unless the step's setting
+// allows it (the after-boss steps' Common_DisableWarp does: they stay shared). The four on the way to a boss or a song
+// are own too: Get_StoneOfForest GoToBossRoom (Gohma's door trap sets it), SageOfForest Step06_1_1 and Step07 and
+// SubEvent_GetStormSong step04 (their rooms set them as Link comes in). Shared, another player's save took the step and that
+// game could not save after the next load. Each game sets them itself from the step below. They are no fight (no_save): a
+// game at one still takes a shared step past it. Saves that already hold such a step: OutOfFight and
+// CoopBossBeaten::SavedFightStep (mended at our own save load, with or without a session, coop_saved_fights.h).
 //
 // Also writing quest Enums: CoopQuest (coop_quest.cpp, time-story, issue 173)
 // raises DoorOfTime from our Goto_HyruleCastle; both only raise.
@@ -129,7 +138,8 @@ const std::vector<Quest>& Table() {
         {0x7a5b9537u, "SubEvent_GetStormSong",
          {"NotReady", "Ready", "ReadyForGetStormSong", "step02", "step03", "BeforeBossRoom", "step04",
           "step05", "Complete"},
-         0, false, {"BeforeBossRoom"}},  // row 1949: its own NoEscape box (SubEvent_GetStormSong_BeforeBossRoom)
+         // row 1949: BeforeBossRoom, its own NoEscape box (SubEvent_GetStormSong_BeforeBossRoom); A256: step04
+         0, false, {"BeforeBossRoom", "step04"}, {"step04"}},
         {0x7a91dbd5u, "SageOfShadow",
          {"NotReady", "Ready", "GoToDungeon", "GotGlassTruth", "GetGlassTruth", "MeetBoss", "BattleOnShip",
           "BeforeBossRoom", "DefeatBoss", "GoToWarpPoint", "Complete"},
@@ -137,7 +147,7 @@ const std::vector<Quest>& Table() {
         {0x7d776b61u, "Get_StoneOfForest",
          {"NotReady", "Ready", "GoInside", "MeetBoss", "GoToBossRoom", "DefeatBoss", "GoToWarpPoint",
           "Complete"},
-         0, false, {"DefeatBoss"}},  // row 1949: Queen Gohma's fight
+         0, false, {"GoToBossRoom", "DefeatBoss"}, {"GoToBossRoom"}},  // A256: shut in with her; row 1949: Queen Gohma's fight
         {0x92431c55u, "Get_Epona",
          {"NotReady", "Ready", "GuideToLonLonRanch", "GuideToLonLonRanchAdult", "ReadyForGetEponaSong",
           "AfterGetEponaSong", "ReadyForGambleRace", "AfterTalkMalon", "GambleRacePlaying",
@@ -149,7 +159,7 @@ const std::vector<Quest>& Table() {
         {0xa9632ccau, "SageOfForest",
          {"NotReady", "Ready", "Step01", "Step02", "Step03", "Step04", "Step05", "Step06", "Step06_1_0",
           "Step06_1_1", "Step06_1_2", "Step06_2", "Step07", "Step08", "Step09", "Complete"},
-         0, false, {"Step08"}},  // row 1949: Phantom Ganon's fight
+         0, false, {"Step06_1_1", "Step07", "Step08"}, {"Step06_1_1", "Step07"}},  // A256: the first two; row 1949: Phantom Ganon's fight
         {0xdb89c1a9u, "Goto_HyruleCastle",
          {"NotReady", "Ready", "Step01", "Step02", "Step02_01", "Step03", "Step03_01", "Step03_02",
           "Step04", "Complete"},
@@ -161,6 +171,42 @@ const std::vector<Quest>& Table() {
          0, false, {"DefeatBoss"}},  // row 1949: Volvagia's fight
     };
     return kQuests;
+}
+
+// Read from the romfs flows and OOTRR v0.9.1 (flow_locations.json, story_skip.rs patch_sun_give):
+// - GatheringTokenGold: the cursed father pays the 100 tokens' item, is healed (Reward100) and sets Complete; the
+//   healed father, asked while it is not Complete, plays the healing again without him. CoopShopSale::kSeedGifts'
+//   two Bools of the house land after it.
+// - SubEvent_FindRichard event 8: IsCompleted pays rupees, else the seed's item, then Complete.
+// - SubEvent_GetFireArrow: the seed's sun scene sets Step03, pays, then Complete; the scene's asker (Lake Hylia's
+//   logic) runs only before Step03.
+const std::vector<Quest>& SeedTable() {
+    static const std::vector<Quest> kQuests = {
+        {0x110f26e4u, "SubEvent_GetFireArrow", {"NotReady", "Ready", "Step01", "Step02", "Step03", "Complete"},
+         0, true},
+        {kTokenQuest, "GatheringTokenGold", {"NotReady", "Ready", "CollectToken", "Finish", "Complete"}, 0, true},
+        {0x93e84ee3u, "SubEvent_FindRichard", {"NotReady", "Ready", "Step01", "Complete"}, 0, true},
+    };
+    return kQuests;
+}
+
+const Quest* FindIn(const std::vector<Quest>& t, std::uint32_t hash) {
+    const auto it = std::lower_bound(t.begin(), t.end(), hash,
+                                     [](const Quest& q, std::uint32_t h) { return q.hash < h; });
+    return it != t.end() && it->hash == hash ? &*it : nullptr;
+}
+
+std::size_t MergeTable(const std::vector<Quest>& t, std::optional<coop::host::SharedFlags>& shared) {
+    std::vector<coop::host::FlagKey> keys;
+    if (shared) {
+        keys = shared->keys();
+    }
+    const std::size_t before = shared ? shared->size() : 0;
+    for (const Quest& q : t) {
+        keys.push_back(coop::host::FlagKey(q.hash, std::uint16_t{0}));
+    }
+    shared = coop::host::SharedFlags(std::move(keys));  // sorts, drops repeats
+    return shared->size() - before;
 }
 
 bool EnvOff(const char* name) {
@@ -193,11 +239,17 @@ std::span<const Quest> Quests() {
     return Table();
 }
 
+std::span<const Quest> SeedQuests() {
+    return SeedTable();
+}
+
+bool IsSeedQuest(std::uint32_t hash) {
+    return FindIn(SeedTable(), hash) != nullptr;
+}
+
 const Quest* Find(std::uint32_t hash) {
-    const auto& t = Table();
-    const auto it = std::lower_bound(t.begin(), t.end(), hash,
-                                     [](const Quest& q, std::uint32_t h) { return q.hash < h; });
-    return it != t.end() && it->hash == hash ? &*it : nullptr;
+    const Quest* quest = FindIn(Table(), hash);
+    return quest != nullptr ? quest : FindIn(SeedTable(), hash);
 }
 
 std::optional<std::int32_t> Rank(const Quest& quest, std::uint32_t value) {
@@ -215,17 +267,115 @@ bool OwnStep(const Quest& quest, std::int32_t rank) {
     return std::any_of(quest.own.begin(), quest.own.end(), [&](const char* s) { return name == s; });
 }
 
+bool HeldInFight(const Quest& quest, std::int32_t rank) {
+    if (!OwnStep(quest, rank)) return false;
+    const std::string_view name = quest.steps[static_cast<std::size_t>(rank)];
+    return std::none_of(quest.no_save.begin(), quest.no_save.end(), [&](const char* s) { return name == s; });
+}
+
 std::int32_t Shown(const Quest& quest, std::int32_t rank) {
     while (rank > 0 && OwnStep(quest, rank)) --rank;
     return rank;
 }
 
 std::uint32_t OutOfFight(std::uint32_t quest_hash, std::uint32_t value) {
+    // fix-ganondorf-navi-line-0152: Defeat_Ganon is not shared (no row above), but Ganondorf's fight has a step too.
+    if (quest_hash == kDefeatGanon && value == kGanondorfFight) return kBeforeGanondorf;
     const Quest* quest = Find(quest_hash);
     if (quest == nullptr) return value;
     const auto rank = Rank(*quest, value);
     if (!rank || !OwnStep(*quest, *rank)) return value;
     return ValueAt(*quest, Shown(*quest, *rank)).value_or(value);
+}
+
+// RSDB Challenge (IsMiniGame / IsBossBattle arm a step, by its ReplaceGameSafetySetting or else the quest's own
+// setting), GameSafetySetting (NoEscapeRangeAreaName), the box itself from the scene's Banc (NoEscapeRangeAreaBox).
+// Not here, their setting checks no area: Dark Link's Step07_00, SageOfForest Step06 and Step06_1_1, and the steps under
+// Common_DisableWarp (after a boss: GoToWarpPoint, EscapeDungeon, Step14, SageOfWater Step08 and the like).
+// Defeat_Ganon's steps name no setting: its own events enter the section (EventEnterGameSafetySection, before the step).
+std::span<const FightBox> FightBoxes() {
+    static constexpr FightBox kBoxes[] = {
+        // Fights with no CoopBoss::Room: Big Octo, the way to Dead Hand and his fight, the ship, before Bongo Bongo.
+        {0x5bca02a6u, "Step12", "InsideJabuJabuBelly", -32.24f, 90.80f, -93.35f, 30.0f, 30.0f, 30.0f},
+        {0x7a5b9537u, "BeforeBossRoom", "BottomOfTheWell", -0.31f, 100.95f, -96.63f, 9.70f, 21.39f, 15.86f},
+        {0x7a5b9537u, "step04", "BottomOfTheWell", 0.0f, 96.17f, -103.92f, 24.57f, 11.63f, 23.01f},
+        {0x7a91dbd5u, "BattleOnShip", "ShadowTemple", 19.02f, 54.83f, -59.06f, 362.99f, 117.45f, 112.92f},
+        {0x7a91dbd5u, "BeforeBossRoom", "ShadowTemple", -138.51f, 24.17f, 31.59f, 28.96f, 72.60f, 23.66f},
+        // The boss rooms, from the first armed step on: a boss not made yet has no arrival spot (MayMoveIn).
+        // (the Deku Tree's lies a quarter turn round: its x and z sizes are swapped here)
+        {0x7d776b61u, "GoToBossRoom", "InsideTheDekuTree", 22.32f, 52.76f, 68.19f, 48.14f, 17.24f, 52.74f},
+        {0x7d776b61u, "DefeatBoss", "InsideTheDekuTree", 22.32f, 52.76f, 68.19f, 48.14f, 17.24f, 52.74f},
+        {0x1002b466u, "BossBattle", "DodongoCavern", 24.0f, 79.5f, -60.5f, 50.0f, 20.0f, 50.0f},
+        {0x5bca02a6u, "Step13_01", "InsideJabuJabuBelly", 41.78f, 108.72f, -112.64f, 44.0f, 20.0f, 47.0f},
+        {0xa9632ccau, "Step07", "ForestTemple", -0.17f, 78.21f, -59.37f, 37.59f, 42.06f, 43.51f},
+        {0xa9632ccau, "Step08", "ForestTemple", -0.17f, 78.21f, -59.37f, 37.59f, 42.06f, 43.51f},
+        // Volvagia: his room's logic sets the step as Link walks in, well before the asker that makes him.
+        {0xeea87aecu, "DefeatBoss", "FireTemple", -80.25f, 106.5f, 0.0f, 85.0f, 30.0f, 85.0f},
+        // Morpha: Step07_1_Safety is the step before her intro (NEXT2-306).
+        {0x560a64afu, "Step07_1_Safety", "WaterTemple", -4.5f, 133.23f, -91.23f, 56.99f, 39.16f, 55.12f},
+        {0x560a64afu, "Step07_2", "WaterTemple", -4.5f, 133.23f, -91.23f, 56.99f, 39.16f, 55.12f},
+        {0x7a91dbd5u, "DefeatBoss", "ShadowTemple", -139.01f, -40.79f, 28.42f, 196.86f, 111.29f, 187.89f},
+        // The Iron Knuckle (Step08) and the way on to Twinrova: one box with her fight.
+        {0x19189e9du, "Step08", "SpiritTemple", 1.05f, 160.72f, -135.59f, 86.04f, 55.70f, 124.47f},
+        {0x19189e9du, "Step09", "SpiritTemple", 1.05f, 160.72f, -135.59f, 86.04f, 55.70f, 124.47f},
+        {0x19189e9du, "Step09_01", "SpiritTemple", 1.05f, 160.72f, -135.59f, 86.04f, 55.70f, 124.47f},
+        // Ganondorf, and Ganon's two halves (Defeat_Ganon_InBattle, a quarter turn round: x and z sizes swapped here).
+        {kDefeatGanon, "Step05", "InsideGanonCastle", -0.64f, 177.24f, -22.76f, 45.0f, 44.78f, 47.05f},
+        {kDefeatGanon, "Step08", "FinalBattleField", -5.67f, 104.04f, 0.50f, 65.34f, 100.0f, 85.53f},
+        {kDefeatGanon, "Step09", "FinalBattleField", -5.67f, 104.04f, 0.50f, 65.34f, 100.0f, 85.53f},
+    };
+    return kBoxes;
+}
+
+namespace {
+
+// The quest manager's step of a box's quest. Defeat_Ganon is each game's own: no row in Quests().
+std::optional<std::uint32_t> LiveOf(std::uint32_t quest, const StepOf& live) {
+    if (!live) return std::nullopt;
+    if (quest == kDefeatGanon) return live(kDefeatGanonName);
+    const Quest* row = Find(quest);
+    return row != nullptr ? live(coop::host::flag_hash(row->name)) : std::nullopt;
+}
+
+} // namespace
+
+const FightBox* BoxAround(const StepOf& value, std::string_view scene, float x, float y, float z, const StepOf& live) {
+    for (const FightBox& box : FightBoxes()) {
+        if (box.scene != scene || !box.Inside(x, y, z)) continue;
+        const std::uint32_t step = coop::host::flag_hash(box.step);
+        if (value(box.quest) == step || LiveOf(box.quest, live) == step) {
+            return &box;
+        }
+    }
+    return nullptr;
+}
+
+std::string BoxReport(const StepOf& value, std::string_view scene, float x, float y, float z, const StepOf& live) {
+    std::string steps;
+    std::string in;
+    std::vector<std::uint32_t> seen;
+    for (const FightBox& box : FightBoxes()) {
+        if (box.scene != scene) continue;
+        if (box.Inside(x, y, z)) in += (in.empty() ? "" : ", ") + std::string(box.step);
+        const Quest* quest = Find(box.quest);
+        if ((quest == nullptr && box.quest != kDefeatGanon) || std::find(seen.begin(), seen.end(), box.quest) != seen.end()) continue;
+        seen.push_back(box.quest);
+        const auto name = [&](std::optional<std::uint32_t> v) -> std::string {
+            if (!v) return "not read";
+            if (quest == nullptr) {  // Defeat_Ganon: its fight steps by name
+                for (const FightBox& b : FightBoxes()) {
+                    if (b.quest == box.quest && coop::host::flag_hash(b.step) == *v) return b.step;
+                }
+                return "not in a fight";
+            }
+            const auto rank = Rank(*quest, *v);
+            return rank ? quest->steps[static_cast<std::size_t>(*rank)] : "unknown";
+        };
+        steps += (steps.empty() ? "" : "; ") + std::string(quest != nullptr ? quest->name : "Defeat_Ganon") + " saved " +
+                 name(value(box.quest)) + ", live " + name(LiveOf(box.quest, live));
+    }
+    if (steps.empty()) return steps;
+    return steps + (in.empty() ? "; in no box" : "; in the box of " + in);
 }
 
 std::optional<std::uint32_t> ValueAt(const Quest& quest, std::int32_t rank) {
@@ -236,19 +386,20 @@ std::optional<std::uint32_t> ValueAt(const Quest& quest, std::int32_t rank) {
 }
 
 std::size_t Merge(std::optional<coop::host::SharedFlags>& shared, bool on) {
-    if (!on) {
-        return 0;
+    return on ? MergeTable(Table(), shared) : 0;
+}
+
+std::size_t MergeSeedQuests(std::optional<coop::host::SharedFlags>& shared, bool on) {
+    return on ? MergeTable(SeedTable(), shared) : 0;
+}
+
+std::vector<std::uint32_t> SeedQuestsNotReady(const CoopQuest::ReadEnum& value) {
+    std::vector<std::uint32_t> out;
+    for (const Quest& quest : SeedTable()) {
+        const auto now = value(quest.hash);
+        if (!now || Rank(quest, *now) == 0) out.push_back(quest.hash);
     }
-    std::vector<coop::host::FlagKey> keys;
-    if (shared) {
-        keys = shared->keys();
-    }
-    const std::size_t before = shared ? shared->size() : 0;
-    for (const Quest& q : Table()) {
-        keys.push_back(coop::host::FlagKey(q.hash, std::uint16_t{0}));
-    }
-    shared = coop::host::SharedFlags(std::move(keys));  // sorts, drops repeats
-    return shared->size() - before;
+    return out;
 }
 
 bool On() {
@@ -257,18 +408,22 @@ bool On() {
 
 std::vector<CoopQuest::StepWant> LiveWants(const CoopQuest::ReadEnum& value) {
     std::vector<CoopQuest::StepWant> wants;
-    for (const Quest& quest : Table()) {
+    const auto add = [&](const Quest& quest) {
         const bool sent = std::any_of(CoopQuest::Quests().begin(), CoopQuest::Quests().end(),
                                       [&](const CoopQuest::Quest& q) { return q.hash == quest.hash && q.live != 0; });
-        if (sent) continue;
+        if (sent) return;
         const auto now = value(quest.hash);
         const auto rank = now ? Rank(quest, *now) : std::nullopt;
-        if (!rank || *rank < std::max<std::int32_t>(quest.floor, 2)) continue;
-        if (quest.complete_only && *rank != Last(quest)) continue;
-        if (OwnStep(quest, *rank)) continue;  // a fight step: the game's own, CoopQuest kHeld
+        if (!rank || *rank < std::max<std::int32_t>(quest.floor, 2)) return;
+        if (quest.complete_only && *rank != Last(quest)) return;
+        if (OwnStep(quest, *rank)) return;  // a fight step: the game's own, CoopQuest kHeld
         CoopQuest::StepWant w{coop::host::flag_hash(quest.name), *now, {}, quest.name};
         for (const char* step : quest.steps) w.steps.push_back(coop::host::flag_hash(step));
         wants.push_back(std::move(w));
+    };
+    for (const Quest& quest : Table()) add(quest);
+    if (CoopShopSale::PlaysSeed()) {
+        for (const Quest& quest : SeedTable()) add(quest);
     }
     return wants;
 }
@@ -320,7 +475,9 @@ constexpr std::uint32_t kRaceRunning = 0xa253721cu;
 // steps alone held the group's end for good: Dm_LonLon_0040 (Ingo beaten) joined in another player's
 // ranch left that game at AfterWonGambleRace with no race and no horse, so Complete never came. Unread
 // counts as running (held, tried again).
+// A seed's quest (SeedQuests) has no race: only one its game has not readied yet waits.
 bool Store::racing(const Quest& quest, std::optional<std::int32_t> now) const {
+    if (IsSeedQuest(quest.hash)) return now && *now == 0;
     if (!quest.complete_only || !now || *now == Last(quest) || *now < Last(quest) - 2) return false;
     if (!get_bool_) return true;
     return get_bool_(kRaceRunning).value_or(true);
@@ -374,7 +531,7 @@ bool Store::put(const Quest& quest, const coop::protocol::FlagEntry& entry, bool
         ++refused_;  // a fight step is never another game's (no build of ours sends one)
         return false;
     }
-    if (!exact && now && OwnStep(quest, *now) && *now < want) {
+    if (!exact && now && HeldInFight(quest, *now) && *now < want) {
         return false;  // in our own fight (or its blue warp): held, tried again once it moves on
     }
     if (!exact) {
@@ -407,16 +564,19 @@ bool Store::put(const Quest& quest, const coop::protocol::FlagEntry& entry, bool
 
 bool Store::write(const coop::protocol::FlagEntry& entry) {
     const Quest* quest = Plain(entry.key) ? Find(entry.key.hash) : nullptr;
+    ours_ = quest != nullptr;
     return quest != nullptr ? put(*quest, entry, false) : inner_.write(entry);
 }
 
 bool Store::write_exact(const coop::protocol::FlagEntry& entry) {
     const Quest* quest = Plain(entry.key) ? Find(entry.key.hash) : nullptr;
+    ours_ = quest != nullptr;
     return quest != nullptr ? put(*quest, entry, true) : inner_.write_exact(entry);
 }
 
 bool Store::write_load_back(const coop::protocol::FlagEntry& entry) {
     const Quest* quest = Plain(entry.key) ? Find(entry.key.hash) : nullptr;
+    ours_ = quest != nullptr;
     return quest != nullptr ? put(*quest, entry, true) : inner_.write_load_back(entry);
 }
 
@@ -429,7 +589,7 @@ bool Store::busy(coop::host::FlagKey key) {
     if (quest != nullptr && !quest->own.empty()) {
         const auto value = get_(quest->hash);
         const auto rank = value ? Rank(*quest, *value) : std::nullopt;
-        if (rank && OwnStep(*quest, *rank)) return true;  // in our own fight: held
+        if (rank && HeldInFight(*quest, *rank)) return true;  // in our own fight: held
     }
     return inner_.busy(key);
 }
@@ -517,6 +677,23 @@ const char* LatchText(StepLatch::Why why) {
         return "the title screen or a save load: the dungeon latch lets go";
     }
     return "";
+}
+
+std::string LostDogLine(const LostDogHere& here) {
+    const auto step = [](const std::optional<std::uint32_t>& value) -> std::string {
+        const Quest* quest = FindIn(SeedTable(), kLostDog);
+        if (!value || quest == nullptr) return "not read";
+        for (const char* name : quest->steps) {
+            if (coop::host::flag_hash(name) == *value) return name;
+        }
+        return "another step";
+    };
+    const std::string time = !here.clock_s ? "the time is not read"
+                             : *here.clock_s >= 18u * 3600u || *here.clock_s < 6u * 3600u ? "night"
+                                                                                         : "day";
+    return "Lost Dog in the Market (at night, once Zelda's Letter was shown to the Kakariko guard): letter " +
+           std::string(!here.letter_shown ? "not read" : *here.letter_shown ? "shown" : "not shown") + ", quest " +
+           step(here.saved) + " (live " + step(here.live) + "), " + time;
 }
 
 } // namespace CoopQuests

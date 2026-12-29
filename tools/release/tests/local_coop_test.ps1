@@ -461,7 +461,7 @@ try {
     Check ((Get-KitLocalFps $kit) -eq 0) 'local_fps: anything else is no cap'
 
     # --- Each game's variables ---
-    $env:LICHII_COOP_PAD = 'auto'; $env:LICHII_COOP_COLOR = 'red'
+    $env:LICHII_COOP_PAD = 'auto'; $env:LICHII_COOP_COLOR = 'red'; $env:LICHII_COOP_AIM_STICK = 'on,off,off,off'
     $script:KitLocalPlayer1Color = 'red'
     Set-KitLocalEnvironment 1 27561 'pw' 30
     Check ($env:OOT_COOP_LOCAL_HOST -eq '27561:pw' -and $env:LICHII_COOP_PAD -eq '1' -and $env:LICHII_COOP_KEYBOARD -eq 'focus') 'game 1: hosts, pad 1 and the keyboard'
@@ -470,6 +470,7 @@ try {
     Check (-not $env:HOS_FPS_MAX -and $env:HOS_FULLSCREEN -eq '0') 'game 1 with no local_fps: no cap of ours (the player''s own)'
     Set-KitLocalEnvironment 3 27561 'pw' 30
     Check (-not $env:OOT_COOP_LOCAL_HOST -and -not $env:LICHII_COOP_PAD -and -not $env:LICHII_COOP_KEYBOARD -and -not $env:LICHII_COOP_COLOR) 'game 3: no host, its controller and colour from its coop-player.ini (not player 1''s)'
+    Check (-not $env:LICHII_COOP_AIM_STICK) 'game 3: Aim with the left stick from its own coop-player.ini (not the game''s that started it)'
     Check ($env:HOS_WINDOW_NOACTIVATE -eq '1' -and -not $env:HOS_FPS_MAX) 'game 3: opens behind (its cap is in its own options file)'
     # (design-voice-linux P2: voice only in game 1; games 2..N start with LICHII_COOP_VOICE=off, game 1 as found)
     Check ($env:LICHII_COOP_VOICE -eq 'off') 'game 3: voice off for the run (game 1 has the microphone)'
@@ -1230,7 +1231,7 @@ try {
     Check ($said -match '(?m)^started=2,3\r?$' -and $said -notmatch 'working=') 'rows 557/562: Add-KitLocalCoop: the answer replaces the working line'
     $lcWork = Read-File (Join-Path $scripts 'local-coop.ps1')
     $v4Body = [regex]::Match($lcWork, 'function Add-KitLocalCoopV4[\s\S]*?\n}').Value
-    Check (([regex]::Matches($v4Body, 'Write-KitLocalWorking \$Result')).Count -eq 5 -and $v4Body.IndexOf('Write-KitLocalWorking') -lt $v4Body.LastIndexOf('WriteAllText($Result')) 'rows 557/562: Add-KitLocalCoopV4: a working line before game 1''s restart, each seat''s restart, profile, start and the placing, all before the answer'
+    Check (([regex]::Matches($v4Body, 'Write-KitLocalWorking \$Result')).Count -eq 6 -and $v4Body.IndexOf('Write-KitLocalWorking') -lt $v4Body.LastIndexOf('WriteAllText($Result')) 'rows 557/562: Add-KitLocalCoopV4: a working line before game 1''s restart, each seat''s restart, the wait for a closed game, profile, start and the placing, all before the answer'
     # (a restarted game 1 that closes during its wait: nothing more is started, the player is told)
     $global:told508 = @()
     $script:KitLocalNotify = { param($t) $global:told508 += $t }
@@ -1544,7 +1545,7 @@ try {
         Set-Item function:Write-KitLocalInstances { }
         Set-Item function:Get-KitLocalSeatShape { param($Profile, $GamePid) @{ State = $script:fV[[int]$GamePid - 1000] } }
         Set-Item function:Test-KitLocalReshape { param($Old, $New) if ($Old.State) { $Old.State } else { 'same' } }
-        Set-Item function:Restart-KitLocalHostV4 { $script:fDid += 1; @{ State = $script:fHost; Game = [pscustomobject]@{ Id = 2001; HasExited = $false }; Why = $(if ($script:fHost -ne 'restarted') { 'host why' } else { '' }); Since = (Get-Date) } }
+        Set-Item function:Restart-KitLocalHostV4 { $script:fDid += 1; @{ State = $script:fHost; Game = [pscustomobject]@{ Id = 2001; HasExited = $false }; Why = $(if ($script:fHost -ne 'restarted') { 'host why' } else { '' }); Since = (Get-Date); Again = $script:fAgain } }
         Set-Item function:Restart-KitLocalSeatV4 { param($Layout, $Player) $script:fDid += $Player; $s = if ($script:fSeat[$Player]) { $script:fSeat[$Player] } else { 'restarted' }; @{ State = $s; Game = $(if ($s -eq 'restarted') { [pscustomobject]@{ Id = 2000 + $Player; HasExited = $false } } else { $null }); Why = $(if ($s -ne 'restarted') { "seat $Player $s" } else { '' }) } }
         Set-Item function:Wait-KitV4LocalHost { $true }
         Set-Item function:Initialize-KitV4LocalProfile { param($Install, $P) Join-Path $Install.Home "p$P" }
@@ -1594,6 +1595,16 @@ try {
         Check ($o.Did -eq '2,3' -and $o.lost -eq '2' -and $o.restarted -eq '3' -and $o.Moved -eq '1') "R2 add: seat 2 lost: lost=2, seat 3 still restarted [$(& $show $o)]"
         $o = & $add 3 @(2) @{ 1 = 'restart'; 2 = 'same' } '1,2' -HostState 'lost'
         Check ($o.Did -eq '1' -and $o.lost -eq '1' -and $o.failed -eq '3' -and $o.Start -eq 0 -and $o.restarted -eq '') "R2 add: seat 1 lost: nothing else restarted or started [$(& $show $o)]"
+        # fix-local-coop-builder-held-0152: Longshot itself started game 1 again: alone before, it does not host the session;
+        # started by the kit before, its builder still has the session
+        $script:fAgain = $true
+        $o = & $add 3 @() @{ 1 = 'keep' } -Restart
+        Check ($o.Did -eq '1' -and $o.lost -eq '1' -and $o.failed -eq '2,3' -and $o.Start -eq 0 -and $o.problem -match 'without this session') "add: a lone game 1 Longshot started again itself: no other game started [$(& $show $o)] [$($o.problem)]"
+        $o = & $add 3 @(2) @{ 1 = 'restart'; 2 = 'same' } '1,2'
+        Check ($o.Did -eq '1,2' -and $o.restarted -eq '1,2' -and $o.started -eq '3') "add: a session's game 1 Longshot started again itself: the others follow [$(& $show $o)]"
+        $script:fAgain = $false
+        $o = & $add 3 @() @{ 1 = 'keep' } -Restart
+        Check ($o.restarted -eq '1' -and $o.started -eq '2,3') "add: a lone game 1 our restart started: the others start [$(& $show $o)]"
         $o = & $add 3 @(2) @{ 1 = 'restart'; 2 = 'restart' } -KeepHost -Restart
         Check ($o.restart -eq '2' -and $o.notrefit -eq '1' -and -not $o.Did) "R2 add: -KeepHost first press: restart=2, notrefit=1 [$(& $show $o)]"
         $o = & $add 3 @(2) @{ 1 = 'restart'; 2 = 'restart' } '1,2' -KeepHost -Restart

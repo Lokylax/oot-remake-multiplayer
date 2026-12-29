@@ -30,6 +30,8 @@ inline constexpr int kSwitchShare = 49;   // room-objects: another player's time
 inline constexpr int kBossRooms = 50;     // boss rooms (coop_boss_game.cpp)
 inline constexpr int kBossShots = 51;     // Twinrova hand-over: her bullets' wakes read (coop_boss_shots.h)
 inline constexpr int kBossShooter = 52;   // rows 222, 286: the owner's boss shots made on our copies (coop_boss_shooter_table.h); 51 is PR 335's
+inline constexpr int kBossAim = 53;       // A261: who our bosses and enemies go at (CoopBoss::AimFrame, coop_objects.cpp)
+inline constexpr int kHorseLives = 54;    // the others' horse copies' Life held alive (PublishHorseLives, coop_objects.cpp)
 inline constexpr int kEventResult = 58;   // row 98(2): our asker's result of another player's gimmick event (coop_hook.cpp)
 inline constexpr int kEyeSwitch = 59;     // deku-switches: before the live events' requester (coop_hook.cpp)
 inline constexpr int kLiveEvents = 60;    // live events' requester (coop_hook.cpp)
@@ -65,13 +67,33 @@ inline constexpr int kFormSwapCopies = 88;  // design-form-swap-effect-0143 phas
 inline constexpr int kEnemySound = 89;    // build-sync-net-lanes-0144 P3: the owners' enemy sounds on our copies (coop_enemy_sound.h)
 inline constexpr int kBossGuard = 90;     // design-boss-owner-model-0144 P2: boss copies held unhittable with their owner's (coop_boss_guard.h)
 inline constexpr int kBurnLook = 91;      // design-rogue-stun-burn-0145 B1: an enemy's own Chemical_Fire while Burning is on (coop_burn_look.h)
+inline constexpr int kTorchFlame = 92;    // sync-holes p6: another player's torch lit on ours (coop_torch_flame.h)
+inline constexpr int kObstacleEnd = 93;   // issue 177: a taken obstacle asked for its own end (coop_obstacle_end.h)
+inline constexpr int kGsItem = 94;        // a randomizer's Gold Skulltula item ended after its get event (coop_gs_item.h)
+inline constexpr int kBossLook = 95;      // fix-twinrova-beam: boss copies' bones turned where their owner's are (coop_boss_look.h)
+inline constexpr int kTimeBlock = 96;     // a loaded Song of Time sign switched as another player's (coop_time_block.h)
+inline constexpr int kRogueFx = 97;       // design-element-fx-0152 P2 (dev): the element band's effect sets (coop_rogue_fx.h)
+inline constexpr int kRoguePropFlame = 98;  // design-trial-six-merge-0153: a Trial run's own torches (coop_rogue_prop_game.h)
+inline constexpr int kRogueChestLid = 99;   // design-trial-spoils-chests-0153: the run's chest, its lid (coop_rogue_chest_lid.h)
+inline constexpr int kHeldBodies = 105;     // A289: a lifted player's bodies off every layer while held (coop_held_bodies.h)
+inline constexpr int kSwitchLook = 101;     // switch-look: another player's pressed switch looks pressed on ours (coop_switch_look.h)
+inline constexpr int kSavedFights = 100;   // A256: a save's quest steps put right with no session (coop_hook.cpp)
+inline constexpr int kBossFields = 106;     // fix-twinrova-field: the fields the owner's boss shots left (coop_boss_fields.h); 102 to 105 are other branches'
+inline constexpr int kArmCut = 102;         // NEXT2-215: Barinade's arm cut before we came (coop_arm_cut.h)
+inline constexpr int kPartItems = 103;      // NEXT2-342: which item of her holder each of Barinade's parts is (coop_arm_cut.h)
+inline constexpr int kShieldShooter = 107;  // twinrova-beam-both: the others' Mirror Shield beams (coop_shield_shots.h)
+inline constexpr int kTorchLook = 104;      // timed-torch-seen: another player's torch we may not hold, its flame shown (coop_torch_look.h)
 
-inline constexpr std::array kAll{kSpawn,     kShotReflect, kFairy,       kMover,     kDrops,   kGrass,        kTime,
-                                 kSwitchStand, kBrainState, kBossTable, kBossOrders, kLiftRide,    kDbnoBody,  kSwitchShare, kBossRooms, kBossShots, kBossShooter, kEventResult, kEyeSwitch,
+inline constexpr int kBossTail = 108;       // ganon-tail: his tail's lock-on point and his attack after an opening (coop_boss_tail_game.h)
+
+inline constexpr std::array kAll{kBossTail,  kSpawn,     kShotReflect, kFairy,       kMover,     kDrops,   kGrass,        kTime,
+                                 kSwitchStand, kBrainState, kBossTable, kBossOrders, kLiftRide,    kDbnoBody,  kSwitchShare, kBossRooms, kBossShots, kBossShooter, kShieldShooter, kBossAim, kHorseLives, kEventResult, kEyeSwitch,
                                  kLiveEvents, kTeleportEvent, kScrubs, kCounters, kStory,      kHorseCall, kOcarinaEquip, kPvpShield,
                                  kTestDress, kKeptShield, kLifeGauge, kEmote, kEnemyForms, kFormCopies, kPvpBlade,
                                  kHeldGravity, kLiftHeldStill, kPvpStun, kHookState, kFormScream, kHvProbe, kHvGame, kHvSpirit, kSwordEquip,
-                                 kRogueEffects, kFormSwapEffect, kFormSwapCopies, kEnemySound, kBossGuard, kBurnLook};
+                                 kRogueEffects, kFormSwapEffect, kFormSwapCopies, kEnemySound, kBossGuard, kBurnLook, kTorchFlame,
+                                 kObstacleEnd, kGsItem,   kBossLook, kRogueFx, kRoguePropFlame,
+                                 kRogueChestLid, kSavedFights, kSwitchLook, kTimeBlock, kArmCut, kPartItems, kBossFields, kTorchLook, kHeldBodies};
 
 constexpr bool Unique() {
     for (std::size_t i = 0; i < kAll.size(); ++i) {

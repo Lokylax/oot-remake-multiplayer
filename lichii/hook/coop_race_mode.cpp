@@ -11,6 +11,9 @@ namespace {
 std::atomic<bool> g_choice{false};
 std::atomic<bool> g_in_force{false};
 std::atomic<bool> g_told{false};
+std::atomic<bool> g_kept{false};       // the mode of the session the link lost (OnLeft), back on a reconnect (OnRejoined)
+std::atomic<bool> g_kept_told{false};
+std::atomic<std::uint32_t> g_epoch{0};
 }  // namespace
 
 void SetChoice(bool on) { g_choice.store(on); }
@@ -20,11 +23,25 @@ void OnWelcomed(bool hosting) {
     g_told.store(false);
     g_in_force.store(false);
     if (hosting) OnHosting();
+    g_epoch.fetch_add(1);   // (last: a reader that sees it moved reads this session's mode)
 }
 
 void OnHosting() {
     // A host after a migration keeps the mode its old host told it.
     if (!g_told.exchange(true)) g_in_force.store(g_choice.load());
+}
+
+// audit-solo-works-0152: the session is over (Leave, the host closed, the link lost): a game alone plays no race.
+// Kept until here, the mode stayed in force with no session and Trial of Courage's Start said "Not with Race on" solo.
+void OnLeft() {
+    g_kept.store(g_in_force.exchange(false));
+    g_kept_told.store(g_told.exchange(false));
+}
+
+void OnRejoined() {
+    g_in_force.store(g_kept.load());
+    g_told.store(g_kept_told.load());
+    g_epoch.fetch_add(1);   // (last, as OnWelcomed)
 }
 
 void OnHostSettings(const std::vector<coop::protocol::ModSetting>& settings) {
@@ -36,6 +53,10 @@ void OnHostSettings(const std::vector<coop::protocol::ModSetting>& settings) {
 
 // (design-rogue-core 4.6: never in force while a Trial of Courage run is on: one game mode at a time)
 bool InForce() { return g_in_force.load(std::memory_order_relaxed) && !CoopRogue::RunOn(); }
+
+bool Told() { return g_told.load(); }
+
+std::uint32_t Epoch() { return g_epoch.load(); }
 
 coop::protocol::ModSetting AsSetting() { return coop::protocol::race_setting(InForce()); }
 

@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "coop_rogue_arena.h"
 #include "coop_rogue_spawn.h"
 
 namespace rs = CoopRogueSpawn;
@@ -106,7 +107,7 @@ TEST_CASE("rogue spawn: PickSpot with every spot in a cone takes the farthest, n
 
 TEST_CASE("rogue spawn: learned points every 2.5 m, the newest 64, this scene only") {
     rs::Spots spots;
-    spots.Learn("A", {0, 0, 0});
+    spots.Learn("A", {0, 0, 0.1f});
     spots.Learn("A", {1, 0, 0});
     spots.Learn("A", {2.4f, 0, 0});
     CHECK(spots.Learned() == 1);
@@ -120,10 +121,46 @@ TEST_CASE("rogue spawn: learned points every 2.5 m, the newest 64, this scene on
     REQUIRE(c.size() == rs::kLearnedMost + 1);
     CHECK(c.front().at[0] == doctest::Approx(-1));  // the table first
     CHECK(c.back().at[0] == doctest::Approx(3.0f * 99));
-    spots.Learn("B", {0, 0, 0});
+    spots.Learn("B", {0, 0, 0.1f});
     CHECK(spots.Learned() == 1);
     spots.Reset();
     CHECK(spots.Learned() == 0);
+}
+
+TEST_CASE("rogue spawn: another scene's points are gone at its name, before anything is learned there") {
+    rs::Spots spots;
+    spots.Learn("KokiriForest_Child", {-46.1f, 118.4f, 15.3f});
+    spots.Scene("KokiriForest_Child");
+    CHECK(spots.Learned() == 1);
+    spots.Scene("BarinadeStage");
+    CHECK(spots.Learned() == 0);
+    CHECK(spots.Candidates().empty());
+}
+
+TEST_CASE("rogue spawn: a place that is no number of this world is no floor (fix-trial-powers-0152)") {
+    CoopRogueSpawn::Spots spots;
+    const Point wild{-0.6f, 2.47276541e20f, 0.0f};   // (the owner's shrine: "at -0.6 247276541096497250304.0 0.0")
+    spots.Learn("BarinadeStage", wild);
+    CHECK_FALSE(spots.Watch("BarinadeStage", 1, wild, 1000));
+    CHECK_FALSE(spots.Watch("BarinadeStage", 1, wild, 9000));
+    CHECK_FALSE(spots.Watch("BarinadeStage", 2, Point{std::nanf(""), 0.0f, 1.0f}, 1000));
+    CHECK_FALSE(spots.Watch("BarinadeStage", 2, Point{std::nanf(""), 0.0f, 1.0f}, 9000));
+    CHECK(spots.Learned() == 0);
+    spots.Learn("BarinadeStage", Point{42.4f, 102.0f, -98.1f});
+    CHECK(spots.Learned() == 1);
+}
+
+TEST_CASE("rogue spawn: a body that stands at 0 0 0 is not placed yet, and no floor is learned there") {
+    rs::Spots spots;
+    spots.Learn("BarinadeStage", {0, 0, 0});  // our Link while the arena loads
+    CHECK(spots.Learned() == 0);
+    spots.Learn("BarinadeStage", {42.41f, 102.01f, -98.14f});
+    CHECK(spots.Learned() == 1);
+    CHECK_FALSE(spots.Watch("BarinadeStage", 1, Point{0, 0, 0}, 1000));
+    CHECK_FALSE(spots.Watch("BarinadeStage", 1, Point{0, 0, 0}, 1500));
+    CHECK(spots.Learned() == 1);
+    CHECK_FALSE(spots.Watch("BarinadeStage", 1, Point{0, 0, 9}, 1600));  // placed: its steady time starts here
+    CHECK(spots.Watch("BarinadeStage", 1, Point{0, 0, 9}, 2000));
 }
 
 TEST_CASE("rogue spawn: the dev command") {
@@ -244,6 +281,102 @@ TEST_CASE("rogue spawn: never more than 32 live, an ask not bound in 4 s is give
     CHECK_FALSE(s.Ours(0x1000 + 1));
 }
 
+TEST_CASE("rogue spawn: the physics joints hold a wave of heavy kinds, a dead body counts until it is gone") {
+    const auto& like = Kind("LikeLike");
+    REQUIRE(CoopJoints::JointCost(like.actor) == 61);
+    const std::vector<Player> players{At(0, 0)};
+    const auto spots = Ring(15, 200);
+    const unsigned room = rs::JointRoom("HyruleField_Adult", {}, 0);  // the whole field's own enemies off
+    CHECK(room == CoopJoints::kJointBudget - 1445);
+    rs::Spawner s;
+    s.Add("HyruleField_Adult", like, 32, 0, std::nullopt);
+    s.Add("HyruleField_Adult", like, 16, 0, std::nullopt);
+    s.SetJointRoom(room);
+    std::map<std::uint64_t, std::uint64_t> live;
+    std::vector<std::uint64_t> actors;
+    const auto bind = [&](std::uint64_t t) {
+        for (const auto& m : s.All()) {
+            if (m.address == 0 && !m.gone) {
+                live[m.key] = 0x1000 + m.key;
+                actors.push_back(0x1000 + m.key);
+            }
+        }
+        s.Bind(live, t);
+    };
+    std::uint64_t t = 1000;
+    for (; t <= 20'000; t += 500) {
+        s.Pulse(t, spots, players, {});
+        bind(t);
+        s.Keep(actors, {}, t);
+    }
+    CHECK(s.Live(t) == room / 61);  // 17, not the 48 of the live cap
+    CHECK(s.Joints(t) == room / 61 * 61);
+    CHECK(s.Batches()[0].waiting + s.Batches()[1].waiting == 48 - room / 61);
+    // One dies: not live, its body still holds its joints, so nothing takes its place ...
+    const std::uint64_t dead = actors.front();
+    s.Keep(actors, {dead}, t);
+    CHECK(s.Live(t) == room / 61 - 1);
+    CHECK_FALSE(s.Ours(dead));
+    CHECK(s.Holding(dead));
+    CHECK(s.Pulse(t += 500, spots, players, {}) == 0);
+    // ... until the body is gone from the walk.
+    actors.erase(actors.begin());
+    s.Keep(actors, {}, t);
+    CHECK_FALSE(s.Holding(dead));
+    CHECK(s.Pulse(t += 500, spots, players, {}) == 1);
+    // A recycled one (ours, asleep far off) holds its joints until its delete is done too; the other players' bodies
+    // leave less room.
+    bind(t);
+    s.SetJointRoom(rs::JointRoom("HyruleField_Adult", {}, 10 * 61));
+    CHECK(s.Pulse(t += 500, spots, players, {}) == 0);
+    CHECK(rs::JointRoom("HyruleField_Adult", {}, 5000) == 0);
+}
+
+TEST_CASE("rogue spawn: no room left never stops a wave, and a dead one's memory used again counts once") {
+    const auto& like = Kind("LikeLike");
+    const std::vector<Player> players{At(0, 0)};
+    const auto spots = Ring(15, 200);
+    rs::Spawner s;
+    s.Add("BarinadeStage", like, 3, 0, std::nullopt);
+    s.SetJointRoom(0);  // (other bodies hold it all)
+    CHECK(s.Pulse(1000, spots, players, {}) == 1);  // one at a time, never none
+    s.Bind({{s.All()[0].key, 0x2000}}, 1100);
+    s.Keep({0x2000}, {}, 1100);
+    CHECK(s.Pulse(3000, spots, players, {}) == 0);
+    s.Keep({0x2000}, {0x2000}, 3100);  // dead, its body never leaves the walk
+    CHECK(s.Joints(3100) == 61);
+    CHECK(s.Pulse(5000, spots, players, {}) == 1);
+    s.Bind({{s.All()[0].key, 0x2000}, {s.All()[1].key, 0x2000}}, 5100);  // the next one stands in its memory
+    s.Keep({0x2000}, {}, 5100);
+    CHECK(s.Joints(5100) == 61);
+    CHECK(s.Live(5100) == 1);
+    CHECK(s.Holding(0x2000));
+}
+
+TEST_CASE("rogue spawn: a kind with no joints is never held by them, and the arenas leave a full wave its room") {
+    rs::Spawner s;
+    s.Add("Field", Kind("BabyDodongo"), 4, 0, std::nullopt);
+    s.SetJointRoom(0);
+    CHECK(s.Pulse(1000, Ring(15, 40), std::vector<Player>{At(0, 0)}, {}) == 4);
+    // The field's circle: only what stands within 130 m of it counts, so mixed waves come in as before.
+    const auto& row = CoopRogueArena::kRows[3];
+    rs::SpotRules circle;
+    circle.circle = true;
+    circle.centre_x = row.centre_x;
+    circle.centre_z = row.centre_z;
+    circle.r_m = row.r_m;
+    for (const auto scene : {row.scene_child, row.scene_adult}) {
+        CAPTURE(std::string(scene));
+        const unsigned room = rs::JointRoom(scene, circle, 0);
+        MESSAGE("room in the circle: ", room);
+        CHECK(room >= rs::kMostLiveField * 41);  // 48 Wolfos
+        CHECK(room < CoopJoints::kJointBudget);
+    }
+    for (std::size_t i = 0; i < 3; ++i) {  // the sealed rooms: 32 of the heaviest wave kind
+        CHECK(rs::JointRoom(CoopRogueArena::kRows[i].scene_adult, {}, 0) >= rs::Spawner::kMostLive * 61);
+    }
+}
+
 TEST_CASE("rogue spawn: clear deletes the bound live ones and forgets, Reset and another scene leave nothing") {
     rs::Spawner s;
     s.Add("Field", Kind("Wolfos"), 3, 0, std::nullopt);
@@ -341,6 +474,87 @@ TEST_CASE("rogue spawn: a run's entries (P1): asked by pulse, their bind, give-u
     CHECK(s.TakeRunEvents().empty());
 }
 
+TEST_CASE("fix-rogue-lost-kinds-0152: under the party's pause nothing is asked, a bound one not listed yet is not lost") {
+    using Ev = rs::Spawner::RunEvent;
+    const auto* dodongo = rw::FindKind("BabyDodongo");
+    REQUIRE(dodongo != nullptr);
+    const std::vector<Player> players{At(0, 0)};
+    const auto spots = Ring(15.0f, 16);
+    {
+        // Before: asked just before the hold, made by the game under it, not on the walk: 'lost' at once (the owner
+        // log's "create copy ... is actor ... recycle: ours left our walk alive ... copy deleted", 33 times).
+        rs::Spawner s;
+        s.AddRun("BarinadeStage", *dodongo, 21, 0);
+        s.AddRun("BarinadeStage", *dodongo, 22, 0);
+        CHECK(s.Pulse(0, spots, players, {}) == 2);
+        s.WorldHeld(true, 100);
+        CHECK(s.Held());
+        const std::map<std::uint64_t, std::uint64_t> live{{s.All()[0].key, 0xa0}, {s.All()[1].key, 0xb0}};
+        CHECK(s.Bind(live, 100).size() == 2);
+        s.TakeRunEvents();
+        s.Keep({}, {}, 200);  // (the held game lists neither)
+        CHECK(s.TakeRunEvents().empty());
+        CHECK(s.Unseen() == 2);
+        CHECK(s.Live(200) == 2);
+        // Nothing is asked under the hold, however long.
+        s.AddRun("BarinadeStage", *dodongo, 23, 200);
+        s.WorldHeld(true, 30'000);
+        CHECK(s.Pulse(30'000, spots, players, {}) == 0);
+        CHECK(s.All().size() == 2);
+        // One whose death was said under the hold is dead, never waiting.
+        s.Keep({}, {0xb0}, 30'000);
+        auto ev = s.TakeRunEvents();
+        REQUIRE(ev.size() == 1);
+        CHECK(ev[0] == Ev{Ev::Kind::died, 22, 0xb0});
+        // Let go: for kHeldGraceMs the first frames may still list it; then it is on the walk and stays ours.
+        s.WorldHeld(false, 30'100);
+        CHECK(s.Held());
+        s.Keep({}, {}, 30'100);
+        CHECK(s.TakeRunEvents().empty());
+        s.Keep({0xa0}, {}, 30'200);
+        CHECK(s.Unseen() == 0);
+        s.WorldHeld(false, 30'000 + rs::Spawner::kHeldGraceMs);
+        CHECK_FALSE(s.Held());
+        CHECK(s.Pulse(40'000, spots, players, {}) == 1);  // (the waiting third is asked again)
+        // Once seen, leaving the walk alive is 'lost' as before, held or not.
+        s.WorldHeld(true, 41'000);
+        s.Keep({}, {}, 41'000);
+        ev = s.TakeRunEvents();
+        REQUIRE(ev.size() == 1);
+        CHECK(ev[0] == Ev{Ev::Kind::lost, 21, 0xa0});
+    }
+    {
+        // Never listed after the hold and its grace: lost, as before (no entry waits for ever).
+        rs::Spawner s;
+        s.AddRun("BarinadeStage", *dodongo, 31, 0);
+        CHECK(s.Pulse(0, spots, players, {}) == 1);
+        s.WorldHeld(true, 100);
+        const std::map<std::uint64_t, std::uint64_t> live{{s.All()[0].key, 0xc0}};
+        CHECK(s.Bind(live, 100).size() == 1);
+        s.TakeRunEvents();
+        s.Keep({}, {}, 200);
+        CHECK(s.TakeRunEvents().empty());
+        s.WorldHeld(false, 100 + rs::Spawner::kHeldGraceMs);
+        s.Keep({}, {}, 100 + rs::Spawner::kHeldGraceMs);
+        const auto ev = s.TakeRunEvents();
+        REQUIRE(ev.size() == 1);
+        CHECK(ev[0] == Ev{Ev::Kind::lost, 31, 0xc0});
+    }
+    {
+        // No hold: a bound one not on the walk is lost at once, as before.
+        rs::Spawner s;
+        s.AddRun("BarinadeStage", *dodongo, 41, 0);
+        CHECK(s.Pulse(0, spots, players, {}) == 1);
+        const std::map<std::uint64_t, std::uint64_t> live{{s.All()[0].key, 0xd0}};
+        CHECK(s.Bind(live, 100).size() == 1);
+        s.TakeRunEvents();
+        s.Keep({}, {}, 200);
+        const auto ev = s.TakeRunEvents();
+        REQUIRE(ev.size() == 1);
+        CHECK(ev[0] == Ev{Ev::Kind::lost, 41, 0xd0});
+    }
+}
+
 TEST_CASE("rogue spawn: the arena table (P1): only an arena's scene, never the filler row") {
     CHECK(rs::ArenaSpots("KokiriForest_Child").empty());
     CHECK(rs::ArenaSpots("").empty());
@@ -361,6 +575,7 @@ TEST_CASE("rogue spawn: rca-trial-no-enemies: every arena has floor markers, Bar
     for (const Marker& m : rs::ArenaSpots("BarinadeStage")) {
         CHECK(m.at[2] < -92.7f);  // the fight room's side of its door: never the corridor
     }
+    CHECK(rs::ArenaSpots("BarinadeStage").size() >= 16);  // fix-trial-torch-burns-shield-0153: its walk mesh's too
     // Standing still where the run puts him: a marker in the room, with no learned point at all.
     Player link;
     link.at = {42.41f, 102.01f, -98.14f};
@@ -785,4 +1000,63 @@ TEST_CASE("review-0144-gq: a circle arena's run never picks past its edge, on an
     const auto spot = rs::PickSpot(cands, players, {}, 2.0f, rules);
     REQUIRE(spot);
     CHECK((*spot)[0] == doctest::Approx(130.7f));
+}
+
+// ---- fix-trial-spawns-powers-0152 (rc4, BarinadeStage, two players) ----
+
+TEST_CASE("fix-trial-spawns-powers-0152: a still Link is learned once, not again after each point of a teammate") {
+    rs::Spots spots;
+    const Point ours{49.8f, 101.8f, -105.2f};
+    for (int i = 0; i < 40; ++i) {
+        spots.Learn("BarinadeStage", ours);
+        const Point mate{10.0f, 101.8f, -200.0f + 3.0f * static_cast<float>(i)};
+        spots.Watch("BarinadeStage", 2, mate, static_cast<std::uint64_t>(i) * 1000);
+        spots.Watch("BarinadeStage", 2, mate, static_cast<std::uint64_t>(i) * 1000 + rs::kSteadyMs);
+    }
+    CHECK(spots.Learned() == 41);  // (before: 64, 32 of them our Link's one place)
+    spots.Learn("BarinadeStage", ours);
+    CHECK(spots.Points().back() == ours);  // the newest again (the pull-back's target)
+}
+
+TEST_CASE("fix-trial-spawns-powers-0152: a wave made for the party goes round every player, not round the maker") {
+    // The maker's Link looks at the teammate's side of the room: every spot there is in his cone.
+    const std::vector<Player> players{At(0, 0, 1, 0), At(12, 0)};
+    std::vector<Marker> room;
+    for (int i = 0; i < 8; ++i) {
+        room.emplace_back(-12.0f, 0.0f, -7.7f + 2.2f * static_cast<float>(i));  // behind the maker
+        room.emplace_back(22.0f, 0.0f, -7.7f + 2.2f * static_cast<float>(i));   // beyond the teammate
+    }
+    rs::SpotRules rules{true, false, room.size()};
+    const auto shares = [&](const rs::SpotRules& r) {
+        std::vector<Point> taken;
+        std::pair<int, int> n{0, 0};
+        for (int i = 0; i < 8; ++i) {
+            const auto spot = rs::PickSpot(room, players, taken, 2.0f, r);
+            REQUIRE(spot);
+            taken.push_back(*spot);
+            ++((*spot)[0] < 0 ? n.first : n.second);
+        }
+        return n;
+    };
+    CHECK(shares(rules).second == 0);  // (before)
+    rules.each_player = true;
+    CHECK(shares(rules) == std::pair<int, int>{4, 4});
+    // A player with no spot of theirs left: the others' are taken, the wave never waits for it.
+    const std::vector<Marker> one_side{Marker(-12, 0, 0), Marker(-12, 0, 4)};
+    CHECK(rs::PickSpot(one_side, players, {Point{-12, 0, 0}}, 2.0f, rules).has_value());
+}
+
+TEST_CASE("fix-trial-spawns-powers-0152: a kind that waits under the ground gets the nearest allowed spot") {
+    CHECK(rw::FindKind("Enemy_BabyDodongo")->buried);
+    const std::vector<Player> players{At(0, 0, 1, 0)};
+    const std::vector<Marker> c{Marker(-15, 0, 0), Marker(9, 0, 0), Marker(5, 0, 0)};
+    rs::SpotRules rules{true, false, c.size()};
+    CHECK((*rs::PickSpot(c, players, {}, 2.0f, rules))[0] == doctest::Approx(-15));
+    rules.buried = true;
+    CHECK((*rs::PickSpot(c, players, {}, 2.0f, rules))[0] == doctest::Approx(9));  // (never under 8 m while there is one)
+    // The Spawner sets it from the ask's own kind.
+    rs::Spawner s;
+    s.Add("Field", *rw::FindKind("Enemy_BabyDodongo"), 1, 0, std::nullopt);
+    REQUIRE(s.Pulse(1000, c, players, {}, rs::SpotRules{true, false, c.size()}) == 1);
+    CHECK(s.All()[0].position[0] == doctest::Approx(9));
 }

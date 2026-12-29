@@ -120,8 +120,11 @@ std::vector<std::string> Watch::Step(std::uint64_t now_us, bool our_event, std::
             t.runs = {};  // ours for now (a hand-over to us: the tally waits), in grace, or in an event
             continue;
         }
-        const std::array<bool, kKinds> differ{Differ(r.anim_ours, r.anim_owner), Differ(r.verb_ours, r.verb_owner),
-                                              Differ(r.life_ours, r.life_owner), Differ(r.parts_ours, r.parts_owner)};
+        // (a mirror boss's animation, verb and parts are each game's own: Read::mirror)
+        const std::array<bool, kKinds> differ{!r.mirror && Differ(r.anim_ours, r.anim_owner),
+                                              !r.mirror && Differ(r.verb_ours, r.verb_owner),
+                                              Differ(r.life_ours, r.life_owner),
+                                              !r.mirror && Differ(r.parts_ours, r.parts_owner)};
         const std::array<std::pair<std::string, std::string>, kKinds> shown{
             std::pair{Show(r.anim_ours), Show(r.anim_owner)}, std::pair{Show(r.verb_ours), Show(r.verb_owner)},
             std::pair{Show(r.life_ours), Show(r.life_owner)}, std::pair{Show(r.parts_ours), Show(r.parts_owner)}};
@@ -266,7 +269,7 @@ std::string AimWatch::EndLine(const Tally& t, std::uint64_t now_us) {
         s += std::string(" ") + AimWhoName(static_cast<AimWho>(i)) + "=" + std::to_string(t.by_who[i]);
     }
     s += "; actor changes=" + std::to_string(t.changes) + " sets=" + std::to_string(t.sets) +
-         "; hits on real-Player copies " + Hits(t.real_hits) + ", on puppets " + Hits(t.puppet_hits) + " (N1-N3)";
+         " reasserts=" + std::to_string(t.reasserts) + "; hits on real-Player copies " + Hits(t.real_hits) + ", on puppets " + Hits(t.puppet_hits) + " (N1-N3)";
     return s;
 }
 
@@ -291,6 +294,7 @@ std::vector<std::string> AimWatch::Step(std::uint64_t now_us, std::span<const Ai
             t.next_say = now_us + kAimSayEveryUs;
         }
         ++t.frames;
+        t.reasserts = r.reasserts;
         ++t.by_who[static_cast<std::size_t>(r.who)];
         if (t.seen && r.target != t.target) {
             ++t.changes;
@@ -331,6 +335,39 @@ std::vector<std::string> AimWatch::Step(std::uint64_t now_us, std::span<const Ai
     return lines;
 }
 
+std::vector<std::string> UpdateWatch::Step(std::span<const AimRead> ours, std::span<const AimRead> copies) {
+    std::vector<std::string> lines;
+    std::erase_if(bosses_, [&](const auto& e) {
+        const auto same = [&e](const AimRead& r) { return r.key == e.first; };
+        return std::none_of(ours.begin(), ours.end(), same) && std::none_of(copies.begin(), copies.end(), same);
+    });
+    const auto step = [&](const AimRead& r, bool is_ours) {
+        Seen& s = bosses_[r.key];
+        const bool moved = s.read && r.since_set != s.since_set;  // (set again or running on)
+        s.still = r.target == 0 || moved ? 0 : std::min(s.still + 1, kUpdateStillFrames);
+        s.read = true;
+        s.since_set = r.since_set;
+        const auto word = [](const auto& v) { return v ? Hex(*v) : std::string("not read"); };
+        const std::string said =
+            std::string(is_ours ? "ours" : "a copy") + ", requests " + word(r.request_mask) +
+            (r.requests.empty() ? std::string{} : " (" + r.requests + ")") + ", update kind " + word(r.update_kind) +
+            ", Target component " +
+            (!r.target_on ? "not read" : (*r.target_on & 1u) != 0 ? "on" : "off") + ", slot 0 " + AimWhoName(r.who) +
+            (r.target == 0 ? "" : s.still >= kUpdateStillFrames ? ", its time stands" : ", its time runs");
+        if (said == s.said || s.lines >= kUpdateLines) return;
+        s.said = said;
+        ++s.lines;
+        char tail[80];
+        std::snprintf(tail, sizeof tail, " (since_set=%.1f flags=%#x seen=%#x)", static_cast<double>(r.since_set),
+                      r.flags, static_cast<unsigned>(r.seen_word));
+        lines.push_back("boss update: " + r.actor + " " + Hex(r.key) + ": " + said + tail +
+                        (s.lines == kUpdateLines ? "; no more of these lines for it" : ""));
+    };
+    for (const AimRead& r : ours) step(r, true);
+    for (const AimRead& r : copies) step(r, false);
+    return lines;
+}
+
 void AimContacts::Publish(std::span<const AimBody> bodies, std::span<const std::uint64_t> bosses) {
     std::size_t i = 0;
     for (const AimBody& b : bodies) {
@@ -357,7 +394,8 @@ bool AimContacts::Holds(std::uint64_t life) const {
     return false;
 }
 
-void AimContacts::Note(std::uint64_t life, std::uint64_t print, std::uint64_t attacker, std::int32_t sum) {
+void AimContacts::Note(std::uint64_t life, std::uint64_t print, std::uint64_t attacker, std::int32_t sum,
+                       const std::optional<std::array<std::uint32_t, kAimKindWords>>& kind) {
     if (life == 0 || attacker == 0) return;
     const bool boss = std::any_of(bosses_.begin(), bosses_.end(), [attacker](const std::atomic<std::uint64_t>& k) {
         return k.load(std::memory_order_acquire) == attacker;
@@ -369,7 +407,7 @@ void AimContacts::Note(std::uint64_t life, std::uint64_t print, std::uint64_t at
         std::lock_guard lock(mutex_);
         if (queue_.size() < kQueue) {
             queue_.push_back({attacker, b.player.load(std::memory_order_relaxed), b.real.load(std::memory_order_relaxed),
-                              sum});
+                              sum, kind});
         }
         return;
     }
@@ -397,13 +435,25 @@ std::string_view SettingOf(std::string_view request) {
     return request;
 }
 
+// The table's actor, or one of its numbered actors ("_02"): "Enemy_DungeonBoss_Ganon" is not Ganondorf's.
+static bool IsAskerOf(const AskScene& s, std::string_view actor) {
+    return actor.substr(0, s.actor.size()) == s.actor &&
+           (actor.size() == s.actor.size() || actor[s.actor.size()] == '_');
+}
+
+bool AsksOneLinksOwn(std::string_view actor) {
+    for (const AskScene& s : kAskScenes) {
+        if (OneLinksOwn(s) && IsAskerOf(s, actor)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<AskScene> SceneOf(std::string_view actor, std::string_view request) {
     const std::string_view setting = SettingOf(request);
     for (const AskScene& s : kAskScenes) {
-        // the table's actor, or one of its numbered actors ("_02"): "Enemy_DungeonBoss_Ganon" is not Ganondorf's
-        const bool ours = actor.substr(0, s.actor.size()) == s.actor &&
-                          (actor.size() == s.actor.size() || actor[s.actor.size()] == '_');
-        if (ours && s.setting == setting) {
+        if (IsAskerOf(s, actor) && s.setting == setting) {
             return s;
         }
     }

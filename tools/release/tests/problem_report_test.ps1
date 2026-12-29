@@ -61,6 +61,9 @@ Check ($guard.Substring(0, [Math]::Min(300, $guard.Length)) -match 'draw slots: 
 # (row 1149, patches-v4 0059) the exe's row 1149 guard and the native NVN layer's trouble lines are problems; its statistics are not
 Check (Test-ProblemLine '[hos ModuleSystemWorker5] nvn: nvnCommandBufferEndRecording on another job''s command buffer 0x1006c6ad88 (lr 0x8008678c, 0 more since the last line): run on its own 0x1006c6b010, row 1149 guard; coop: draw slots: H2: the frame set moved (taken 3 of 8 a frame set, total 40, most 5, frame set 1 of 2, slot index 11)') 'a 0059 nvn line is a problem'
 Check (Test-ProblemLine '[hos ModuleSystemWorker5] nvn: nvnCommandBufferFinalize with a finalized command buffer 0x1006c6ad88 (lr 0x80001234, 0 more since the last line): answered 0, row 1149 guard') 'a 0059 nvn line is a problem'
+# (row 2367, patches-v4 0100) the row 2367 guard's two lines
+Check (Test-ProblemLine '[hos ModuleSystemWorker2] nvn: a draw job''s slot 0x10334641e0 holds 0x1006c6ac00 at the job''s end, not its context 0x1006235c00 (lr 0x800867fc, 0 more since the last line): left as it is, row 2367 guard; coop: draw slots: H1: the table ran out (taken 202 of 200 a frame set, total 400, most 168, frame set 1 of 2, slot index 0)') 'a 0100 slot line is a problem'
+Check (Test-ProblemLine '[hos ModuleSystemWorker2] nvn: a draw job''s slot 0x10334641e0 named no job at its start (lr 0x8008533c, 0 more since the last line): named its own 0x1006235c00 again, row 2367 guard') 'a 0100 slot line is a problem'
 Check (Test-ProblemLine '[hos ModuleSystemWorker5] nvn: pool class 16 link 0x800000002 is not a block: a block written after its free (row 1149); that list dropped, its blocks from the heap') 'a 0059 nvn line is a problem'
 Check (Test-ProblemLine '[hos ModuleSystemWorker5] nvn: BeginRecording while recording') 'a 0059 nvn line is a problem'
 Check (Test-ProblemLine '[hos ModuleSystemWorker5] nvn: command buffer 0x1006c6ad88 names slot 12, which is not its own: a new one') 'a 0059 nvn line is a problem'
@@ -154,7 +157,12 @@ foreach ($l in @(
     '[hos host] coop: pvp native: the client refused to send message type 12 (1 so far)')) { Check (Test-ProblemLine $l) "still a problem: $l" }
 # 0.14.1 filter-6: the frame-time lines end with a part name that can hold a problem word
 foreach ($l in @('[hos sead::MainThread] coop: frame: 1 of 290 calls of our frame work took over 25 ms in 5.0 s (the slowest 28.6 ms, site 1, part pick-guard-and-stuck-load 23.4 ms)', '[hos sead::MainThread] coop: boss kill frame: 40.1 ms ours=28.6 ms top=pick-guard-and-stuck-load 23.4 ms')) { Check (-not (Test-ProblemLine $l)) "routine: $l" }
+# fix-local-coop-builder-held-0152: the launcher's line with the builder's facts at its end is kept whole
+$lcLine = '[hos sead::MainThread] coop: multiplayer tab: local co-op: launcher: 0 started, 1 ran already, 0 did not start; restart asked [], restarted [], lost [2], not refit [1]: Game 2 is still closing: its builder (Longshot.exe, process 10952) still holds its profile, so game 2 was not started again. Try again in a moment. (waited 120 s, game exit code 0, no window)'
+Check ((Test-ProblemLine $lcLine) -and $lcLine.Length -gt 300 -and $lcLine.Length -lt (Get-ProblemLineCut $lcLine)) 'the local co-op lost line is a problem and not cut'
 Check (Test-ProblemLine '[hos host] coop: stuck load: a scene load Kokiri Forest has run 120 s and not ended') 'the stuck load warning stays a problem'
+# quiet-stuck-load-nolink-0152 (row 2660): the logged-only line is quiet; the warning above stays a problem
+Check (-not (Test-ProblemLine '[hos Presentation Thread] coop: stuck load: no Link for 120 s, with no scene load and no title (a cutscene, a movie or the staff roll; a black screen here is not a load): logged only')) 'the no-Link note with no load and no title is routine'
 Check (Test-ProblemLine '[hos host] coop: net: lost the link, no packets from the server for 10 s') 'a problem line beside a frame line stays'
 Check (-not (Test-ProblemLine '[hos host] coop: scene: Lost Woods, entrance 3')) 'a scene named Lost Woods is not a problem'
 Check (-not (Test-ProblemLine '[hos sead::MainThread] coop: mods: 03-Lost Woods Ensemble Carry-over (03-lost-woods-ensemble-carry-over 0): off, game files')) 'filter-38: a mod named Lost in the start list line is routine'
@@ -195,6 +203,77 @@ Check (-not (Test-ProblemLine '[hos host] coop: objects: 0x1a2b3c4d: its own pla
 Check (-not (Test-ProblemLine '[hos host] coop: world: 0123456789abcdef Obj_Tombstone_A_01 moved here with no Link of ours at it: not a push of ours, not sent (the pusher''s game owns it); our Link 12.0 m across')) 'filter-42: routine line 5'
 Check (Test-ProblemLine '[hos host] coop: awake: held now 6 (cap 6), holds 9, cap skips 3, refused skip asks 216 calc, 216 level, 0 tier') 'filter-42: problem line 1 stays a problem'
 Check (Test-ProblemLine '[hos host] coop: host: spawn guard: refused player 2 (Bob) in Kokiri Forest: placed announce 5: far from its Link') 'filter-42: problem line 2 stays a problem'
+# filter-43 (0152): routine lines of kit v0.15.1; their failing forms stay problems
+Check (-not (Test-ProblemLine '[hos host] coop: hv preflight: Saria no ready fail')) 'filter-43: routine line 1'
+Check (-not (Test-ProblemLine '[hos host] coop: copy ctx: named 0x1a2b3c (Enemy_X, P2) wrote set(w3) hash 0x1234abcd at main+0x7ae3c4 (seen, not refused)')) 'filter-43: routine line 2'
+Check (-not (Test-ProblemLine '[hos host] coop: puppet: P2 CoopPuppet_Adult_Red: carried: its player''s AS variables (row 307) are not written while carried, as its bones are not (its AS shows its player''s command alone, as a Link copy''s)')) 'filter-43: routine line 3'
+Check (-not (Test-ProblemLine '[hos host] coop: boss aim guess: Barinade''s beam aims at her own Target slot 0 (refused: none seen)')) 'filter-43: routine line 4'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: look guess: Enemy_X torch expected off: no line refused it')) 'filter-43: routine line 5'
+Check (-not (Test-ProblemLine '[hos host] coop: enemy form: form root guess: a root-only move no AI asks plays when asked; overturned by it refused')) 'filter-43: routine line 6'
+Check (-not (Test-ProblemLine '[hos host] coop: enemy form: form shot guess: verb 112 asked blind shoots the pack''s CoopFormShot (N4); overturned by no shot (kind CoopForm_Octarock)')) 'filter-43: routine line 6 shot'
+Check (-not (Test-ProblemLine '[hos host] coop: enemy form: form water guess: a water kind made on land moves by its own Walk / Swim (N6); overturned by ''form loco: STALLED'' or speed 0 (kind CoopForm_Tektite)')) 'filter-43: routine line 6 water'
+Check (-not (Test-ProblemLine '[hos host] coop: enemy form: form wall guess: a wall / thread body made on the ground turns and bites (N5); overturned by it refused or the body falling (kind CoopForm_Skulltula)')) 'filter-43: routine line 6 wall'
+Check (-not (Test-ProblemLine '[hos Presentation Thread] coop: scrubs: brother Two 9b04ae25f50c7fca stunned in its owner P2''s game: shown here, not sent')) 'a scrub stun shown on our copy is quiet (row 2541)'
+Check (-not (Test-ProblemLine '[hos host] coop: boss door guess: DodongoCavern: the door''s forward (-X) points out of the room; confirmed by ''DodongoCavern asked ... -> taken'' and no ''no boss made after the event'', overturned by ''-> refused'' or ''taken, but no boss made''')) 'a boss door guess note is quiet (row 2534)'
+Check (Test-ProblemLine '[hos host] coop: scrubs: brother Two 9b04ae25f50c7fca stunned in its owner P2''s game: not sent') 'another scrub not-sent line stays a problem'
+Check (Test-ProblemLine '[hos host] coop: boss door: DodongoCavern asked for the door event -> refused') 'a refused boss door ask stays a problem'
+Check (Test-ProblemLine '[hos host] coop: enemy form: form move: slot B verb 112 asked, refused') 'filter-43: form move refused stays a problem'
+Check (-not (Test-ProblemLine '[hos host] coop: navi: our Npc_Navi is not on the actor list, sending NAVI_SAMPLE (not sent)')) 'filter-43: routine line 7'
+Check (-not (Test-ProblemLine '[hos host] coop: drops: asked for the drops of Spot04 (not sent)')) 'filter-43: routine line 8'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: rolled Enemy_Keese shared as made 7 (not sent)')) 'filter-43: routine line 9'
+Check (-not (Test-ProblemLine '[hos host] coop: ocarina heard: our game started ''Note_A'' on user 0x12 (cmd ''Wait''): note, not sent (our command is not playing the Ocarina)')) 'filter-43: routine line 10'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 0; sample spacing avg 50 max 60 ms; draws 144: extrapolated 0%, starved 0%; x')) 'filter-43: routine line 11 (1)'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 16; sample spacing avg 50 max 60 ms; draws 144: extrapolated 0%, starved 0%; x')) 'filter-43: routine line 11 (2)'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 16; moved by itself between our puts (3) avg 0.010 max 0.020 m, left to its own event 0%; sample spacing avg 50 max 60 ms; draws 144: choppy 0%, starved 0%; moving 100, resting 44, jumps 0 (worst 0.0 x the even step), stands 0; frame sets a play 0.33; animation ahead of its place avg 12 max 20 ms (3 starts, 0 told over 100 ms old); off its put at the draw avg 0.010 max 0.020 m; 150 samples, 3.1 KB/s')) 'boss-copies-0152: an even boss copy is routine'
+Check (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 16; moved by itself between our puts (3) avg 0.010 max 0.020 m, left to its own event 0%; sample spacing avg 50 max 60 ms; draws 144: choppy 5%, starved 0%; moving 100, resting 44, jumps 0 (worst 0.0 x the even step), stands 0; frame sets a play 0.33; animation ahead of its place avg 12 max 20 ms (3 starts, 0 told over 100 ms old); off its put at the draw avg 0.010 max 0.020 m; 150 samples, 3.1 KB/s') 'boss-copies-0152: a choppy boss copy with refused asks stays a problem'
+Check (-not (Test-ProblemLine '[hos host] coop: boss aim: Enemy_X not steered (N4 failed: no target): one owner, it goes at the owner''s Link')) 'filter-43: routine line 12'
+Check (Test-ProblemLine '[hos host] coop: copy ctx: named 0x1a2b3c (Enemy_X, P2) wrote set(w3) hash 0x1234abcd at main+0x7ae3c4 (refused)') 'filter-43: problem line 1 stays a problem'
+Check (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 2, own asks refused 0; sample spacing avg 50 max 60 ms; draws 144: extrapolated 0%, starved 0%; x') 'filter-43: boss copy anim stays a problem (1)'
+Check (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 16; sample spacing avg 50 max 60 ms; draws 144: extrapolated 5%, starved 0%; x') 'filter-43: boss copy anim stays a problem (2)'
+Check (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 16; sample spacing avg 50 max 60 ms; draws 144: extrapolated 0%, starved 3%; x') 'filter-43: boss copy anim stays a problem (3)'
+Check (-not (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 0, own asks refused 0; sample spacing avg 50 max 60 ms; draws 144: extrapolated 10%, starved 0%; x')) 'filter-43: routine line 11 (3)'
+Check (Test-ProblemLine '[hos host] coop: objects: boss copy anim Enemy_X 0x12: plays 3 (owner replays 0), frame sets 1, gave up 2, own asks refused 10; sample spacing avg 50 max 60 ms; draws 144: extrapolated 0%, starved 0%; x') 'filter-43: boss copy anim stays a problem (5)'
+Check (Test-ProblemLine '[hos host] coop: objects: share remove 0x1a reason 2 (not sent)') 'filter-43: problem line 4 stays a problem'
+Check (Test-ProblemLine '[hos host] coop: drops: sent take P1#0x2 reason 1 (not sent)') 'filter-43: problem line 5 stays a problem'
+Check (Test-ProblemLine '[hos host] coop: ocarina heard: our game started ''Song'' on user 0x12 (cmd ''Wait''): id 4 not sent (limiter)') 'filter-43: problem line 6 stays a problem'
+Check (Test-ProblemLine '[hos host] coop: net: Steam way lost: back on LAN') 'filter-43: problem line 7 stays a problem'
+Check ((Get-ProblemKind '[hos host] coop: net: ways: straight 40 ms, Steam 90 ms (3 of 20 lost): using straight') -eq 'way') 'filter-43: way line 1'
+Check ((Get-ProblemKind '[hos host] coop: net: ways: back on the straight way') -eq 'way') 'filter-43: way line 2'
+# quiet-mod-label-refused-0152
+Check (-not (Test-ProblemLine '[hos host] coop: mod save-profiles: label_set refused: a slot is 0 to 7 (said once)')) 'mod label refusal is the mod''s note'
+Check (Test-ProblemLine '[hos host] coop: mod save-profiles: data_set refused: too big (said once)') 'mod label: neighbour 1 stays a problem'
+Check (Test-ProblemLine '[hos host] coop: labels: label_set refused: a slot is 0 to 7') 'mod label: neighbour 2 stays a problem'
+Check (-not (Test-ProblemLine '[hos host] coop: bosses: a boss copy''s CCT move state has one writer, its owner (wrap 63, patch 0102 / patches-v4 0093): its own asks refused')) 'cct writer: the gate on is routine'
+Check (-not $script:ProblemRoutineRx.IsMatch('[hos host] coop: bosses: a boss copy''s CCT move state wrapped, off by LICHII_COOP_CCT_GATE: its own asks run')) 'cct writer: the routine rule leaves the gate off by env alone'
+Check (-not $script:ProblemRoutineRx.IsMatch('[hos host] coop: bosses: a boss copy''s CCT move state not wrapped in this hookshot.exe: its own asks run (put back each frame)')) 'cct writer: the routine rule leaves the change not wrapped alone'
+# fix-customize-camera-lost-why-0152: the line carries the last reason, and the report shows all of it
+$camHead = '[hos BaseProcExecutor1] coop: look: the game camera is not turned by the Customize picture (the camera hook hands in state 4, the page is asked, a wanted direction: yes, the steer gave up on it for this opening (lost, no tries left; try 4 of 4 ended with: '
+$camTail = ')): the probe starts only in states 3 and 4 with a wanted direction'
+$camEye = $camHead + 'the eye turned 0.31 and 0.02 times the camera' + $camTail
+$camOff = $camHead + 'off by 41 degrees across and 3 up for 45 frames' + $camTail
+foreach ($l in $camEye, $camOff) {
+    Check (Test-ProblemLine $l) 'a Customize camera given up on is a problem'
+    Check ($l.Length -lt (Get-ProblemLineCut $l)) 'a Customize camera line is not cut'
+}
+Check ((Get-ProblemFingerprint $camEye) -eq (Get-ProblemFingerprint ($camEye -replace '0\.31 and 0\.02', '1.20 and 0.41'))) 'a Customize camera line is one kind whatever its numbers'
+Check ((Get-ProblemFingerprint $camEye) -ne (Get-ProblemFingerprint $camOff)) 'another reason is another kind'
+# tooling-problem-filter-gear-retry-0152
+$gear = '[hos host] coop: puppet: P2 wears ocarina holder ''ItemOcarina'' (returned 0): refused, its slot holds nothing; not worn, '
+Check (-not (Test-ProblemLine ($gear + 'asked again in 500 ms (try 1 of 3)'))) 'gear retry is routine'
+Check (Test-ProblemLine ($gear + 'given up after 3 tries (asked anew after a park or when their gear changes)')) 'gear given up stays a problem'
+# fix-darklink-takeover-restart-0152 (row 2471)
+$dlBody = '[hos host] coop: dark link bodies: our Dark Link''s body ended ('
+Check (-not (Test-ProblemLine ($dlBody + 'no session or switched off): off said (epoch 3) (no session: not sent)'))) 'dark link body ended with no session is routine'
+Check (Test-ProblemLine ($dlBody + 'no session or switched off): off said (epoch 3) (not sent)')) 'dark link body off not sent in a session stays a problem'
+Check (Test-ProblemLine ($dlBody + 'dead): off said (epoch 3) (no session: not sent)')) 'dark link body: another reason stays a problem'
+# quiet-cutscene-theirs-0152
+Check (-not (Test-ProblemLine '[hos host] coop: cutscene: our game started the story cutscene spot00_demo01, which player 2 started here earlier (held for us): theirs, not sent')) 'cutscene theirs: the designed keep is routine'
+Check (Test-ProblemLine '[hos host] coop: cutscene: our game started the story cutscene spot00_demo01, which player 2 started here earlier (held for us): could not be sent') 'cutscene theirs: near miss stays a problem'
+Check (Test-ProblemLine '[hos host] coop: cutscene: our game started the story cutscene spot00_demo01, which player 2 started here earlier: theirs, not sent') 'cutscene theirs: a line without the designed keep words stays a problem'
+# tooling-problem-filter-meg-bsa-0152
+Check (-not (Test-ProblemLine '[hos host] warning: coop: bosses: brain verb 12 set on no BSA, skipped (the game''s set writes at 0x28); caller main+0x673380, the asking node''s actor ''Enemy_MiddleBoss_Poe_Meg_Dummy'', its component table set (once a run)')) 'no BSA on a Meg double is never a report alone'
+Check ($script:ProblemContextRx.IsMatch('[hos host] warning: coop: bosses: brain verb 12 set on no BSA, skipped (the game''s set writes at 0x28); caller main+0x673380, the asking node''s actor ''Enemy_MiddleBoss_Poe_Meg_Dummy'', its component table set (once a run)')) 'no BSA on a Meg double is kept as context'
+Check (Test-ProblemLine '[hos host] warning: coop: bosses: brain verb 12 set on no BSA, skipped (the game''s set writes at 0x28); caller main+0x673380, the asking node''s actor ''Enemy_MiddleBoss_Poe_Meg'', its component table set (once a run)') 'no BSA on any other actor stays a problem'
 Check (-not (Test-ProblemLine '[hos host] coop: guard: crash handler is on')) 'a note that mentions a crash is not a problem'
 Check (-not (Test-ProblemLine '[hos host] coop: actors: unfailing wrongness')) 'the words are whole words'
 Check (Test-ProblemLine '[hos host] coop: link: lost the server') 'lost, as the module writes it, is a problem'
@@ -249,6 +328,10 @@ Check ($null -ne $rw2 -and $rw2.Count -eq 1) 'beside a problem the direct way li
 Check ($null -ne $rw2 -and $rw2.Text.Contains('Ways to the host (how room guests reached the host; not problems):')) 'beside a problem the direct way lines are their own section'
 $rwTail = if ($null -ne $rw2) { ($rw2.Text -split 'Ways to the host', 2)[1] } else { '' }
 Check (@('guest let through, after', 'no, another join password', 'result punched', 'silent 10 s, now through the relay' | Where-Object { $rwTail.Contains($_) }).Count -eq 4 -and -not $rwTail.Contains('could not answer')) 'all four direct way lines are in "Ways to the host", the problem is not'
+$netWays = @('[hos host] coop: net: ways: straight 40 ms, Steam 90 ms (3 of 20 lost): using straight', '[hos host] coop: net: ways: back on the straight way')
+Check ($null -eq (Get-Report13 'w3' $netWays)) 'filter-43: the net ways lines alone make no report'
+$rw4 = Get-Report13 'w4' ($netWays + @($near13))
+Check ($null -ne $rw4 -and $rw4.Count -eq 1 -and ($rw4.Text -split 'Ways to the host', 2)[1].Contains('3 of 20 lost')) 'filter-43: net ways lines are listed under Ways, not counted'
 Check ($null -ne $r4 -and $r4.Count -eq 2 -and $r4.Text -match 'timed out before it gave an actor') 'a pair line beside its abandon line is a problem'
 $r5 = Get-Report13 '5' @($pair13, $near13)
 Check ($null -ne $r5 -and $r5.Count -eq 1 -and $r5.Text -notmatch 'timed out before it gave an actor') 'a pair line beside another problem is dropped'
@@ -265,6 +348,14 @@ $boss = @($run.Events.Values | Where-Object { $_.Line -match 'giving up' })
 Check ($boss.Count -eq 1 -and $boss[0].Count -eq 2) 'the same problem twice is one problem counted twice'
 Check ((Get-ProblemFingerprint '[a] coop: x could not load slot 3 from <lan-1> after 12 ms') -eq
        (Get-ProblemFingerprint '[b] coop: x could not load slot 5 from <lan-2> after 40 ms')) 'a fingerprint ignores numbers and which address'
+# design-boss-takeover-stuck-0153 P0: the stuck take-over line's "; plan ..." is no kind of its own
+$tsHead = "coop: bosses: Enemy_DungeonBoss_Volvagia: take-over stuck: restarted ('DownDamage' 180 frames in one place with no hit, 3 s after it was made ours"
+$tsTail = '): its AI chooses again from its root (1 of 2)'
+foreach ($p in '; plan hit, 0 late, handed in same, held from 0 s, brain ? owner 4, attacking ?',
+               "; plan rechoose, 0 late, handed in 'Fly_Loop', held from 2 s, brain 7 owner 4, attacking 1") {
+    Check ((Get-ProblemFingerprint ($tsHead + $p + $tsTail)) -eq (Get-ProblemFingerprint ($tsHead + $tsTail))) 'a stuck take-over is one kind whatever its plan'
+    Check (-not (Test-ProblemHasAddress ($tsHead + $p + $tsTail))) 'a stuck take-over line is no address'
+}
 
 # Players' names: <name> where the module writes one, and wherever a known name comes up later
 Check ($all -notmatch 'Mido|Saria|Ruto') 'no player name is left in what is reported'
@@ -458,7 +549,7 @@ foreach ($c in @(
 foreach ($c in @(
     @{ l = '[hos host] coop: sound count 60 s: ours 22 emits (steps 0), copies'' own 105 (steps 102), relayed started 19 / still playing 1 / dropped 0; system-actor pauses kept 0 (a 0, b 0); copy event asks refused 0 ('''')'; r = $true }
     @{ l = '[hos host] coop: bosses: Gohma: the owner''s move was not taken by the game (3: its slot had taken a request this frame)'; r = $true }
-    @{ l = '[hos host] coop: bosses: Gohma: the owner''s move (verb 233) was asked again 3 times, not taken: left until its next change'; r = $false }
+    @{ l = '[hos host] coop: bosses: Gohma: the owner''s move (verb 233) was asked again 3 times, not taken (let go: record free; record free; update full, actor state 4; our Link 15-30 m; slot runs verb 40)'; r = $false }
     @{ l = '[hos host] coop: bosses: Gohma: the owner''s move was not taken by the game (2)'; r = $false }
     @{ l = '[hos host] coop: bosses: Gohma: its own move made late was not taken by the game (3: its slot had taken a request this frame)'; r = $false }
 )) { Check ((Test-ProblemLine $c.l) -eq (-not $c.r)) "filter-18 routine=$($c.r): $($c.l)" }
@@ -482,6 +573,7 @@ foreach ($c in @(
     @{ l = '[hos host] coop: multiplayer tab: the pause menu''s Multiplayer page says: Turned away: wrong protocol version'; r = $true }
     @{ l = '[hos host] coop: multiplayer tab: the join was turned away (wrong protocol version): co-op stopped, the Join rows again'; r = $true }
     @{ l = '[gst guest] warning: coop: server refused: wrong protocol version: this game and the server are different releases; run Update.bat in every kit, the host''s too'; r = $true }
+    @{ l = '[gst guest] warning: coop: server refused: wrong protocol version: this game and the server are different releases; the player with the older one: close the game, start Squadala again and say yes to the update'; r = $true }
     @{ l = '[hos host] coop: save: our game''s gate refused the autosave ask (step 3, its cooldown after a save, +0x15c = 39.5): asked again every 250 ms for 6 s'; r = $true }
     @{ l = '[hos host] warning: coop: save: our game did not save within 6 s: sending our last save on disk at once'; r = $false }
 )) { Check ((Test-ProblemLine $c.l) -eq (-not $c.r)) "filter-19 routine=$($c.r): $($c.l)" }
@@ -491,6 +583,8 @@ foreach ($c in @(
     @{ l = '[gst guest] warning: coop: server refused: the host plays another randomizer seed than this game (or none, or this game plays one the host does not): only games on the host''s seed join'; r = $true }
     @{ l = '[gst guest] coop: multiplayer tab: the join was turned away (the host plays another randomizer seed than this game (or none, or this game plays one the host does not)): co-op stopped, the Join rows again'; r = $true }
     @{ l = '[gst guest] coop: multiplayer tab: the pause menu''s Multiplayer page says: Turned away: the host plays another randomizer seed than this game (or none, or this game plays one the host does not)'; r = $true }
+    @{ l = '[gst guest] warning: coop: server refused: the host plays another randomizer seed than this game (or none): only games on the host''s seed join'; r = $true }
+    @{ l = '[gst guest] coop: multiplayer tab: the pause menu''s Multiplayer page says: Turned away: the host plays another randomizer seed than this game (or none) Only games on the host''s seed can join.'; r = $true }
     @{ l = '[gst guest] warning: coop: rando: the host plays another randomizer seed than this game could not be applied'; r = $false }
 )) { Check ((Test-ProblemLine $c.l) -eq (-not $c.r)) "filter-19 seed routine=$($c.r): $($c.l)" }
 
@@ -511,9 +605,13 @@ foreach ($c in @(
     @{ end = 'ended with 0 after 900 ms'; want = '' }
 )) {
     $m++
-    $mergeLog = New-Log "merge_log$m.txt" "7777777777777777777777777777777$m" (@('a', 'b', 'c', 'd', 'e', 'f', 'g' | ForEach-Object { "[hos host] coop: merge: step $_ of the tool" }) +
+    $mergeLog = New-Log "merge_log$m.txt" "7777777777777777777777777777777$m" (@('[hos host] coop: merge: Game files: not read: OoT.nup is gone') + @('a', 'b', 'c', 'd', 'e', 'f', 'g' | ForEach-Object { "[hos host] coop: merge: step $_ of the tool" }) +
         @("[hos host] coop: merge: $($c.end)", '[hos host] warning: coop: flags: could not apply'))
-    $steps = @((Read-ProblemRun $mergeLog (New-MaskState) 'Testuser' 'TESTPC-01').Events.Values | Where-Object { $_.Line -like '*step *' })
+    $kept = @((Read-ProblemRun $mergeLog (New-MaskState) 'Testuser' 'TESTPC-01').Events.Values)
+    $steps = @($kept | Where-Object { $_.Line -like '*step *' })
+    # (fix-merge-game-files-unread-0152: its first line, why no game files were read, is kept beside those)
+    $gf = @($kept | Where-Object { $_.Line -like '*Game files:*' })
+    Check ($gf.Count -eq [int][bool]$c.want -and @($gf | Where-Object { $_.Kind -ne 'context' }).Count -eq 0) "merge '$($c.end)' keeps its Game files line"
     $got = -join @($steps | ForEach-Object { $_.Line -replace '^.*step (\w).*$', '$1' })
     Check ($got -eq $c.want -and @($steps | Where-Object { $_.Kind -ne 'context' -or $_.Count -ne 1 }).Count -eq 0) "filter-19 merge '$($c.end)' keeps '$($c.want)' (got '$got')"
 }
@@ -536,6 +634,13 @@ foreach ($c in @(
     @{ l = '[hos host] warning: coop: host: the server''s thread ran 1184 ms late (a long load or a busy PC held it up)'; k = 'context' }
     @{ l = '[hos host] warning: coop: no packets from the server for 5003 ms (round trip 40 ms, loss 0%, datagram 1392 bytes): a firewall or VPN may be dropping them'; k = 'context' }
     @{ l = '[hos host] warning: coop: connection lost; reconnecting (nothing from the server for 10000 ms, round trip 40 ms)'; k = 'context' }
+    @{ l = '[hos host] coop: link ended: timeout (nothing came from the host''s server: its game closed or stood still, or the network dropped; up 754 s; last packet 30012 ms ago; path relay)'; k = 'context' }
+    @{ l = '[hos host] coop: link ended: kicked (you were kicked by the server (too many refused spawns or world changes); up 61 s; last packet 12 ms ago; path direct (LAN))'; k = 'context' }
+    @{ l = '[hos host] coop: link ended: left (this game stopped co-op: Leave, another Host or Join, or its exit; up 90 s; path relay)'; k = 'context' }
+    @{ l = '[hos host] coop: rejoin try 2 failed: no answer to the join (the host''s server did not answer the join in time; last packet 4000 ms ago; path direct (server))'; k = 'context' }
+    @{ l = '[hos host] coop: rejoin try 3 got back in'; k = '' }
+    @{ l = '[hos host] warning: coop: link loop: stopped after 4 drops in 62 s (timeout)'; k = 'problem' }
+    @{ l = '[hos host] warning: coop: link keeps ending: timeout, 3 times in 5 min (the lines ''coop: link ended:'' above say more)'; k = 'problem' }
     @{ l = '[hos host] warning: coop: host: player 2 left: Ann (timed out: no packets for 10 s)'; k = 'context' }
     @{ l = '[hos Presentation Thread] coop: teleport: stopped: the connection was lost'; k = 'context' }
     @{ l = '[hos Presentation Thread] coop: dungeon: our game started the event SpritTemple_Room12_OpenShutter: not sent (reconnecting): kept until we are back'; k = 'context' }
@@ -551,15 +656,23 @@ foreach ($c in @(
 # filter-22 (0143): a joiner's wrong password and the router's UPnP remove answer are context; the near lines still count
 $ctx22 = @(
     '[gst guest] warning: coop: server refused: wrong join password: ask the host for it, then start Join.bat again and type it',
+    '[gst guest] warning: coop: server refused: wrong join password: ask the host for it, type it in the Password row and press Join again',
+    '[hos host] coop: multiplayer tab: the pause menu''s Multiplayer page says: Turned away: wrong join password Ask the host for it, type it in the Password row, then Join again.',
     '[gst guest] warning: coop: server refused: this host asks for its join password on its own network too: type the password the host sent you, then join again',
     '[hos host] coop: multiplayer tab: the join was turned away (wrong join password): co-op stopped, the Join rows again',
     '[hos host] coop: multiplayer tab: the pause menu''s Multiplayer page says: Turned away: wrong join password: ask the host for it',
     '[hos host] coop: host: refused a connection, reason 6: wrong join password',
     '[hos host] coop: host: too many wrong join passwords from one address: it is turned away for 60 s',
+    '[hos host] coop: multiplayer tab: host: a new join password typed: not taken: the join password is shorter than 6 characters',
+    '[hos host] coop: pause tab: a new join password typed: not taken: the join password is shorter than 6 characters',
+    '[hos host] coop: host: too many wrong join passwords from one Steam player: it is turned away for 60 s',
+    '[hos host] coop: host: too many wrong join passwords from one relayed player: it is turned away for 60 s',
     '[hos host] coop: host: UPnP: could not remove the forward of UDP port 7777: remove it in the router''s page'
 )
 foreach ($l in $ctx22) { Check ((Get-ProblemKind $l) -eq 'context') "filter-22 context: $l" }
 foreach ($l in @(
+    '[hos host] coop: multiplayer tab: host: a new join password typed: not taken: the join password has a space; use one without',
+    '[hos host] coop: pause tab: a new join password typed: not taken: the join password is longer than 128 bytes',
     '[hos host] coop: host: refused a connection, reason 7: wrong thing',
     '[hos host] coop: host: too many wrong join passwords from one address: it is turned away for 60 s (it is this PC''s own address: with a relay that is every relayed player, so new ones wait too; players already in stay)',
     '[gst guest] warning: coop: server refused: the server did not ask for the join password, so the game did not join it unencrypted'
@@ -628,7 +741,7 @@ foreach ($l in @(($lc35.Replace('lost []', 'lost [2]') + $why35), ($lc35 + 'pyth
 
 # filter-23 (0143): a map change event refused on purpose (under a menu, on the way to the title) is context
 $ctx23 = @(
-    '[hos ModuleSystemWorker2] coop: pause world: the map change event Dm_SY_BancChangeGo is refused while the world runs under a menu (asked again once the menu shuts; said 8 times at most)',
+    '[hos ModuleSystemWorker2] coop: pause world: the map change event Dm_SY_BancChangeGo is refused while the world runs under a menu (not kept here: it goes only if its asker asks again; said 8 times at most)',
     '[hos ModuleSystemWorker2] coop: scene flow: the map change event Dm_SY_BancChangeGo is refused: the way back to the title has pressed Title Screen (said 8 times at most)',
     '[hos BaseProcExecutor3] coop: cutscene: our game started Dm_InsideGanonCastle_0190: not sent (a part of a gift scene (its setting gives the gift): joined alone it spends the gift here without it)',
     '[hos BaseProcExecutor3] coop: cutscene: our game started Dm_InsideGanonCastle_0190: not sent (the game has no event setting of that name)',
@@ -711,6 +824,14 @@ $mlLines = @((Read-ProblemRun $mlLog (New-MaskState) 'Testuser' 'TESTPC-01').Eve
 Check ($mlLines.Count -eq 2 -and @($mlLines | Where-Object { $_.Length -eq 700 }).Count -eq 2) 'coop: merge: and coop: look: lines keep 700 chars'
 Check (-not (Test-ProblemHasAddress 'guest_memory: x3 0x100002d000 "Talk.buil" 0000')) 'a game file''s name in a crash record is no host name'
 
+# (row 2422: the flags' load window lines keep their end: reader misses, step, scene)
+$lwLog = New-Log 'longshot_log.window.txt' '99999999999999999999999999999998' @(
+    "[hos Presentation Thread] warning: coop: flags: a load window open for 300 s (held by no Link of ours read: a load, or a cutscene that takes our Link away; title menu up: no): our own flag changes are not sent while it lasts (held 300.0 s of it in 1 stretch(es), 0 s of it at the title; reader misses since the last line 359 (last at: the player actor's address); scene spot00)",
+    "[hos Presentation Thread] info: coop: flags: a load window open for 300 s: its hold of our own flag changes ended 280 s in (no Link of ours read: a load, or a cutscene that takes our Link away); our Link is read, they are sent now (held 280.0 s of it in 41 stretch(es), 0 s of it at the title; reader misses since the last line 359 (last at: the player actor's address); scene spot00)")
+$lwLines = @((Read-ProblemRun $lwLog (New-MaskState) 'Testuser' 'TESTPC-01').Events.Values | ForEach-Object { $_.Line })
+Check (@($lwLines | Where-Object { $_.Length -gt 300 -and $_.EndsWith('scene spot00)') }).Count -eq @($lwLines).Count -and @($lwLines).Count -ge 1) 'a long load window line keeps its scene end'
+Check ((Get-ProblemLineCut "[hos Presentation Thread] info: coop: flags: a load window open for 300 s: its hold of our own flag changes ended 280 s in (no Link of ours read: a load, or a cutscene that takes our Link away); our Link is read, they are sent now (held 280.0 s of it in 41 stretch(es), 0 s of it at the title; reader misses since the last line 359 (last at: the player actor's address); scene spot00)") -eq 700) 'the info form of the load window line keeps 700 chars'
+
 # crash-context: a run that ended in a CRASH record brings its last 30 coop: lines before the CRASH line, masked, one heading
 function Read-ReportZip([string]$Zip) {
     $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
@@ -738,6 +859,47 @@ $seen = @{ choice = 'on'; runs = @(); sent = [ordered]@{} }
 $againTails = New-Object 'System.Collections.Generic.List[string]'
 Check ($null -eq (New-ProblemReport @($again) $seen (Join-Path $tmp 'seen') '' 'Testuser' 'TESTPC-01' $null $null $againTails) -and $againTails.Count -eq 32) 'a crash seen before: no report, the lines kept for the record'
 
+# fix-crash-line-never-deduped-0152 (report 2197 came without its "CRASH: exception" line): a crash is known by where it
+# stopped; one not reported before brings all its lines, one reported before makes no report (as the Linux kit)
+function New-CrashLog([int]$N, [string]$Off = '0x12d53c0', [string]$Read = '0x10', [string[]]$More = @()) {
+    New-Log "cr0152_$N.txt" ('{0:d32}' -f $N) ($More + @(
+        "[hos Presentation Thread] CRASH: exception 0xc0000005 (read $Read, guest 0xfffff00000000010) at hookshot_coop.dll+$Off",
+        '[hos Presentation Thread] CRASH: host backtrace: hookshot_coop.dll+0x12d53c0 longshot-game.exe+0x3e47b11',
+        "[hos Presentation Thread] CRASH: thread Presentation Thread, sp $Read",
+        '[hos Presentation Thread] CRASH:   x0  0000000000000001  x1  0000000000000002',
+        '[hos Presentation Thread] CRASH: guest backtrace: lr 0x80547f7c 0x805904b8 0'))
+}
+function New-CrashReport([string[]]$Logs, [switch]$HasCrash) {
+    $r = New-ProblemReport $Logs $script:crState (Join-Path $tmp 'cr0152') '' 'Testuser' 'TESTPC-01' -HasCrash:$HasCrash
+    if ($null -eq $r) { return $null }
+    @{ Count = $r.Count; Text = (Read-ReportZip $r.Zip) }
+}
+$crState = @{ choice = 'on'; runs = @(); sent = [ordered]@{} }
+foreach ($e in (Read-ProblemRun (New-CrashLog 1) (New-MaskState) 'Testuser' 'TESTPC-01').Events.Values) { $crState.sent[(Get-ProblemFingerprint $e.Line)] = '2026-12-01' }
+$cr = New-CrashReport @(New-CrashLog 2)
+Check ($cr.Count -eq 4 -and $cr.Text -match 'read 0x10, guest 0xfffff00000000010\) at hookshot_coop\.dll\+0x12d53c0') '0152: prints an older kit kept hide no crash line'
+Check ($null -eq (New-CrashReport @(New-CrashLog 3 '0x12d53c0' '0x7f0012345678'))) '0152: the same place again: no report'
+$cr = New-CrashReport @(New-CrashLog 4 '0x12d5400')
+Check ($cr.Count -eq 4 -and $cr.Text -match '\+0x12d5400' -and $cr.Text -match 'guest backtrace' -and $cr.Text -match 'thread Presentation') '0152: another place: every line of it'
+$cr = New-CrashReport @(New-CrashLog 5 '0x12d5400' '0x20' @('[hos host] warning: coop: flags: could not apply'))
+Check ($cr.Count -eq 1 -and $cr.Text -match '\(read 0x20,') '0152: a known crash goes with a new problem, not counted'
+$cr = New-CrashReport @(New-CrashLog 6 '0x12d5400' '0x30') -HasCrash
+Check ($cr.Count -eq 0 -and $cr.Text -match '\(read 0x30,') '0152: a known crash goes with its new record'
+$cr = New-CrashReport @((New-CrashLog 7 '0x77'), (New-CrashLog 8 '0x99'), (New-CrashLog 9 '0x77' '0x44'))
+Check ($cr.Count -eq 8 -and $cr.Text -match '2x \[hos Presentation Thread\] CRASH: exception .*\+0x77' -and $cr.Text -match '1x \[hos Presentation Thread\] CRASH: exception .*\+0x99') '0152: two crashes in one report, both whole'
+$crKey = { param($h, $t) Get-ProblemCrashKey @("[hos a] CRASH: $h", "[hos a] CRASH: host backtrace: $t") }
+$crAbort = 'abort() on thread ModuleSystemWorker{0} at ucrtbase.dll+0x7a: the process ends here'
+$crTrace = 'ntdll.dll+0x1 ucrtbase.dll+0x7a hookshot_coop.dll+0x{0} longshot-game.exe+0x7'
+Check ((& $crKey ($crAbort -f 3) ($crTrace -f 5)) -eq (& $crKey ($crAbort -f 5) ($crTrace -f 5))) '0152: abort() from one caller is one crash'
+Check ((& $crKey ($crAbort -f 3) ($crTrace -f 5)) -ne (& $crKey ($crAbort -f 3) ($crTrace -f 6))) '0152: abort() from another caller is another'
+Check ((Get-ProblemKind '[hos host] CRASH: exception 0xc0000005 (read 0) at /home/x/.local/share/squadala/s/longshot-game+0x12') -eq 'problem') '0152: no routine rule takes a CRASH line'
+$crCode = '[hos a] CRASH: host code: file the same; memory 0x90909090 0x90909090 0x90909090 0x90909090 | 0x0f0b9090 0x8d0449ff; cpu Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz'
+$crHead = '[hos a] CRASH: exception 0xc000001d (read 0) at longshot-game.exe+0xaeb108'
+$crTrace = '[hos a] CRASH: host backtrace: longshot-game.exe+0xaeb108 longshot-game.exe+0xaeea1a'
+Check (@(Get-ProblemCrashGroups @($crHead, $crCode, $crTrace)).Count -eq 1 -and (Get-ProblemCrashKey @($crHead, $crCode, $crTrace)) -eq (Get-ProblemCrashKey @($crHead, $crTrace))) '0152: a host code line belongs to its crash and does not change its key'
+Check ((Get-ProblemKind $crCode) -eq 'problem' -and -not (Test-ProblemHasAddress $crCode) -and (Hide-ProblemAddresses $crCode) -eq $crCode) '0152: a host code line comes whole, its CPU name too'
+Check ((Get-ProblemKind '[hos host] CRASH: [x1+00000] 00 11') -eq '' -and (Get-ProblemKind '[hos host] coop: samples: 3.0 written/s, 0 refused/s') -eq '') '0152: dumps and rates stay routine'
+
 # tooling-crash-record-boss-brains-0144 (row 1313): every boss brain line before the crash (the newest 60) goes with the
 # last 30 coop: lines, each once, in the log's order; other boss lines do not
 $brLines = @(100..169 | ForEach-Object { "[hos host] coop: bosses: Enemy_Peahat: a copy's brain verb is $_, the owner's 3 (own sets skipped 0, started 0)" }) + @(
@@ -750,6 +912,15 @@ $brLines = @(100..169 | ForEach-Object { "[hos host] coop: bosses: Enemy_Peahat:
 $brTail = @((Read-ProblemRun (New-Log 'crash_brain.txt' 'acac0000acac0000acac0000acac0000' $brLines) (New-MaskState) 'Testuser' 'TESTPC-01').CrashTail)
 Check ($brTail.Count -eq 89 -and $brTail[-32] -like "*brain verb is 0, the owner's 18*" -and $brTail[-31] -like '*put back 3 times, refused*' -and $brTail[-30] -like '*step 12 end' -and $brTail[-1] -like '*brain verb is 12,*') 'the boss brain lines before the crash, then the last 30, each once in order'
 Check ($brTail[0] -like '*brain verb is 113,*' -and -not ($brTail -match 'brain verb is 112,|action stream|\(after\)')) 'the newest 60 brain lines; no other boss line, none after the crash'
+
+# fix-crash-gohma-fight-update-0152: the boss aim lines (whom a boss was set at, its refills, a target that was gone) go too
+$aimLines = @('[hos host] coop: boss aim: Enemy_DungeonBoss_Gohma goes at P1 (nearest, 4.0 m)',
+    '[hos host] coop: boss aim: refill: link bound, now put in slot 0',
+    '[hos host] coop: boss aim: P1''s copy is gone (its record names it no more): no boss is set at it',
+    '[hos host] coop: boss aim: Enemy_DungeonBoss_Gohma slot 0 = ours') + @(1..40 | ForEach-Object { "[hos host] coop: menu: step $_ end" }) + @(
+    '[hos host] CRASH: exception 0xc0000005 (read 0x1f) at longshot.exe+0x1a2b3c')
+$aimTail = @((Read-ProblemRun (New-Log 'crash_aim.txt' 'acad0000acad0000acad0000acad0000' $aimLines) (New-MaskState) 'Testuser' 'TESTPC-01').CrashTail)
+Check ($aimTail.Count -eq 33 -and $aimTail[0] -like '*goes at P1*' -and $aimTail[1] -like '*refill: link bound*' -and $aimTail[2] -like '*copy is gone*') 'the boss aim lines before the crash go with the last 30'
 
 # tooling-problem-mem-lines-0144 (rca-crash-boot-guest-window-0144): Longshot's own commit-limit lines ("mem: commit of .. failed
 # (error 1455)", "mem: Windows is out of memory", "still refused after 5 s at the commit limit") are problem lines (they have no
@@ -825,11 +996,13 @@ $ctx27 = @(
     '[hos sead::MainThread] warning: coop: server refused: the host banned you from this game: you cannot join it again until the host stops hosting',
     '[hos Presentation Thread] coop: bosses: Boss_Goma: ours held ''Wait'' (brain 3, action 12, life 6) 20 s with no hit: stuck, its AI chooses again (1 of 3)',
     '[hos Presentation Thread] coop: bosses: Boss_Dodongo: ours held ''Roll'' (brain 2, action none, life 12) 20 s with no hit: stuck, its AI chooses again (3 of 3)',
+    '[hos Presentation Thread] coop: bosses: Enemy_Bari: ours held ''AttackLoop_R'' (brain 12, action 112, life 2) 8 s with no hit, moved 0.0 m: stuck, its AI chooses again (1 of 1)',
     '[hos host] warning: coop: save: our game is in its autosave cooldown for longer than the wait and its last save is more than 30 s old: sending our last save on disk at once, not the game as it is now',
     '[hos host] coop: host: refused a connection, reason 3',
     '[hos host] coop: host: refused a connection, reason 3: 4 players wait for the host''s answer already',
     '[hos sead::MainThread] warning: coop: voice: microphone USB Audio Device is not connected; silence until it is back',
-    '[hos host] coop: save: our game''s gate refused the autosave ask (step 4, a player state it does not save in (a talk or a cutscene), +0x158 = 0x0, Bool 0x1a2b clear, no cooldown): asked again every 500 ms for 25 s',
+    '[hos host] coop: save: our game''s gate refused the autosave ask (step 4, a player state it does not save in (a talk or a cutscene), +0x158 = 0x0, Bool 0x1a2b clear, no cooldown, player state 0x2ce8): asked again every 500 ms for 25 s',
+    '[hos host] coop: save: our game''s gate refuses the autosave ask for its player state alone (step 4, a player state it does not save in (a talk or a cutscene), +0x158 = 0x1, Bool 0x7c138e1f clear, no cooldown): asked again every 250 ms, the guests wait at most 25 s',
     '[hos host] warning: coop: save: our game did not save within 25 s of the ask (it took the ask or was in a talk or a cutscene the whole wait): sending our last save on disk, not the game as it is now',
     '[hos host] warning: coop: save: our game did not save within 60 s of the ask (it refused: a boss room, just saved at a door, or its own off bits): sending our last save on disk, not the game as it is now',
     '[hos host] warning: coop: save: our game''s autosave is off (its own setting): sending our last save on disk at once, not the game as it is now',
@@ -841,6 +1014,7 @@ foreach ($l in $ctx27) { Check ((Get-ProblemKind $l) -eq 'context') "filter-27 c
 foreach ($l in @(
     '[hos host] warning: coop: server refused: wrong game build',
     '[hos Presentation Thread] coop: bosses: Boss_Goma: ours held ''Wait'' 60 s with no hit: stuck, its AI gave up',
+    '[hos Presentation Thread] coop: bosses: Boss_Goma: ours held ''Wait'' 60 s with no hit, moved 0.0 m: stuck, its AI gave up',
     '[hos host] warning: coop: save: could not send our save to player 2',
     '[hos host] coop: host: refused a connection, reason 13',
     '[hos sead::MainThread] warning: coop: voice: microphone USB Audio Device could not be opened',
@@ -863,6 +1037,15 @@ foreach ($l in @('[hos Presentation Thread] warning: coop: look: no puppet pack 
 $s29 = @{ choice = 'on'; runs = @(); sent = [ordered]@{} }
 $log29 = New-Log 'filter29_log.txt' 'abcd2929abcd2929abcd2929abcd2929' $ctx29
 Check ($null -eq (New-ProblemReport @($log29) $s29 (Join-Path $tmp 'f29') '' 'Testuser' 'TESTPC-01')) 'filter-29: these lines alone make no report'
+
+# filter-44 (0152): the autosave ask for the test commands is routine; a failed or refused save still counts
+$ask44 = '[hos host] coop: save: asked our game for its own autosave (an event''s end request), for the test commands'' autosave: the game''s own gate may refuse it'
+Check ((Get-ProblemKind $ask44) -eq '') 'filter-44 routine: the autosave ask'
+foreach ($l in @(
+    ($ask44 + ': the call failed'),
+    '[hos host] warning: coop: save: could not send our save to player 2',
+    '[hos host] warning: coop: save: our game''s own gate refused the autosave the whole window: the test''s autosave is not asked'
+)) { Check ((Get-ProblemKind $l) -eq 'problem') "filter-44 problem: $l" }
 
 $s27 = @{ choice = 'on'; runs = @(); sent = [ordered]@{} }
 $log27 = New-Log 'filter27_log.txt' 'abcd2727abcd2727abcd2727abcd2727' $ctx27
@@ -910,9 +1093,126 @@ foreach ($l in @(
     '[hos BaseProcExecutor3] coop: dungeon: our game started the event X: not sent'
 )) { Check ((Get-ProblemKind $l) -eq 'problem') "filter-34 problem: $l" }
 
+# filter-45 (0152, rows 2511-2514): the Trial's and the fall rescue's designed waits are not problems; failures count.
+foreach ($c in @(
+    @('', '[hos host] coop: unstuck: you kept falling: fight arrival boss of Gohma: place move to 12.0 -3.5 100.2: asked (the ask was refused)'),
+    @('', '[hos host] coop: unstuck: you kept falling: entrance - of Kakariko Village: place move to -1.0 0.0 2.0: asked (no answer in time)'),
+    @('problem', '[hos host] coop: unstuck: you kept falling: entrance - of Kakariko Village: place move to -1.0 0.0 2.0: NOT asked (the ask was refused)'),
+    @('problem', '[hos host] coop: unstuck: you kept falling: entrance - of Kakariko Village: place move to -1.0 0.0 2.0: asked (the ask was refused), then failed'),
+    @('', '[hos host] coop: rogue: kit: our game''s gate refuses for its cooldown after a save: waited for (about 12 s)'),
+    @('', '[hos host] coop: rogue: kit: our game''s gate refuses for its cooldown after a save: waited for (not measured yet)'),
+    @('problem', '[hos host] coop: rogue: kit: our game''s gate refuses for its cooldown after a save: waited for (about 12 s), gave up'),
+    @('', '[hos host] coop: rogue: kit: our autosave asked again (its window ended refused)'),
+    @('problem', '[hos host] coop: rogue: kit: our autosave asked again (its window ended refused), failed'),
+    @('context', '[hos host] coop: rogue: the menu stayed open, so your game could not save: no run. Press Start run again and close the menu.'),
+    @('problem', '[hos host] coop: rogue: your game could not save: no run.'),
+    @('problem', '[hos host] coop: save: our game''s own gate refused the autosave the whole window: the test''s autosave is not asked')
+)) { Check ((Get-ProblemKind $c[1]) -eq $c[0]) "filter-45 '$($c[0])': $($c[1])" }
+
+# PR 543 (0152): an autosave our game took but has not made yet is context; a failed save counts.
+foreach ($c in @(
+    @('context', '[hos host] warning: coop: save: our game has held an autosave ask for 10 s: an event counts as running (the save step''s look) (phase 0, flags 0x3, mgr 0x0/0x0, event 0x1000/0x0 ''Demo'', bits 0x0)'),
+    @('', '[hos host] coop: save: the held autosave ask is used up (phase 2)'),
+    @('problem', '[hos host] warning: coop: save: our game''s save failed')
+)) { Check ((Get-ProblemKind $c[1]) -eq $c[0]) "PR 543 '$($c[0])': $($c[1])" }
+
+# tooling-problem-filter-steam-lobby-0152 (row 2224): a refused Steam lobby join is context; other Steam failures count.
+foreach ($said in @('[hos host] coop: host: Steam: ','[hos sead::MainThread] coop: multiplayer tab: Steam: ')) {
+    Check ((Get-ProblemKind ($said + 'Steam did not let this game into that lobby (a wrong code, the host left, or not friends)')) -eq 'context') "steam lobby context: $said"
+    Check ((Get-ProblemKind ($said + 'Steam could not make a lobby')) -eq 'problem') "steam lobby: another Steam failure counts: $said"
+}
+
+# tooling-problem-filter-room-taken-0152 (rows 2229, 2328): a taken room name is routine; another relay refusal counts.
+$said = '[hos host] coop: host: relay: the relay refused this host: '
+Check ((Get-ProblemKind ($said + 'another host has this room name (a host that just stopped keeps it for 30 seconds); trying again every 30 seconds')) -eq '') 'relay: room name taken is routine'
+Check ((Get-ProblemKind ($said + 'the relay is full; trying again every 30 seconds')) -eq 'problem') 'relay: another refusal counts'
+
+# tool-problem-filter-refusals-0152 (row 2305): two intended refusals are routine; other refusals count.
+$hit = '[hos host] coop: test hit Boss_Ganondrof 0x21a3f0c0: '
+$intro = '[hos host] coop: boss: Dm_ForestTemple_BossAppear: our game asked it again 21 s after it ended here, not taken (refused at the request): one intro per fight'
+Check ((Get-ProblemKind ($hit + 'refused, out of reach: it rides in a painting')) -eq '') 'test hit out of reach is routine'
+Check ((Get-ProblemKind ($hit + 'refused, another reason')) -eq 'problem') 'test hit: another refusal counts'
+foreach ($tail in @('', ' (asked as Dm_Other)')) { Check ((Get-ProblemKind ($intro + $tail)) -eq '') "late intro ask is routine: $tail" }
+Check ((Get-ProblemKind ($intro + ': our game did not take it')) -eq 'problem') 'late intro ask: a near miss counts'
+
+# tooling-problem-filter-denied-liveuse-0152 (row 2233): the host's own "no" is routine; the live use fallback is context.
+foreach ($tail in @('',' (and keeps them out)')) { Check ((Get-ProblemKind ('[hos host] coop: host: refused a connection, reason 9: the host did not let Mido in' + $tail)) -eq '') "denied join routine: $tail" }
+Check ((Get-ProblemKind '[hos host] coop: host: refused a connection, reason 9: the host did not let Mido in: send failed') -eq 'problem') 'denied join: a near miss counts'
+Check ((Get-ProblemKind '[hos sead::MainThread] coop: puppet: live use: P2 family bow off until the scene changes (3 mismatches in 10 s): their donor shows it') -eq 'context') 'live use fallback is context'
+
+# tooling-problem-filter-zzl-0152 (row 2267): four designed lines of kit v0.15.1 are routine; another reason or a count counts.
+foreach ($l in @(
+    '[hos host] coop: navi state: ours type 3 lock 1 hidden 0 target none, sending NAVI_STATE (not sent)',
+    '[hos host] coop: navi state: ours type 2 lock 0 hidden 0 target P2 (1.00 -2.50 0.00 from their body), sending NAVI_STATE (not sent)',
+    '[hos host] coop: navi: our Npc_Navi is out at 12.00 -3.50 0.25 from our Link, sending NAVI_SAMPLE (not sent)',
+    '[hos host] coop: unstuck: you kept falling: refused: unstuck: not while you are down (the ask was refused, in spot04)',
+    '[hos host] coop: unstuck: refused: unstuck: not while you are down',
+    '[hos host] coop: boss aim: Boss_Goma lost its target: slot 0 holds no actor for 1500 ms (kind 2): its own AI picks again (a slot is set from outside only while it holds an actor)',
+    '[hos host] coop: bosses: Boss_Goma: copy key eyeState (0x1a2b): 40 put back, 3 lag pairs, 34 catch-ups, 0 uncancelled, 0 refused'
+)) { Check ((Get-ProblemKind $l) -eq '') "row 2267 routine: $l" }
+foreach ($l in @(
+    '[hos host] coop: unstuck: you kept falling: refused: unstuck: not during a cutscene or a talk (the ask was refused, in spot04)',
+    '[hos host] coop: bosses: Boss_Goma: copy key eyeState (0x1a2b): 40 put back, 3 lag pairs, 34 catch-ups, 0 uncancelled, 1 refused',
+    '[hos host] coop: bosses: Boss_Goma: copy key eyeState (0x1a2b): 40 put back, 3 lag pairs, 33 catch-ups, 1 uncancelled, 0 refused'
+)) { Check ((Get-ProblemKind $l) -eq 'problem') "row 2267 problem: $l" }
+
+# fix-problem-filter-boss-asked-0152 (row 2368): the event ask note is routine; a longer line still counts.
+$asked = '[hos host] coop: boss: the game asked the event '
+foreach ($l in @(
+    '''Dm_SY_BancChangeArrive_InsideTheDekuTree_01'' (not taken)',
+    '''InsideTheDekuTree_BossArea_ShutIn'' (not taken): refused by co-op'
+)) { Check ((Get-ProblemKind ($asked + $l)) -eq '') "row 2368 routine: $l" }
+Check ((Get-ProblemKind ($asked + '''InsideTheDekuTree_BossArea_ShutIn'' (not taken): our game failed')) -eq 'problem') 'row 2368: a longer line counts'
+
+# fix-problem-filter-variation-put-0152 (rows 2376-2378): the feint test log of a copy's move is routine.
+$put = '[hos host] coop: bosses: Enemy_IronKnuckle_Black: variation put in, not taken yet: '
+foreach ($l in @('verb 112 plain (seq 1391)', 'verb 22 ''Quick'' (seq 3873)', 'verb 22 plain (seq 705) after 3 more plain')) {
+    Check ((Get-ProblemKind ($put + $l)) -eq '') "rows 2376-2378 routine: $l"
+}
+Check ((Get-ProblemKind ($put + 'verb 22 plain (seq 705): failed')) -eq 'problem') 'rows 2376-2378: a longer line counts'
+Check ((Get-ProblemKind '[hos host] coop: bosses: Enemy_IronKnuckle_Black: its own move made late was not taken') -eq 'problem') 'rows 2376-2378: other not-taken lines count'
+
+# fix-problem-filter-boss-cct-0152 (row 2386): the two designed one-writer notes of a boss copy are routine.
+$cct = '[hos host] coop: bosses: boss copy CCT: Enemy_DungeonBoss_Ganondorf: '
+foreach ($l in @('its own ask for move state 1 refused (its owner''s 2): one writer, the body stays in its owner''s state (design-boss-rally-0151 P-B)',
+    'own asks refused 1 while a copy (design-boss-rally-0151 P-B)')) {
+    Check ((Get-ProblemKind ($cct + $l)) -eq '') "row 2386 routine: $l"
+}
+Check ((Get-ProblemKind ($cct + 'own asks refused 36')) -eq 'problem') 'row 2386: other refused asks count'
+
+# tooling-problem-filter-run-teleport-0152 (row 2316): the designed refusal is routine; other teleport refusals count.
+Check ((Get-ProblemKind '[hos host] coop: rogue: /teleport refused: a run is on') -eq '') 'row 2316 routine'
+foreach ($l in @(
+    '[hos host] coop: rogue: /teleport refused: the target is gone',
+    '[hos host] warning: coop: teleport: stopped: the new scene did not settle: failed',
+    '[hos host] coop: teleport: B asked to come here: refused, reason 4'
+)) { Check ((Get-ProblemKind $l) -eq 'problem') "row 2316 problem: $l" }
+
 # filter-40 (0144): the designed Solo chat note is routine; other not-sent reasons count.
 foreach ($l in @('[hos host] coop: chat not sent (no session: Solo); the box stays open','[hos host] coop: chat not sent (co-op off: a code mod); the box stays open')) { Check ((Get-ProblemKind $l) -eq '') "filter-40 routine: $l" }
 foreach ($l in @('[hos host] coop: chat not sent (client reconnecting); the box stays open','[hos host] coop: chat not sent (the line was refused); the box stays open')) { Check ((Get-ProblemKind $l) -eq 'problem') "filter-40 problem: $l" }
+
+# rca-old-version-installs-0152: the newest 3 lines of logs\update-starts.txt (play.ps1 Write-KitUpdateLine) go in the
+# report as 'Update at start:' lines, masked as the rest; none without the file.
+$u0 = Join-Path $tmp 'upd'
+New-Item -ItemType Directory -Path $u0 -Force | Out-Null
+Check (@(Get-ProblemUpdateLines $u0).Count -eq 0) 'update lines: none without logs\update-starts.txt'
+[System.IO.File]::WriteAllLines((Join-Path $u0 'update-starts.txt'), [string[]]@(
+    '2026-12-20 10:00 UTC kit v0.14.3: update: checked: no newer release for this kit (v0.14.3)',
+    '2026-12-20 11:00 UTC kit v0.14.3: update: failed: the check: GitHub did not answer',
+    '', '2026-12-20 12:00 UTC kit v0.14.3: update: skipped: v0.15.0 is out; the player said no',
+    '2026-12-20 13:00 UTC kit v0.14.3: update: failed: the update to v0.15.0 ended 1: C:\Users\Testuser\Squadala is read-only'))
+$ul = @(Get-ProblemUpdateLines $u0)
+Check ($ul.Count -eq 3 -and $ul[0] -match 'failed: the check' -and $ul[2] -match 'ended 1') "update lines: the newest 3, blank lines left out [$($ul -join ' | ')]"
+$logU = New-Log 'upd_log.txt' 'abcdabcdabcdabcdabcdabcdabcd0152' @('[hos host] coop: boss: could not hand Gohma to Saria or Ruto')
+$repU = New-ProblemReport @($logU) @{ choice = 'on'; runs = @(); sent = [ordered]@{} } $u0 'kit: Squadala-v0.14.3 (release v0.14.3)' 'Testuser' 'TESTPC-01'
+$textU = ''
+if ($repU) {
+    $zU = [System.IO.Compression.ZipFile]::OpenRead($repU.Zip)
+    try { $rU = New-Object System.IO.StreamReader($zU.GetEntry('problem-report.txt').Open()); try { $textU = $rU.ReadToEnd() } finally { $rU.Dispose() } } finally { $zU.Dispose() }
+}
+Check (([regex]::Matches($textU, '(?m)^Update at start: ')).Count -eq 3) 'the report carries the 3 update lines'
+Check ($textU -match 'Update at start: .*the player said no' -and $textU -notmatch 'Testuser') 'the update lines are masked (no user name)'
 
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed) { Write-Host "$failed check(s) failed"; exit 1 }

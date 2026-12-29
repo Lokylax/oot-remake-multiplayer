@@ -31,6 +31,7 @@ bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
         was_in_ = false;
         tries_ = 0, next_ms_ = 0;
     }
+    if (f.asked) start_done_ = true;
     if (f.guest_in) {   // (in: a drop later is noticed; the start's join is done)
         was_in_ = true;
         start_done_ = true;
@@ -50,6 +51,10 @@ bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
         }
     }
     if (!drop_wanted) next_ms_ = 0;   // (turned off while a drop is tried: no more tries)
+    if (f.saving) {   // (a try that waits for the player's game to be saved is still that try)
+        if (next_ms_ != 0) next_ms_ = now_ms + kRetryMs;
+        return false;
+    }
     if (!start_done_ && !wanted && !start_once) {
         // (off at the start's moment: that join is spent. Turned on later in the game, it waits for a drop: a run
         // showed the switch joining the last game at once otherwise)
@@ -69,6 +74,7 @@ bool Planner::Tick(const Facts& f, std::uint64_t now_ms) {
     if (next_ms_ != 0 && f.idle && now_ms >= next_ms_) {
         if (tries_ >= kTries) {
             next_ms_ = 0;
+            gave_up_ = true;
             why_ = "gave up after " + std::to_string(kTries) + " tries";
             return false;
         }

@@ -107,6 +107,15 @@ inline std::atomic<bool>& SeedTradeShuffleFlag() {
 inline void SetSeedTradeShuffle(bool on) { SeedTradeShuffleFlag().store(on, std::memory_order_relaxed); }
 inline bool SeedTradeShuffle() { return SeedTradeShuffleFlag().load(std::memory_order_relaxed); }
 
+// Whether this run of the game plays a randomizer seed (set by the module's randomizer at its start; never in the
+// emulator build): kSeedGifts and CoopQuests::SeedQuests are shared only then.
+inline std::atomic<bool>& PlaysSeedFlag() {
+    static std::atomic<bool> on{false};
+    return on;
+}
+inline void SetPlaysSeed(bool on) { PlaysSeedFlag().store(on, std::memory_order_relaxed); }
+inline bool PlaysSeed() { return PlaysSeedFlag().load(std::memory_order_relaxed); }
+
 // Adds the counters to the shared list; returns how many were new.
 inline std::size_t Merge(std::optional<coop::host::SharedFlags>& shared) {
     std::vector<coop::host::FlagKey> keys;
@@ -143,6 +152,10 @@ public:
     }
     bool is_one_way(coop::host::FlagKey key) override { return inner_.is_one_way(key); }
     bool holds(coop::host::FlagKey key) override { return inner_.holds(key); }
+    bool holds_exact(const coop::protocol::FlagEntry& entry) override { return inner_.holds_exact(entry); }
+    // Row 1180: without it every key was known here, so one the game's table has not was tried each frame for ever.
+    Known known(coop::host::FlagKey key) override { return inner_.known(key); }
+    const char* refusal() override { return inner_.refusal(); }
     bool busy(coop::host::FlagKey key) override { return inner_.busy(key); }
     bool write_exact(const coop::protocol::FlagEntry& entry) override { return inner_.write_exact(entry); }
     bool write_load_back(const coop::protocol::FlagEntry& entry) override { return inner_.write_load_back(entry); }
@@ -233,6 +246,127 @@ inline std::size_t MergeGifts(std::optional<coop::host::SharedFlags>& shared) {
 // Does another player's gift flag (or shelf counter, in a seed with shops) wait in our game now?
 inline bool GiftWaits(std::uint32_t hash, bool in_event) {
     return in_event && IsGift(hash);
+}
+
+// fix-rando-once-gifts-0152: prizes of a seed whose "paid" Bool also runs a minigame, a tutorial or a house, so each
+// player was paid the seed's item again (reports/audit-rando-coop-locations-0152.md). Shared only in a seed (in the
+// base game each player's prize stays their own, as before), by the pickup rule, and each one lands only where the
+// game's own flow could have set it (SeedGiftWaits). Read from the romfs flows and prefab logic, OOTRR v0.9.1:
+// - The Zora diving game (MiniGame_Diving event 38): FirstClear pays the seed's item and sets Cleared; with it set,
+//   SecondClear pays a Red Rupee. Cleared also raises the running round's target from 5 rupees to 10 (events 113,
+//   133), so it never lands while our own round runs.
+// - The Treasure Chest Game (MiniGame_SequentialChoiceTreasure): the last room has two chests in one place, the
+//   prize chest while IsClear is 0 and the Red Rupee chest after. The prize flow deletes the prize chest and then
+//   sets IsClear; so does the hook as another player's IsClear lands (kTreasurePrizeChest, CoopObjects::Take).
+// - The Skulltula House's 100 tokens (GatheringTokenGold event 250): paid by the cursed father, who is gone once
+//   BacktoHuman is set. The healed father plays the healing itself (Reward100, no item) while the quest is not
+//   Complete, so both Bools wait for its Complete (CoopQuests::SeedQuests).
+// - The Market potion shop (Npc_Hylia_020_Shop_Child): the free bottle is paid while Started is 0, the Red Potion as
+//   the bug is caught. Started alone shuts the shop's door until a bug is caught in an empty bottle, so it lands only
+//   once the bug is gone and the shop is open here; and nothing lands in our own running tutorial.
+inline constexpr std::uint32_t kDivingCleared = 0x697507aau;
+inline constexpr std::uint32_t kDivingPlaying = 0x21f90ccdu;  // MiniGame_Diving_Playing: a round runs (not shared)
+inline constexpr std::uint32_t kTreasureCleared = 0xb599aeedu;
+inline constexpr std::uint32_t kSkullFatherHealed = 0x6768c297u;
+inline constexpr std::uint32_t kSkullHouseClean = 0xf13fb5a7u;
+inline constexpr std::uint32_t kBottleStarted = 0x39d7877du;
+inline constexpr std::uint32_t kBottleBugGone = 0x90fc9481u;
+inline constexpr std::uint32_t kBottleCleared = 0x4d62de75u;
+inline constexpr std::uint64_t kTreasurePrizeChest = 16881481538337649070ull;  // Obj_HrlCity_Shop_TBox_A_02, Market
+
+// The two house Bools are story flags too (coop_story.cpp: the family is cured for all, base game included); listed here
+// for a seed's wait (SeedGiftWaits): cured before our quest's Complete, nobody could be paid.
+inline constexpr std::array<GiftFlag, 7> kSeedGifts{{
+    {kDivingCleared, "MiniGame_Diving_Cleared", "the Zora diving game's prize"},
+    {kTreasureCleared, "MiniGame_ChoiceTreasure_IsClear", "the Treasure Chest Game's prize"},
+    {kSkullFatherHealed, "GatheringTokenGold_Father_BacktoHuman", "the 100 Gold Skulltula tokens' reward"},
+    {kSkullHouseClean, "KakarikoVillage_GatheringTokenGold_CleanUp", "the Skulltula House after the 100 tokens"},
+    {kBottleStarted, "Market_Item_Bottle_TutorialEvent_Started", "the Market potion shop's free bottle"},
+    {kBottleBugGone, "Market_Item_Bottle_TutorialEvent_Insect_Delete", "the Market potion shop's caught bug"},
+    {kBottleCleared, "Market_Item_Bottle_TutorialEvent_Cleared", "the Market potion shop's Red Potion"},
+}};
+
+inline bool IsSeedGift(std::uint32_t hash) {
+    return std::any_of(kSeedGifts.begin(), kSeedGifts.end(), [&](const GiftFlag& f) { return f.hash == hash; });
+}
+
+// What our own game shows now, for SeedGiftWaits; an unread value is nothing.
+struct SeedGiftHere {
+    bool in_event = false;
+    std::optional<bool> diving;            // kDivingPlaying
+    std::optional<bool> bottle_started;    // kBottleStarted
+    std::optional<bool> bottle_bug_gone;   // kBottleBugGone
+    std::optional<bool> bottle_cleared;    // kBottleCleared
+    std::optional<bool> tokens_complete;   // the quest GatheringTokenGold is at Complete
+};
+
+// Does another player's kSeedGifts flag wait in our game now? An unread value waits.
+inline bool SeedGiftWaits(std::uint32_t hash, const SeedGiftHere& here) {
+    if (!IsSeedGift(hash)) return false;
+    if (here.in_event) return true;
+    switch (hash) {
+    case kDivingCleared:
+        return here.diving.value_or(true);
+    case kSkullFatherHealed:
+    case kSkullHouseClean:
+        return !here.tokens_complete.value_or(false);
+    case kBottleCleared:  // our own tutorial runs: left to its end
+        return here.bottle_started.value_or(true) && !here.bottle_cleared.value_or(false);
+    case kBottleBugGone:
+        return !here.bottle_cleared.value_or(false);
+    case kBottleStarted:
+        return !here.bottle_cleared.value_or(false) || !here.bottle_bug_gone.value_or(false);
+    default:
+        return false;
+    }
+}
+
+// Adds kSeedGifts to the shared list; returns how many were new.
+inline std::size_t MergeSeedGifts(std::optional<coop::host::SharedFlags>& shared) {
+    std::vector<coop::host::FlagKey> keys;
+    if (shared) keys = shared->keys();
+    const std::size_t before = shared ? shared->size() : 0;
+    for (const GiftFlag& f : kSeedGifts) keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
+    shared = coop::host::SharedFlags(std::move(keys));
+    return shared->size() - before;
+}
+
+// fix-seed-tracker-marks-0153: OOTRR's tracker reads the player's own save (web/src/tracker/npc_flags.rs, v0.9.1), so a
+// check another player did stayed open on ours: the group shares the item, not its mark. Seed only, by the pickup rule,
+// and never while our Link is in an event. Each one's readers in the romfs (flows, Logic, AI, Banc):
+// - The Royal Family's Tomb song: the monument then shows its text and the two brothers their later talk; the scene
+//   that gives the (shared) item is not played again. The quest is shared already.
+// - The windmill man's scene and the lab dive: written as the scene plays, read by nothing in the game.
+// - Malon's egg talk: read by nothing in the game. A seed gives her gift once by it, and with the egg shuffled Talon
+//   wakes only once it is set.
+// - The Lost Dog's heart piece: the map's icon and the lady's greeting; what she pays goes by the quest (SeedQuests).
+// Not here: Get_MagicBeans, a number the bean seller's price and stock follow (each player buys their own beans).
+inline constexpr std::array<GiftFlag, 5> kSeedMarks{{
+    {0x4b415fbbu, "RoyalFamilyTomb_MelodyGet_Clear", "the Royal Family's Tomb song"},
+    {0xfcb3bc3bu, "HavePlayedEvent.PlayStormSong_Adult", "the windmill man's song"},
+    {0x75f20364u, "HavePlayedEvent.Npc_Hylia_045_AdultDivingChallenge", "the lab dive"},
+    {0x004f5535u, "HaveTalked_Special.Goto_HyruleCastle_Goto_HyruleCastle_AfterMalonAppear_Event38",
+     "Malon's gift at the castle"},
+    {0xf2fab510u, "SubEvent_FindRichard_GetHeartPiece", "the Lost Dog's prize"},
+}};
+
+inline bool IsSeedMark(std::uint32_t hash) {
+    return std::any_of(kSeedMarks.begin(), kSeedMarks.end(), [&](const GiftFlag& f) { return f.hash == hash; });
+}
+
+// Does another player's mark wait in our game now?
+inline bool SeedMarkWaits(std::uint32_t hash, bool in_event) {
+    return in_event && IsSeedMark(hash);
+}
+
+// Adds kSeedMarks to the shared list; returns how many were new.
+inline std::size_t MergeSeedMarks(std::optional<coop::host::SharedFlags>& shared) {
+    std::vector<coop::host::FlagKey> keys;
+    if (shared) keys = shared->keys();
+    const std::size_t before = shared ? shared->size() : 0;
+    for (const GiftFlag& f : kSeedMarks) keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
+    shared = coop::host::SharedFlags(std::move(keys));
+    return shared->size() - before;
 }
 
 } // namespace CoopShopSale

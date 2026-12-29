@@ -96,6 +96,7 @@ struct Cave {
     bool present = true;
     bool sticks = true;
     bool takes_zero = true;  // issue 194: the set-bool writes the node's value byte, 0 too (false: a 0 is not taken)
+    std::uint64_t dead_value = 0;  // fix-lizalfos-room-clear-guest-0152: a dead enemy's Dead output (0: none)
     int executes = 0;
     int zero_executes = 0;
     int mallocs = 0;
@@ -155,6 +156,9 @@ struct Cave {
                 ++executes;
                 const int plug = Asker::PlugOf(g.Get<std::uint32_t>(kBlock + ls::kNodeKey));
                 const auto value = g.Get<std::uint8_t>(kBlock + ls::kValueByte);
+                if (dead_value != 0 && g.Get<std::uint32_t>(kBlock + ls::kNodeKey) == coop::protocol::flag_hash("Dead")) {
+                    g.Put<std::uint8_t>(dead_value, value);
+                }
                 if (value == 0) ++zero_executes;
                 if (plug >= 0 && sticks && (value != 0 || takes_zero)) g.Put<std::uint8_t>(asker.ValueAt(plug), value);
             }
@@ -218,6 +222,39 @@ TEST_CASE("event result: the hold: a result guard waits until our result is set 
 
     h = CoopEventResult::HoldFor("KokiriForest", {}, none);
     CHECK_FALSE(h.Waits(cleared));  // only in its scene
+}
+
+TEST_CASE("event result: fix-forest-0013: a marked event's played mark is what its own asker sets") {
+    const std::string kPuzzle = "Dm_ForestTemple_0014";
+    const std::string kUnlock = "IceCavern_Room06_SilverToken_Unlock";
+    const auto solved = coop::protocol::flag_hash("ForestTemple_AmyPuzzleBoxCleard");
+    const auto unlocked = coop::protocol::flag_hash("IceCavern_Room06_Unlocked");
+    CHECK(CoopEventResult::PlayedFlag(kPuzzle) == "ForestTemple_AmyPuzzleBoxCleard");
+    CHECK(CoopEventResult::PlayedHash(kPuzzle) == solved);
+    CHECK(CoopEventResult::PlayedHash(kUnlock) == unlocked);
+    CHECK(CoopEventResult::PlayedFlag(kLadder) == "HavePlayedEvent." + kLadder);
+    CHECK(CoopEventResult::MarkerOf(kLadder) == nullptr);
+    REQUIRE(CoopEventResult::MarkerOf(kPuzzle) != nullptr);
+    CHECK(CoopEventResult::MarkerOf(kPuzzle)->writer == "Dm_ForestTemple_0013");
+
+    // Our result set: the mark lands, not the other scene's flag (which is not held at all).
+    const auto none = [](const std::string&) { return false; };
+    auto h = CoopEventResult::HoldFor("ForestTemple", {kPuzzle}, none);
+    CHECK(h.Releases(solved));
+    CHECK_FALSE(h.Releases(coop::protocol::flag_hash("HavePlayedEvent." + kPuzzle)));
+    h = CoopEventResult::HoldFor("IceCavern", {}, none);
+    CHECK(h.Waits(unlocked));  // the mark is its result guard too: one hold, one release
+    h = CoopEventResult::HoldFor("IceCavern", {kUnlock}, none);
+    CHECK(h.Releases(unlocked));
+    CHECK_FALSE(h.Waits(unlocked));
+
+    // The box puzzle's corner keeper waits while the puzzle is not SOLVED in our game (the hook's played() reads the
+    // mark), not only until the painting scene set it up: another game's pushes alone never complete ours.
+    CHECK_FALSE(CoopEventResult::FollowKeepers("ForestTemple", none).empty());
+    const auto before = CoopEventResult::FollowKeepers("ForestTemple", none).size();
+    const auto after =
+        CoopEventResult::FollowKeepers("ForestTemple", [&](const std::string& e) { return e == kPuzzle; }).size();
+    CHECK(after + 1 == before);
 }
 
 TEST_CASE("event result: the eye switch path's guards wait only for a class-asker event") {
@@ -420,6 +457,78 @@ TEST_CASE("event result: row 335: no swap through a constant, without a logic, o
     }
 }
 
+TEST_CASE("event result: p14: a floor another player dropped is swapped in our loaded room, by its shared flag") {
+    REQUIRE(CoopEventResult::FlagSwaps().size() == 1);
+    const auto& line = CoopEventResult::FlagSwaps()[0];
+    const std::string floor(line.actor), scene(line.scene);
+    constexpr std::uint64_t kFloor = 0x500000;
+    const std::array<float, 3> away{line.at[0] + 8.0f, line.at[1], line.at[2]};
+    const std::array<float, 3> on_it{line.at[0] + 1.0f, line.at[1], line.at[2] - 2.0f};
+    bool flag = false;
+    int asked = 0;
+    const auto on = [&](std::string_view n) {
+        ++asked;
+        return flag && n == line.flag;
+    };
+    Cave cave;
+    cave.Performer(floor, kFloor);
+    DeleteInput(cave.g, kFloor, kLatchByte);
+    cave.g.Put<char>(kFloor + 0x8000, 0);  // it plays no AS: nothing to wait for
+    CoopEventResult::Setter s(cave.Finder());
+    std::uint64_t now = 1000;
+    const auto run = [&](const std::optional<std::array<float, 3>>& link, std::uint64_t ms) {
+        for (const std::uint64_t until = now + ms; now < until;) {
+            s.Visit(scene);
+            s.Flags(on, link);
+            cave.Frame(s, now += 16);
+        }
+    };
+    SUBCASE("flag off: nothing, on: written once, no game call, the game takes it") {
+        run(away, 3000);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+        flag = true;
+        run(away, 100);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 1);
+        CHECK(cave.plays.empty());
+        CHECK(cave.executes == 0);
+        cave.performers.erase(floor);
+        run(away, 100);
+        CHECK(Noted(s.TakeNotes(), "is gone after our swap"));
+        cave.g.Put<std::uint8_t>(kLatchByte, 0);
+        run(away, 3000);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);  // once a visit
+    }
+    SUBCASE("our Link on it, or his place not known: it waits until he is off") {
+        flag = true;
+        run(on_it, 15000);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+        run(std::nullopt, 1000);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+        run(away, 100);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 1);
+    }
+    SUBCASE("our own floor fell (not at its placement): never written, a room loaded later still is") {
+        flag = true;
+        cave.performers.erase(floor);
+        run(away, 5000);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+        cave.Performer(floor, kFloor);
+        DeleteInput(cave.g, kFloor, kLatchByte);
+        run(away, CoopEventResult::kSwapLookMs + 100);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 1);
+    }
+    SUBCASE("another scene asks no flag") {
+        flag = true;
+        s.Visit(kDeku);  // no line of Gones either
+        s.Flags(on, away);
+        cave.Frame(s, now += 16);
+        CHECK(asked == 0);
+        CHECK(cave.g.Get<std::uint8_t>(kLatchByte) == 0);
+    }
+    // Under the floor, where the fallen one lies, is not on it.
+    CHECK_FALSE(CoopEventResult::OverSwap(line, {line.at[0], line.at[1] - 5.3f, line.at[2]}));
+}
+
 TEST_CASE("event result: row 335: SwapByteNot") {
     CoopLogicProbe::Plug plug;
     plug.value = 0;
@@ -493,9 +602,12 @@ TEST_CASE("event result: an output the asker writes back to 0 is not set, its fl
     s.Visit(kDeku);
     REQUIRE(s.Want(kLadder, kDeku));
     std::uint64_t now = 1000;
-    for (int f = 0; f < 300; ++f) cave.Frame(s, now += 16);  // past kTryMs
+    for (int f = 0; f < 1500; ++f) cave.Frame(s, now += 16);  // past kSetTries tries of kTryMs, kRetryGapMs apart
     CHECK_FALSE(s.Applied().contains(kLadder));
-    CHECK(Noted(s.TakeNotes(), "an output did not stay 1"));
+    const auto notes = s.TakeNotes();
+    CHECK(Noted(notes, "try 1 of 3 ended, again in 5 s"));
+    CHECK(Noted(notes, "(an output did not stay 1; output "));
+    CHECK(Noted(notes, "its flags stay held until we leave the dungeon or load"));
     // Not tried again this visit; a new visit tries again.
     const int before = cave.executes;
     s.Want(kLadder, kDeku);
@@ -515,10 +627,118 @@ TEST_CASE("event result: no asker here: nothing set, the flags stay held") {
     s.Visit(kDeku);
     REQUIRE(s.Want(kLadder, kDeku));
     std::uint64_t now = 1000;
-    for (int f = 0; f < 300; ++f) cave.Frame(s, now += 16);
+    for (int f = 0; f < 1500; ++f) cave.Frame(s, now += 16);
     CHECK_FALSE(s.Applied().contains(kLadder));
     CHECK(cave.executes == 0);
-    CHECK(Noted(s.TakeNotes(), "our asker not found"));
+    CHECK(Noted(s.TakeNotes(), "(our asker not found; output 0: 0 set-bools, read 0 after a set on 0 frames): its flags"));
+}
+
+TEST_CASE("fix-block-waits-room-event-0152: an asker deleted by its own result's flag counts as set") {
+    // Owner, rc3, Dodongo's Cavern room 19: the other game's Room19_EventFinish landed and deleted our asker before our
+    // set; three tries missed, the played flag stayed held and the pushed block never moved here.
+    const std::string event = "DodongoCavern_Gimmick_SwitchShutter_Room19";
+    Cave cave;
+    cave.present = false;
+    CoopEventResult::Setter s(cave.Finder());
+    bool flag = true;
+    const auto on = [&](std::string_view n) { return flag && n == "DodongoCavern_Room19_EventFinish"; };
+    std::uint64_t now = 1000;
+    const auto run = [&](int frames) {
+        for (int f = 0; f < frames; ++f) {
+            s.Visit(kDodongo);
+            s.Flags(on, std::nullopt);
+            cave.Frame(s, now += 16);
+        }
+    };
+    run(1);
+    REQUIRE(s.Want(event, kDodongo));
+    SUBCASE("the flag is on: set, at once, no game call of ours") {
+        run(5);
+        CHECK(s.Applied().contains(event));
+        CHECK(cave.executes == 0);
+        CHECK(Noted(s.TakeNotes(), "our asker is gone by its own result: DodongoCavern_Room19_EventFinish"));
+        // Its played flag lands then, and no block of the room waits any more.
+        const auto none = [](const std::string&) { return false; };
+        CHECK(CoopEventResult::HoldFor(kDodongo, s.Applied(), none).Releases(CoopEventResult::PlayedHash(event)));
+        CHECK_FALSE(CoopEventResult::FollowKeepers(kDodongo, [&](const std::string& e) {
+                        return s.Applied().contains(e);
+                    }).contains(0xfc81551012767634ULL));
+    }
+    SUBCASE("the flag is off: our room may load yet, held as before") {
+        flag = false;
+        run(1500);
+        CHECK_FALSE(s.Applied().contains(event));
+        CHECK(Noted(s.TakeNotes(), "its flags stay held"));
+    }
+    SUBCASE("our asker is still here: our own set, as before") {
+        cave.asker.Build(cave.g);
+        cave.present = true;
+        run(300);
+        CHECK(s.Applied().contains(event));
+        CHECK(cave.executes > 0);
+    }
+}
+
+TEST_CASE("fix-owner-deku-blocks-resync-0152: a set that missed is tried again: our asker that loads later is set") {
+    // The Deku basement block's event: our Link came near before its room was in; one miss held its flags and the
+    // block (a follow keeper) for the whole visit.
+    Cave cave;
+    cave.asker.Build(cave.g);
+    cave.present = false;
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDeku);
+    REQUIRE(s.Want(kLadder, kDeku));
+    std::uint64_t now = 1000;
+    for (int f = 0; f < 250; ++f) cave.Frame(s, now += 16);  // past kTryMs: the first try ends
+    CHECK(Noted(s.TakeNotes(), "(our asker not found; output 0: 0 set-bools, read 0 after a set on 0 frames): try 1 of 3"));
+    cave.present = true;  // the room loads
+    for (int f = 0; f < 200; ++f) cave.Frame(s, now += 16);  // the gap waits: nothing set yet
+    CHECK(cave.executes == 0);
+    for (int f = 0; f < 300; ++f) cave.Frame(s, now += 16);  // the second try
+    CHECK(s.Applied().contains(kLadder));
+    const auto notes = s.TakeNotes();
+    CHECK(Noted(notes, "try 2 of 3"));
+    CHECK_FALSE(Noted(notes, "its flags stay held"));
+}
+
+TEST_CASE("fix-owner-deku-blocks-resync-0152: the title ends the visit, also back in the same scene") {
+    Cave cave;
+    cave.asker.Build(cave.g);
+    cave.sticks = false;
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDeku);
+    REQUIRE(s.Want(kLadder, kDeku));
+    std::uint64_t now = 1000;
+    for (int f = 0; f < 1500; ++f) cave.Frame(s, now += 16);  // every try ends unset
+    REQUIRE_FALSE(s.Applied().contains(kLadder));
+    const int before = cave.executes;
+    s.Want(kLadder, kDeku);
+    cave.Frame(s, now += 16);
+    CHECK(cave.executes == before);  // not again this visit
+    s.Leave();  // the title; the save loads back into the Deku Tree
+    CHECK(Noted(s.TakeNotes(), "the visit in InsideTheDekuTree ends"));
+    s.Visit(kDeku);
+    CHECK(s.Want(kLadder, kDeku));
+    cave.Frame(s, now += 16);
+    CHECK(cave.executes == before + 1);
+}
+
+TEST_CASE("fix-owner-deku-blocks-resync-0152: a set under way when the title comes counts nowhere") {
+    Cave cave;
+    cave.asker.Build(cave.g);
+    cave.present = false;
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit(kDeku);
+    REQUIRE(s.Want(kLadder, kDeku));
+    std::uint64_t now = 1000;
+    cave.Frame(s, now += 16);  // begun, our asker not loaded yet
+    s.Leave();
+    cave.Frame(s, now += 16);  // it ends now
+    s.Visit(kDeku);
+    cave.present = true;
+    CHECK(s.Want(kLadder, kDeku));  // not ended in the new visit: wanted again
+    for (int f = 0; f < 20; ++f) cave.Frame(s, now += 16);
+    CHECK(s.Applied().contains(kLadder));
 }
 
 TEST_CASE("event result: our asker gone after our set (its graph took the result) counts as set") {
@@ -668,6 +888,29 @@ TEST_CASE("event result: a wanted event is dropped once our game played it or we
     CHECK_FALSE(s.Applied().contains(kLadder));
 }
 
+TEST_CASE("event result: fix-forest-0013: our own set of a marked event's EventFinish raises its mark: still counts as set") {
+    // The mark is what our asker's EventFinish sets, so "played" turns true in the middle of our own set.
+    for (const bool deleted : {false, true}) {  // room 06's graph also deletes its asker by the mark
+        const std::string event = deleted ? "IceCavern_Room06_SilverToken_Unlock" : "Dm_ForestTemple_0014";
+        const std::string scene = deleted ? "IceCavern" : "ForestTemple";
+        Cave cave;
+        cave.asker.Build(cave.g);
+        CoopEventResult::Setter s(cave.Finder());
+        const auto played = [&](const std::string& e) { return e == event && cave.Value(1) == 1; };
+        s.Visit(scene, played);
+        REQUIRE(s.Want(event, scene));
+        std::uint64_t now = 1000;
+        for (int f = 0; f < 20 && !s.Applied().contains(event); ++f) {
+            s.Visit(scene, played);
+            cave.Frame(s, now += 16);
+            if (deleted && cave.Value(1) == 1) cave.present = false;
+        }
+        CHECK(s.Applied().contains(event));
+        CHECK(cave.executes == 2);
+        CHECK_FALSE(Noted(s.TakeNotes(), "not set here"));
+    }
+}
+
 namespace {
 constexpr std::uint64_t kGtg02Counter = 0xb1f683aa91daf209ULL;
 const std::vector<std::uint64_t> kGtg02Tokens = {0x0e741bc26e2c0697ULL, 0x1da71f60ac02ec12ULL, 0x4ab44ec9fa62841eULL,
@@ -684,7 +927,10 @@ TEST_CASE("event result: the trigger table covers silver rupees, kills and share
             if (t.kind == CoopEventResult::Trigger::key) counter = counter || t.id == kGtg02Counter;
             if (t.kind == CoopEventResult::Trigger::token && t.group == kGtg02Counter) tokens.insert(t.id);
         }
-        if (t.kind == CoopEventResult::Trigger::flag && t.name == "ForestTemple_DefeatAmy") flag = true;
+        if (t.kind == CoopEventResult::Trigger::flag && t.name == "ForestTemple_After_Appearance_TreasureChest") flag = true;
+        // fix-eye-switches-invert-bool-0153: read through an inverter, these only lower their trigger: no line
+        CHECK(t.name != "ForestTemple_AmyPuzzleBoxCleard");
+        CHECK(t.name != "ForestTemple_DefeatAmy");
         // g3-objects shares Jabu room 14's water flags: the upper switch's trigger reads one, so it waits too
         if (t.kind == CoopEventResult::Trigger::flag && t.name == "Gimmick_Insidejabujabu_Updown_MoveWater" &&
             t.event == "InsideJabuJabuBellyRoom14StepSwitch")
@@ -746,6 +992,10 @@ TEST_CASE("event result: a shared trigger flag waits until our game played the e
     REQUIRE(CoopEventResult::IsEnemyClear("ForestTemple_Room25_CandleLight_ShutterOpen"));
     CHECK_FALSE(CoopEventResult::HoldFor("ForestTemple", {}, [](const std::string&) { return false; })
                     .Waits(coop::protocol::flag_hash("ForestTemple_DefeatAmy")));
+    // the solved flag of the Forest Temple's box puzzle, which its trigger reads negated: not held for the trigger (in
+    // the temple it still waits as its event's played mark: PlayedMarkers, CoopDungeon::HeldIn)
+    CHECK_FALSE(CoopEventResult::HoldFor("ForestTemple", {}, [](const std::string&) { return false; })
+                    .Waits(coop::protocol::flag_hash("ForestTemple_AmyPuzzleBoxCleard")));
     // a class-asker event's counter: our result set this visit but the played flag not landed yet: still waits
     const auto h = CoopEventResult::HoldFor("GerudoTrainingGround", {"GerudoTrainingGround_02_SilverToken_Unlock"},
                                             [](const std::string&) { return false; });
@@ -867,11 +1117,16 @@ TEST_CASE("B1 Dark Link: his room runs its own clear, each game's Dark Link dies
     CHECK(CoopEventResult::HoldFor("WaterTemple", {}, none).Waits(cleared));
     CHECK_FALSE(CoopEventResult::HoldFor("WaterTemple", {}, [&](const std::string& e) { return e == event; })
                     .Waits(cleared));
-    // A player in the temple with no Dark Link: the clear is given up after kClearFallbackMs, his flags land.
+    // A player in the temple with no Dark Link: after kClearFallbackMs the clear replays here (fix-lockroom-clear-0152);
+    // a replay that ends without landing gives it up, and his flags land.
     const std::vector<std::string> held{event};
     CHECK(s.GivenUp(held, 1000).empty());
     CHECK(s.GivenUp(held, 1000 + CoopEventResult::kLockFallbackMs).empty());
-    CHECK(s.GivenUp(held, 1000 + CoopEventResult::kClearFallbackMs) == std::set<std::string>{event});
+    s.TakeNotes();
+    CHECK(s.GivenUp(held, 1000 + CoopEventResult::kClearFallbackMs).empty());
+    const auto replayed = s.TakeNotes();
+    REQUIRE(replayed.size() == 1);
+    CHECK(replayed[0].find("the room clear replays for everyone") != std::string::npos);
     CHECK(CoopEventResult::HoldFor("WaterTemple", {}, none, nullptr, {event}).Releases(cleared));
     // kTriggers: Dark Link is the only kill row reading IsDeathEventPlay; it is no copy kept, no result set.
 }
@@ -1178,10 +1433,290 @@ TEST_CASE("owner option A: an enemy clear is given up kClearFallbackMs after it 
     const std::vector<std::string> held{clear};
     CHECK(s.GivenUp(held, 1000).empty());
     CHECK(s.GivenUp(held, 1000 + CoopEventResult::kLockFallbackMs).empty());  // not the 10 s of a plain lock
-    // our Link in an event (a kill near it waits): the clock starts again
+    // our Link in an event (a kill near it waits): the clock stops
     CHECK(s.GivenUp(held, 20000, true).empty());
     CHECK(s.GivenUp(held, 1000 + CoopEventResult::kClearFallbackMs).empty());
-    CHECK(s.GivenUp(held, 20000 + CoopEventResult::kClearFallbackMs - 1).empty());
-    CHECK(s.GivenUp(held, 20000 + CoopEventResult::kClearFallbackMs) == std::set<std::string>{clear});
-    CHECK(s.TakeNotes().size() == 1);
+    CHECK(s.Wanted().empty());
+    // fix-lizalfos-room-clear-guest-0152: only the event's own time (9 s here) is added, not the whole 30 s again
+    CHECK(s.GivenUp(held, 10000 + CoopEventResult::kClearFallbackMs - 1).empty());
+    CHECK(s.Wanted().empty());
+    // fix-lockroom-clear-0152: the fallback sets our asker's result (the room clear replays here); its flags land
+    // only if that set ends without landing
+    CHECK(s.GivenUp(held, 10000 + CoopEventResult::kClearFallbackMs).empty());
+    CHECK(s.Wanted() == std::vector<std::string>{clear});
+    const auto notes = s.TakeNotes();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("never died in our walk") != std::string::npos);
+    CHECK(s.GivenUp(held, 99999).empty());
+    CHECK(s.Wanted().size() == 1);  // asked once
+}
+
+TEST_CASE("fix-deku-blocks-0152: a follow keeper's step switch is known, a hammer switch's is not") {
+    const auto deku = CoopEventResult::FollowSpots("InsideTheDekuTree");
+    REQUIRE(deku.contains(0x83a1177e914c9c03ULL));
+    CHECK(deku.at(0x83a1177e914c9c03ULL)[0] == doctest::Approx(-10.2f));
+    CHECK(deku.at(0x83a1177e914c9c03ULL)[2] == doctest::Approx(-9.0f));
+    CHECK(!CoopEventResult::FollowSpots("FireTemple").contains(0x036315ba2c3705b6ULL));  // hammer switch: held whole
+    // The only other one: Dodongo room 12's Amos statue. A new switch line that lets one more keeper follow shows here.
+    CHECK(deku.size() == 1);
+    const auto dodongo = CoopEventResult::FollowSpots("DodongoCavern");
+    CHECK(dodongo.size() == 5);  // and room 19's four push blocks (fix-block-waits-room-event-0152)
+    REQUIRE(dodongo.contains(0xfc81551012767634ULL));
+    CHECK(dodongo.at(0xfc81551012767634ULL)[0] == doctest::Approx(0.3f));
+    CHECK_FALSE(dodongo.contains(0x56b7b1d67ffe622bULL));  // room 2's Armos statue: held whole
+    REQUIRE(dodongo.contains(0x8342f68da2a61311ULL));
+    CHECK(dodongo.at(0x8342f68da2a61311ULL)[0] == doctest::Approx(-49.0f));
+    for (const char* scene : {"FireTemple", "ForestTemple", "InsideGanonCastle", "SpiritTemple"}) {
+        CHECK(CoopEventResult::FollowSpots(scene).empty());
+    }
+    const auto water = CoopEventResult::FollowSpots("WaterTemple");
+    CHECK(water.size() == 1);
+    CHECK(water.contains(0xce77a8f0da18626cULL));  // room 14's block
+}
+
+TEST_CASE("fix-owner-dodongo-lizalfos-chest-0152: an enemy clear's kill actors as our walk shows them, one line a change") {
+    const std::string clear = "DodongoCavern_Gimmick_DefeatLizalfos02";
+    REQUIRE(CoopEventResult::IsEnemyClear(clear));
+    constexpr std::uint64_t kA = 0x155ce1b2ba5028cf;  // its two Lizalfos (kTriggers)
+    constexpr std::uint64_t kB = 0x23456e4b5b005315;
+    std::map<std::uint64_t, bool> walk{{kA, true}};  // A alive, B not in our walk
+    const auto seen = [&walk](std::uint64_t h) -> std::optional<bool> {
+        const auto w = walk.find(h);
+        return w == walk.end() ? std::nullopt : std::optional<bool>(w->second);
+    };
+    const auto not_played = [](const std::string&) { return false; };
+    auto foes = CoopEventResult::EnemyClearFoes("DodongoCavern", seen, not_played);
+    std::map<std::uint64_t, CoopEventResult::ClearFoe> state;
+    for (const auto& f : foes) {
+        if (f.event == clear) state[f.hash] = f.state;
+    }
+    REQUIRE(state.size() == 2);
+    CHECK(state[kA] == CoopEventResult::ClearFoe::alive);
+    CHECK(state[kB] == CoopEventResult::ClearFoe::absent);
+    // another scene, or the event played here: nothing
+    for (const auto& f : CoopEventResult::EnemyClearFoes("ForestTemple", seen, not_played)) CHECK(f.event != clear);
+    const auto played = [&clear](const std::string& e) { return e == clear; };
+    for (const auto& f : CoopEventResult::EnemyClearFoes("DodongoCavern", seen, played)) CHECK(f.event != clear);
+    // the lines
+    using CoopEventResult::ClearFoe;
+    const CoopEventResult::ClearFoeSeen a{clear, kA, ClearFoe::alive};
+    CHECK(CoopEventResult::ClearFoeLine(a, std::nullopt)->find("is in our walk, alive") != std::string::npos);
+    const CoopEventResult::ClearFoeSeen gone{clear, kA, ClearFoe::absent};
+    CHECK(CoopEventResult::ClearFoeLine(gone, ClearFoe::alive)->find("no death seen here") != std::string::npos);
+    CHECK_FALSE(CoopEventResult::ClearFoeLine(gone, ClearFoe::dead));    // gone after its death: counted
+    CHECK_FALSE(CoopEventResult::ClearFoeLine(gone, std::nullopt));      // never in our walk: no line
+    const CoopEventResult::ClearFoeSeen dead{clear, kA, ClearFoe::dead};
+    CHECK(CoopEventResult::ClearFoeLine(dead, ClearFoe::alive)->find("0x155ce1b2ba5028cf died here") != std::string::npos);
+    CHECK(CoopEventResult::ClearFoeLine(a, ClearFoe::dead)->find("alive again") != std::string::npos);
+}
+
+TEST_CASE("fix-owner-dodongo-lizalfos-chest-0152: an enemy clear's fallback held back by our Link's event is said once") {
+    CoopEventResult::Setter s([](CoopPuppet::Guest&, std::uint64_t, std::span<const std::string_view>,
+                                 const std::array<float, 3>&, float) { return std::vector<std::uint64_t>{}; });
+    const std::string clear = "DodongoCavern_Gimmick_DefeatLizalfos01";
+    REQUIRE(CoopEventResult::IsEnemyClear(clear));
+    s.Visit("DodongoCavern");
+    const std::vector<std::string> held{clear};
+    CHECK(s.GivenUp(held, 1000, true).empty());
+    CHECK(s.TakeNotes().empty());
+    CHECK(s.GivenUp(held, 1000 + CoopEventResult::kClearFallbackMs, true).empty());
+    const auto notes = s.TakeNotes();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("our Link is in an event") != std::string::npos);
+    CHECK(s.GivenUp(held, 2000 + CoopEventResult::kClearFallbackMs, true).empty());
+    CHECK(s.TakeNotes().empty());  // once
+    // the event ends: the fallback runs kClearFallbackMs from its last frame, as before
+    const std::uint64_t last = 2000 + CoopEventResult::kClearFallbackMs;
+    CHECK(s.GivenUp(held, last + CoopEventResult::kClearFallbackMs).empty());  // fix-lockroom-clear-0152: replays
+    const auto replayed = s.TakeNotes();
+    REQUIRE(replayed.size() == 1);
+    CHECK(replayed[0].find("the room clear replays for everyone") != std::string::npos);
+}
+
+TEST_CASE("fix-lockroom-clear-0152: every enemy of a lock room dead here: the room clear replays for everyone") {
+    using CoopEventResult::ClearFoe;
+    const std::string clear = "DodongoCavern_Gimmick_DefeatLizalfos02";
+    constexpr std::uint64_t kA = 0x155ce1b2ba5028cf;  // its two Lizalfos (kTriggers)
+    constexpr std::uint64_t kB = 0x23456e4b5b005315;
+    // which rooms are all dead: each enemy dead now, or gone after our walk showed it dead
+    const std::vector<CoopEventResult::ClearFoeSeen> both_dead{{clear, kA, ClearFoe::dead}, {clear, kB, ClearFoe::dead}};
+    CHECK(CoopEventResult::ClearsAllDead(both_dead, {}) == std::set<std::string>{clear});
+    const std::vector<CoopEventResult::ClearFoeSeen> one_gone{{clear, kA, ClearFoe::dead}, {clear, kB, ClearFoe::absent}};
+    CHECK(CoopEventResult::ClearsAllDead(one_gone, {kB}) == std::set<std::string>{clear});
+    const std::vector<CoopEventResult::ClearFoeSeen> one_up{{clear, kA, ClearFoe::dead}, {clear, kB, ClearFoe::alive}};
+    CHECK(CoopEventResult::ClearsAllDead(one_up, {kA, kB}).empty());
+    // one that left our walk alive (unloaded, or never made here) did not die here: the 30 s fallback's case
+    CHECK(CoopEventResult::ClearsAllDead(one_gone, {}).empty());
+    CHECK(CoopEventResult::ClearsAllDead(one_gone, {kA}).empty());
+    const std::vector<CoopEventResult::ClearFoeSeen> elsewhere{{clear, kA, ClearFoe::absent}, {clear, kB, ClearFoe::absent}};
+    CHECK(CoopEventResult::ClearsAllDead(elsewhere, {}).empty());  // another room: never seen here
+    CoopEventResult::SetAllDead("DodongoCavern", {clear});
+    CHECK(CoopEventResult::AllDead("DodongoCavern") == std::set<std::string>{clear});
+    CHECK(CoopEventResult::AllDead("ForestTemple").empty());
+    CoopEventResult::SetAllDead("", {});
+
+    // the host cleared the room (its played flag waits here), both Lizalfos are dead in our walk and our own clear
+    // does not play: kClearReplayMs later our asker's result is set, long before the 30 s fallback
+    CoopEventResult::Setter s([](CoopPuppet::Guest&, std::uint64_t, std::span<const std::string_view>,
+                                 const std::array<float, 3>&, float) { return std::vector<std::uint64_t>{}; });
+    s.Visit("DodongoCavern");
+    const std::vector<std::string> held{clear};
+    const std::set<std::string> dead{clear};
+    CHECK(s.GivenUp(held, 1000, false, {}).empty());
+    CHECK(s.GivenUp(held, 2000, false, dead).empty());
+    CHECK(s.GivenUp(held, 2000 + CoopEventResult::kClearReplayMs - 1, false, dead).empty());
+    CHECK(s.Wanted().empty());
+    CHECK(s.GivenUp(held, 2000 + CoopEventResult::kClearReplayMs, false, dead).empty());  // set, not given up
+    CHECK(s.Wanted() == std::vector<std::string>{clear});
+    const auto notes = s.TakeNotes();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("every enemy of the room is dead in our walk") != std::string::npos);
+    CHECK(notes[0].find("the room clear replays for everyone") != std::string::npos);
+    CHECK(s.GivenUp(held, 99999, false, dead).empty());
+    CHECK(s.Wanted().size() == 1);  // asked once a visit
+
+    // an enemy alive again (a reload re-made it) starts the clock again; our Link in an event holds it
+    CoopEventResult::Setter t([](CoopPuppet::Guest&, std::uint64_t, std::span<const std::string_view>,
+                                 const std::array<float, 3>&, float) { return std::vector<std::uint64_t>{}; });
+    t.Visit("DodongoCavern");
+    CHECK(t.GivenUp(held, 1000, false, dead).empty());
+    CHECK(t.GivenUp(held, 3000, false, {}).empty());
+    CHECK(t.GivenUp(held, 4000, false, dead).empty());
+    CHECK(t.GivenUp(held, 1000 + CoopEventResult::kClearReplayMs, false, dead).empty());
+    CHECK(t.Wanted().empty());
+    CHECK(t.GivenUp(held, 4000 + CoopEventResult::kClearReplayMs, true, dead).empty());  // in an event
+    CHECK(t.Wanted().empty());
+    // that event over: our room's own clear, which waited behind it, has the whole time again
+    CHECK(t.GivenUp(held, 4001 + CoopEventResult::kClearReplayMs, false, dead).empty());
+    CHECK(t.Wanted().empty());
+    CHECK(t.GivenUp(held, 4000 + 2 * CoopEventResult::kClearReplayMs, false, dead).empty());
+    CHECK(t.Wanted() == std::vector<std::string>{clear});
+
+    // a save loaded back into the same scene before the set was done: the new visit asks the replay again
+    t.Leave();
+    t.TakeNotes();
+    t.Visit("DodongoCavern");
+    CHECK(t.GivenUp(held, 50000, false, dead).empty());
+    CHECK(t.TakeNotes().empty());
+    CHECK(t.GivenUp(held, 50000 + CoopEventResult::kClearReplayMs, false, dead).empty());
+    const auto again = t.TakeNotes();
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].find("the room clear replays for everyone") != std::string::npos);
+}
+
+namespace {
+// One bool output plug "Dead" in the live logic of the enemy at `actor`; returns its value's address.
+std::uint64_t BuildDead(FakeGuest& g, std::uint64_t actor) {
+    const std::uint64_t base = actor + 0x1000;
+    g.Put<std::uint64_t>(actor + p::kActorLogic, base);
+    g.Put<std::uint64_t>(base + p::kLogicInner, base + 0x1000);
+    g.Put<std::uint64_t>(base + 0x1000 + p::kLogicState, 5);
+    g.Put<std::uint64_t>(base + 0x1000 + p::kLogicTable, base + 0x2000);
+    g.Put<std::uint64_t>(base + 0x2000 + p::kTableRootHolder, base + 0x3000);
+    g.Put<std::uint64_t>(base + 0x3000 + p::kRoot, base + 0x4000);
+    g.Put<std::uint32_t>(base + 0x4000 + p::kKey, coop::protocol::flag_hash("Dead") ^ 7u);
+    g.Put<std::uint8_t>(base + 0x4000 + p::kType, CoopLogicProbe::kBool);
+    g.Put<std::uint64_t>(base + 0x4000 + p::kValue, (base + 0x5000) | 2);
+    g.Put<std::uint8_t>(base + 0x5000, 0);
+    return base + 0x5000;
+}
+}  // namespace
+
+TEST_CASE("fix-lizalfos-room-clear-guest-0152: a dead copy still standing is counted, then the result is set") {
+    // Player log 12-23, the second Lizalfos room: the copy's life was 0, its body stood for over 8 s, its Dead never rose.
+    const std::string clear = "DodongoCavern_Gimmick_DefeatLizalfos02";
+    const std::string foe = "Enemy_MiddleBoss_Lizalfos";
+    constexpr std::uint64_t kFoe = 0x60000;
+    Cave cave;
+    cave.performers[foe] = kFoe;
+    cave.dead_value = BuildDead(cave.g, kFoe);
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit("DodongoCavern");
+    const std::vector<std::string> held{clear};
+    const std::set<std::string> dead{clear};
+    CoopEventResult::DeadCopies copies;
+    copies.standing.push_back({clear, 0x23456e4b5b005315, kFoe, foe, {94.3f, 114.9f, -49.0f}});
+    copies.copies.insert(clear);
+    CHECK(s.GivenUp(held, 1000, false, dead, std::nullopt, copies).empty());
+    cave.Frame(s, 1000);
+    CHECK(cave.executes == 0);  // its own death may still end
+    const std::uint64_t due = 1000 + CoopEventResult::kClearReplayMs;
+    CHECK(s.GivenUp(held, due, false, dead, std::nullopt, copies).empty());
+    CHECK(s.Wanted().empty());  // our room's own clear first
+    for (std::uint64_t f = 0; f < 6; ++f) cave.Frame(s, due + 16 * f);
+    CHECK(cave.g.Get<std::uint8_t>(cave.dead_value) == 1);
+    CHECK(cave.executes == 1);
+    CHECK(Noted(s.TakeNotes(), "its Dead is 1"));
+    CHECK(s.GivenUp(held, due + CoopEventResult::kCountedMs - 1, false, dead, std::nullopt, copies).empty());
+    CHECK(s.Wanted().empty());
+    CHECK(s.GivenUp(held, due + CoopEventResult::kCountedMs, false, dead, std::nullopt, copies).empty());
+    CHECK(s.Wanted() == held);  // our room did not take it: the result, as before
+
+    // gone from the walk before it was counted: nothing is written into it
+    CoopEventResult::Setter t(cave.Finder());
+    t.Visit("DodongoCavern");
+    CHECK(t.GivenUp(held, 1000, false, dead, std::nullopt, copies).empty());
+    CHECK(t.GivenUp(held, due, false, dead, std::nullopt, copies).empty());
+    CHECK(t.GivenUp(held, due + 16, false, dead, std::nullopt, {}).empty());
+    const int before = cave.executes;
+    cave.Frame(t, due + 16);
+    CHECK(cave.executes == before);
+}
+
+TEST_CASE("fix-lizalfos-room-clear-guest-0152: a clear no other player's played flag came for replays after 30 s") {
+    const auto none = [](CoopPuppet::Guest&, std::uint64_t, std::span<const std::string_view>,
+                         const std::array<float, 3>&, float) { return std::vector<std::uint64_t>{}; };
+    const std::string clear = "DodongoCavern_Gimmick_DefeatLizalfos01";
+    const std::set<std::string> dead{clear};
+    CoopEventResult::DeadCopies copies;
+    copies.copies.insert(clear);
+    CoopEventResult::Setter s(none);  // the owner killed them and left before its clear played
+    s.Visit("DodongoCavern");
+    CHECK(s.GivenUp({}, 1000, false, dead, std::nullopt, copies).empty());
+    CHECK(s.GivenUp({}, 999 + CoopEventResult::kClearFallbackMs, false, dead, std::nullopt, copies).empty());
+    CHECK(s.Wanted().empty());
+    CHECK(s.GivenUp({}, 1000 + CoopEventResult::kClearFallbackMs, false, dead, std::nullopt, copies).empty());
+    CHECK(s.Wanted() == std::vector<std::string>{clear});
+
+    CoopEventResult::Setter solo(none);  // our own kills (solo, co-op idle): the game's own clear, never ours
+    solo.Visit("DodongoCavern");
+    CHECK(solo.GivenUp({}, 1000, false, dead).empty());
+    CHECK(solo.GivenUp({}, 1000 + 4 * CoopEventResult::kClearFallbackMs, false, dead).empty());
+    CHECK(solo.Wanted().empty());
+
+    CHECK(CoopEventResult::OnlyKills(clear));
+    CHECK(CoopEventResult::OnlyKills("ForestTemple_Room04_OpenDoor_AppearTBox"));
+    CHECK_FALSE(CoopEventResult::OnlyKills("SpritTemple_Room22_OpenShutter"));  // it waits for more than its kill
+    CHECK_FALSE(CoopEventResult::OnlyKills("FocusOnGimmick_FireTemple_FlareDancer02"));  // a counter, no kill line
+
+    CoopEventResult::SetDeadCopies("DodongoCavern", copies);
+    CHECK(CoopEventResult::DeadCopiesOf("DodongoCavern").copies == dead);
+    CHECK(CoopEventResult::DeadCopiesOf("ForestTemple").copies.empty());
+    CoopEventResult::SetDeadCopies("", {});
+}
+
+TEST_CASE("fix-lizalfos-room-clear-guest-0152: a lock room's doors have our EventBool 2 s before the finish") {
+    const std::string clear = "SpritTemple_Room12_OpenShutter";
+    REQUIRE(CoopEventResult::IsEnemyClear(clear));
+    Cave cave;
+    cave.asker.Build(cave.g);
+    CoopEventResult::Setter s(cave.Finder());
+    s.Visit("SpiritTemple");
+    const std::vector<std::string> held{clear};
+    const std::set<std::string> dead{clear};
+    CHECK(s.GivenUp(held, 1000, false, dead).empty());
+    CHECK(s.GivenUp(held, 1000 + CoopEventResult::kClearReplayMs, false, dead).empty());
+    REQUIRE(s.Wanted() == held);
+    std::uint64_t now = 7000;
+    for (int f = 0; f < 60; ++f) cave.Frame(s, now += 16);  // about 1 s
+    CHECK(cave.Value(0) == 1);
+    CHECK(cave.Value(1) == 0);
+    cave.g.Put<std::uint8_t>(cave.asker.ValueAt(0), 0);  // the asker's own AI writes it back: set again
+    cave.Frame(s, now += 16);
+    CHECK(cave.Value(0) == 1);
+    CHECK(cave.Value(1) == 0);
+    CHECK_FALSE(s.Applied().contains(clear));
+    for (int f = 0; f < 90; ++f) cave.Frame(s, now += 16);
+    CHECK(cave.Value(1) == 1);
+    CHECK(s.Applied().contains(clear));
 }

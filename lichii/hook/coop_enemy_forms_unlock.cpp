@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -29,6 +31,8 @@ struct Shared {
     // The last in-play Frame's rule (true: All open; the baseline line lists kinds on the way with it); none after a
     // frame with the forms off or no save (the next one takes it without a line).
     std::optional<bool> all;
+    bool in_play = false;  // the last Frame had the forms on and a save in play
+    bool save_in_play = false;  // the last Frame had a save in play, forms on or off
 };
 
 Shared& The() {
@@ -75,6 +79,9 @@ bool CountGate() {
 }
 
 bool SharedKill(std::string_view actor) {
+    if (std::find(std::begin(kSharedKills), std::end(kSharedKills), actor) != std::end(kSharedKills)) {
+        return CounterFor(actor).has_value();
+    }
     if (!actor.starts_with("Enemy_DungeonBoss_") && !actor.starts_with("Enemy_MiddleBoss_")) {
         return false;
     }
@@ -82,9 +89,18 @@ bool SharedKill(std::string_view actor) {
     if (!c) {
         return false;
     }
+    if (c->counter.starts_with("Enemy_DungeonBoss_")) {
+        return true;  // (fix-seed-tracker-marks-0153: a dungeon's boss itself, not its eggs or baby Dodongos)
+    }
     const auto it = std::lower_bound(kThresholds.begin(), kThresholds.end(), c->counter,
                                      [](const Threshold& t, std::string_view n) { return t.counter < n; });
     return it != kThresholds.end() && it->counter == c->counter && it->once && !it->endless;
+}
+
+bool SharedCounter(std::uint32_t hash) {
+    return hash != 0 && std::any_of(kCounters.begin(), kCounters.end(), [hash](const Counter& c) {
+        return c.hash == hash && SharedKill(c.actor);
+    });
 }
 
 std::int32_t NeededFor(std::string_view kind) {
@@ -109,6 +125,25 @@ std::optional<Counter> CounterFor(std::string_view actor) {
     return *it;
 }
 
+std::vector<Counter> CountersOf(std::string_view kind) {
+    std::vector<Counter> out;
+    const auto own = CounterFor(kind);
+    if (!own) {
+        return out;
+    }
+    out.push_back(*own);
+    for (const Alias& a : kAliases) {
+        if (a.kind != kind) {
+            continue;
+        }
+        const auto c = CounterFor(a.actor);
+        if (c && std::none_of(out.begin(), out.end(), [&](const Counter& o) { return o.hash == c->hash; })) {
+            out.push_back(*c);  // (a counter already summed is never counted twice)
+        }
+    }
+    return out;
+}
+
 bool IsCounter(std::uint32_t hash) {
     return hash != 0 &&
            std::any_of(kCounters.begin(), kCounters.end(), [hash](const Counter& c) { return c.hash == hash; });
@@ -124,8 +159,26 @@ bool Book::Read(const std::vector<std::string_view>& kinds, const ReadInt& read,
             continue;
         }
         bool on = all;  // (All open: every kind, counter or not)
-        if (const auto c = CounterFor(kind)) {
-            const auto n = read ? read(c->hash) : std::nullopt;
+        if (const auto counters = CountersOf(kind); !counters.empty()) {
+            // (R-alias: the kind's own counter plus its aliases'; one failed read fails the whole sum, so a full queue
+            // never shows a smaller count for a frame)
+            std::optional<std::int32_t> n;
+            if (read) {
+                std::int64_t sum = 0;
+                bool ok = true;
+                for (const Counter& c : counters) {
+                    const auto v = read(c.hash);
+                    if (!v) {
+                        ok = false;
+                        break;
+                    }
+                    sum += *v;
+                }
+                if (ok) {
+                    n = static_cast<std::int32_t>(std::clamp<std::int64_t>(sum, std::numeric_limits<std::int32_t>::min(),
+                                                                           std::numeric_limits<std::int32_t>::max()));
+                }
+            }
             if (n) {
                 const bool earned = *n >= NeededFor(kind);  // (design-form-unlock-counts: the kind's number)
                 if (known_.count(k) != 0) {  // (the first read since Clear / Rebase is the baseline: nothing new)
@@ -235,6 +288,10 @@ bool Credits::Add(std::uint32_t hash) {
     return true;
 }
 
+std::size_t Credits::KeepShared() {
+    return std::erase_if(waiting_, [](std::uint32_t hash) { return !SharedCounter(hash); });
+}
+
 std::vector<Credits::Added> Credits::Apply(const ReadInt& read, const WriteInt& write, bool gate) {
     // design-form-unlock-counts phase 2b, with the count gate (`gate`, Hookshot's patch 0070): each credit adds 1
     // ("read n, write n + 1"); k credits of one counter in one call are one write of n + k. The gate refuses our own
@@ -270,17 +327,42 @@ std::vector<Credits::Added> Credits::Apply(const ReadInt& read, const WriteInt& 
     return done;
 }
 
+namespace {
+std::string CreditedLine(const Credits::Added& added) {
+    std::string_view name = "?";
+    for (const auto& c : kCounters) {
+        if (c.hash == added.hash) {
+            name = c.counter;
+            break;
+        }
+    }
+    return "a kill credited to us: DefeatedEnemyNum." + std::string(name) + " " + std::to_string(added.from) + " -> " +
+           std::to_string(added.to);
+}
+}  // namespace
+
 std::vector<std::string> Frame(bool switch_on, bool in_play, const std::vector<std::string_view>& kinds,
                                const ReadInt& read, const WriteInt& write, std::uint64_t now_ms, bool all_unlocked) {
     std::vector<std::string> lines;
     auto& s = The();
     std::lock_guard lock(s.mutex);
+    s.in_play = switch_on && in_play;
+    s.save_in_play = in_play;
     if (!switch_on || !in_play) {
         if (s.book.Clear()) {
             lines.push_back("no save in play: no kind unlocked");
         }
         s.said_baseline.reset();
-        if (s.credits.Waiting() != 0) {
+        if (in_play) {
+            // (forms off: a boss another player's hit killed is still beaten in our save. No gate, whatever CountGate
+            // says: the gate counts nothing away while the forms are off, so our copy's own death may have counted)
+            if (const auto dropped = s.credits.KeepShared(); dropped != 0) {
+                lines.push_back("forms off: " + std::to_string(dropped) + " waiting kill credit(s) dropped");
+            }
+            for (const auto& added : s.credits.Apply(read, write, false)) {
+                lines.push_back(CreditedLine(added) + " (a shared kill, forms off)");
+            }
+        } else if (s.credits.Waiting() != 0) {
             lines.push_back("no save in play: " + std::to_string(s.credits.Waiting()) +
                             " waiting kill credit(s) dropped (they were for the save that left)");
             s.credits.Clear();
@@ -298,15 +380,7 @@ std::vector<std::string> Frame(bool switch_on, bool in_play, const std::vector<s
     }
     s.all = all_unlocked;
     for (const auto& added : s.credits.Apply(read, write, CountGate())) {
-        std::string_view name = "?";
-        for (const auto& c : kCounters) {
-            if (c.hash == added.hash) {
-                name = c.counter;
-                break;
-            }
-        }
-        lines.push_back("a kill credited to us: DefeatedEnemyNum." + std::string(name) + " " + std::to_string(added.from) +
-                        " -> " + std::to_string(added.to));
+        lines.push_back(CreditedLine(added));
         s.next_read_ms = 0;  // (read it back at once)
     }
     if (now_ms < s.next_read_ms) {
@@ -350,6 +424,18 @@ bool Credit(std::uint32_t counter_hash) {
     auto& s = The();
     std::lock_guard lock(s.mutex);
     return s.credits.Add(counter_hash);
+}
+
+bool InPlay() {
+    auto& s = The();
+    std::lock_guard lock(s.mutex);
+    return s.in_play;
+}
+
+bool SaveInPlay() {
+    auto& s = The();
+    std::lock_guard lock(s.mutex);
+    return s.save_in_play;
 }
 
 void Loading() {

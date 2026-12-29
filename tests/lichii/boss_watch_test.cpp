@@ -520,11 +520,47 @@ TEST_CASE("boss aim: one line a second with the changes and re-sets of that seco
     CHECK(w.Watched() == 0);
 }
 
+TEST_CASE("boss update: said when a boss's updates or its slot's time stop, ours and a copy, not every frame") {
+    CoopBossWatch::UpdateWatch w;
+    AimRead r = Slot(kLink, 1.0f);
+    r.request_mask = 0u;
+    r.update_kind = 1u;
+    r.target_on = std::uint8_t{1};
+    std::vector<std::string> all;
+    const auto frames = [&](int n, bool ours, bool runs) {
+        for (int i = 0; i < n; ++i) {
+            if (runs) r.since_set += 1.0f;
+            const std::vector<AimRead> reads{r};
+            const auto lines = ours ? w.Step(reads, {}) : w.Step({}, reads);
+            all.insert(all.end(), lines.begin(), lines.end());
+        }
+    };
+    frames(200, false, true);
+    REQUIRE(all.size() == 1);
+    CHECK(Has(all, "a copy, requests 0, update kind 0x1, Target component on, slot 0 ours, its time runs"));
+    all.clear();
+    // made ours with its component off: the owner's line at once, then one when its time has stood a second
+    r.target_on = std::uint8_t{0};
+    r.since_set = 0.0f;
+    frames(200, true, false);
+    REQUIRE(all.size() == 2);
+    CHECK(Has(all, "ours, requests 0, update kind 0x1, Target component off, slot 0 ours, its time stands"));
+    all.clear();
+    // an update gate: who asks it
+    r.request_mask = 0x4u;
+    r.requests = "f4f9e7ca:00000004";
+    r.update_kind = 2u;
+    frames(5, true, false);
+    REQUIRE(all.size() == 1);
+    CHECK(Has(all, "requests 0x4 (f4f9e7ca:00000004), update kind 0x2"));
+}
+
 TEST_CASE("boss aim: a boss's hits on other players' bodies are said and summed per player (N2)") {
     AimWatch w;
     const std::vector<AimRead> reads{Slot(kCopy2, 1.0f)};
     w.Step(0, reads, {});
-    const std::vector<AimContact> hits{{kBoss, 2, true, 4}, {kBoss, 3, false, 0}, {0x1234, 2, true, 4}};
+    const std::vector<AimContact> hits{{kBoss, 2, true, 4, std::nullopt}, {kBoss, 3, false, 0, std::nullopt},
+                                       {0x1234, 2, true, 4, std::nullopt}};
     const auto lines = w.Step(16'667, reads, hits);
     CHECK(Has(lines, "hit P2's real-Player copy (sum 4; 1 hits so far) (N2)"));
     CHECK(Has(lines, "hit P3's pack puppet (sum 0; 2 hits so far) (N2)"));
@@ -677,4 +713,26 @@ TEST_CASE("boss watch: fix-owner-bounce-guard-0144, SlotZeroActor reads slot 0's
     CHECK_FALSE(CoopBossWatch::SlotZeroActor(actor, read).has_value());
     mem.erase(actor + A::kActorComponents);
     CHECK_FALSE(CoopBossWatch::SlotZeroActor(actor, read).has_value());
+}
+
+TEST_CASE("fix-darklink-takeover-restart-0152: a mirror boss's own animation, verb and parts are no drift, its life is") {
+    for (const bool mirror : {true, false}) {
+        Watch w{true};
+        Read r = Same();
+        r.actor = "Enemy_MiddleBoss_DarkLink";
+        r.mirror = mirror;
+        r.anim_ours = "LockOnMove";
+        r.anim_owner = "ChargeWait";
+        r.verb_ours = 5;
+        r.parts_ours = 1;
+        const auto lines = Run(w, kStart, kWatching + 10'000'000, r);
+        CHECK(lines.empty() == mirror);
+        r.life_ours = 10;
+        const auto life = Run(w, kWatching + 10'000'000, kWatching + 20'000'000, r);
+        CHECK(Count(life, "drift life ours=10 owner=40") == 1);
+        const auto end = w.Step(kWatching + 20'000'000, false, {});
+        REQUIRE(end.size() == 1);
+        CHECK(Count(end, mirror ? "end left: drifts anim=0 verb=0 life=1 parts=0 worst=life "
+                                : "end left: drifts anim=1 verb=1 life=1 parts=1 ") == 1);
+    }
 }

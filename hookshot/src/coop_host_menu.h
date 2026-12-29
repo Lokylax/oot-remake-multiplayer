@@ -22,6 +22,7 @@
 
 #include "hos_coop_host.h"
 #include "nat_codes.hpp"
+#include "session.hpp"
 #include "coop/protocol/difficulty.hpp"
 
 namespace coop::protocol {
@@ -77,8 +78,6 @@ struct Hooks {
     // Tests: a room's direct way counts as dead after this long with nothing back (design-room-direct-way-0144 C).
     // 0: the game client's own limits (ClientConfig timeout_ms while connecting, link_timeout_ms once in).
     std::uint64_t direct_silence_ms = 0;
-    // (Navi) This game's New Game+ level (coop_ngplus.h), told to our server each round for everyone. Empty: 0.
-    std::function<std::uint8_t()> ngplus_level;
     // The host changed the join password while hosting: this game's own client takes it for its reconnects.
     std::function<void(const std::string&)> password_changed;
     // The Steam link program (CoopSteamLink::HelperFile: squadala-steam-link next to the module), or "" for none:
@@ -142,7 +141,8 @@ public:
     // The host's new join password while hosting (the pause menu's Session view): players who join from now on
     // need it, players already in stay in; the invite code is made again. 1: taken (the host thread sets it at its
     // next round; the status' password and message say when); 0: not hosting or not a password (message says why).
-    int SetPassword(const char* password);
+    // `reason`: message's words when 0 (fixed texts, never the password: they may be logged).
+    int SetPassword(const char* password, std::string* reason = nullptr);
     // Stops what start/join began and waits until its thread ended (its goodbye out, its server closed): the game's
     // exit, the module's hos_coop_leave, tests. Safe when idle; twice is fine.
     void Leave();
@@ -166,6 +166,7 @@ private:
         std::uint16_t port = 0;
         bool upnp = false, invite = false, pvp = false, approve_joins = false;
         bool party_wait = false;   // wait for the party (docs/party-wait.md)
+        bool enhance = false;      // the fights' multiplayer changes (HosCoopHostOptions::enhance)
         bool same_network_open = false;   // (players from a private address join without the password: the options' default)
         std::uint8_t max_players = 0;  // HostMaxPlayers'
         std::uint32_t pose_upload_kbps = 0;
@@ -175,6 +176,8 @@ private:
         std::string bans_file;      // (HosCoopHostOptions::bans_file)
         bool ask_new_players = true;   // (HosCoopHostOptions::new_players_open: 0, every older caller: on)
         bool loopback = false;      // (LoopbackNextHost: listen on 127.0.0.1 only)
+        std::vector<coop::server::AddressRange> allowed;  // (server_allow, parsed; empty: anyone)
+        std::optional<std::uint32_t> bind;                // (server_bind, parsed)
         // (HosCoopHostOptions::difficulty and its custom values, as given: the server's start choice, RunHost)
         std::uint8_t difficulty = 0;
         std::uint16_t difficulty_life = 100, difficulty_damage = 100, difficulty_enemies = 100;

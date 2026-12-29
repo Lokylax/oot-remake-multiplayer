@@ -126,6 +126,22 @@ TEST_CASE("rogue items: Effects in block order scale, make, cond, only the item'
     CHECK_FALSE(ri::Strikes(l.All(), Item::hammer));
 }
 
+TEST_CASE("rogue items: a sword throws its element row's condition") {
+    ri::Loadout l;
+    l.Arm("finisher_edge", 1, true);
+    CHECK_FALSE(ri::WaveOf(l.All(), CoopRogueArsenal::kHeldMaster));  // (no element)
+    l.Arm("frost_hammer", 1, true);
+    CHECK_FALSE(ri::WaveOf(l.All(), CoopRogueArsenal::kHeldMaster));  // (not a sword's)
+    l.Arm("storm_blade", 3, true);
+    for (const std::uint32_t weapon : {CoopRogueArsenal::kHeldKokiri, CoopRogueArsenal::kHeldMaster}) {
+        const auto w = ri::WaveOf(l.All(), weapon);
+        REQUIRE(w);
+        CHECK(w->row->id == "storm_blade");
+        CHECK(w->chance == 30);
+        CHECK(w->row->on_hit.cond_type == 6);
+    }
+}
+
 TEST_CASE("rogue items: SCALE on the item's hit only, a sum of 0 stays 0 (U5)") {
     ri::Loadout l;
     l.Arm("razor_boomerang", 1, false);
@@ -408,8 +424,7 @@ TEST_CASE("rogue weapons W2: effect rows act only on their .of row's made actors
     ri::Loadout l;
     REQUIRE(l.Arm("bloom_powder", 2, false) == ri::Loadout::Armed::ok);
     REQUIRE(l.Arm("bloom_echo", 3, false) == ri::Loadout::Armed::ok);
-    REQUIRE(l.Arm("ember_heart", 2, true) == ri::Loadout::Armed::ok);   // (trial: the dev command)
-    CHECK(l.Arm("ember_heart", 2, false) == ri::Loadout::Armed::not_live);   // (never by a pick)
+    REQUIRE(l.Arm("ember_heart", 2, false) == ri::Loadout::Armed::ok);   // (live by the area carrier, P1)
     const ri::Blow bloom{ri::kWeaponNone, 0, "bomb_bloom"};
     CHECK(ri::Scale(l.All(), Item::effect, 3, nullptr, bloom) == CoopRogueEffects::Scaled(3, 150));
     CHECK(ri::Scale(l.All(), Item::effect, 3, nullptr, ri::Blow{ri::kWeaponNone, 0, "dins_ember"}) ==
@@ -620,4 +635,43 @@ TEST_CASE("rogue items P4: zero rows arm by the dev command, are seen by AnyZero
     CHECK(hook.makes.size() == 1);
     CHECK_FALSE(hook.conds.empty());
     for (const auto& c : hook.conds) CHECK_FALSE(c.row->on_hit.on_attacker);
+}
+
+TEST_CASE("design-trial-hero-kits-0153: a kit's bonus counts at every level, on hits of 1 too, and Bomb Bloom's bombs") {
+    struct Case {
+        std::string_view id;
+        Item item;
+        std::int32_t base;
+    };
+    for (const Case& c : {Case{"kit_sword", Item::sword, 1}, Case{"kit_seeds", Item::slingshot, 1},
+                          Case{"kit_arrows", Item::bow, 2}, Case{"kit_bombs", Item::bombs, 2},
+                          Case{"kit_stick", Item::stick, 2}, Case{"kit_hammer", Item::hammer, 4}}) {
+        for (int level = 1; level <= 5; ++level) {
+            CAPTURE(c.id);
+            CAPTURE(level);
+            ri::Loadout l;
+            REQUIRE(l.Arm(c.id, level, false) == ri::Loadout::Armed::ok);
+            std::uint32_t carry = 0;
+            std::int64_t all = 0;
+            for (int i = 0; i < 100; ++i) {
+                const std::int32_t hit = ri::Scale(l.All(), c.item, c.base, nullptr, {}, &carry);
+                CHECK(hit >= c.base);
+                all += hit;
+            }
+            CHECK(all == c.base * (100 + 10 * level));
+            CHECK(ri::Scale(l.All(), c.item, 0, nullptr, {}, &carry) == 0);
+            CHECK(ri::Scale(l.All(), Item::boomerang, 7, nullptr, {}, &carry) == 7);
+        }
+    }
+    ri::Loadout l;
+    REQUIRE(l.Arm("kit_bombs", 5, false) == ri::Loadout::Armed::ok);
+    CHECK(ri::Scale(l.All(), Item::effect, 4, nullptr, ri::Blow{ri::kWeaponNone, 0, "bomb_bloom"}) == 6);
+    CHECK(ri::Scale(l.All(), Item::effect, 4, nullptr, ri::Blow{ri::kWeaponNone, 0, "chu_pack"}) == 4);
+    CHECK(ri::Scale(l.All(), Item::effect, 4) == 4);
+    // an ordinary row beside it rounds as before
+    ri::Loadout seeds;
+    seeds.Arm("hard_seeds", 1, false);
+    std::uint32_t carry = 50;
+    CHECK(ri::Scale(seeds.All(), Item::slingshot, 1, nullptr, {}, &carry) == 2);
+    CHECK(carry == 50);
 }

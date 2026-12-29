@@ -58,6 +58,7 @@ struct GrassCut {
   float radius = 0.0f;                       // above 0, at most kMaxGrassCutRadius
   std::uint8_t flags = 0;
   std::array<Vec3, 3> sweep{};               // each value finite or NaN
+  std::uint64_t time_us = 0;  // server time, 0: at once (base.hpp kEventTimeRangeUs)
   bool operator==(const GrassCut& o) const;  // NaN equals NaN here
 };
 
@@ -85,6 +86,7 @@ struct WorldBreak {
   std::uint64_t hash = 0;                    // placement hash, not 0 and not ~0
   Vec3 position{};                           // where it was (finite)
   std::uint8_t flags = 0;                    // world_break bits
+  std::uint64_t time_us = 0;  // server time, 0: at once (base.hpp kEventTimeRangeUs)
   bool operator==(const WorldBreak&) const = default;
 };
 
@@ -136,6 +138,7 @@ struct WorldHit {
   std::uint64_t hash = 0;
   Vec3 at{};    // where the sword was (finite)
   Vec3 from{};  // where the player who swung stood (finite)
+  std::uint64_t time_us = 0;  // server time, 0: at once (base.hpp kEventTimeRangeUs)
   bool operator==(const WorldHit&) const = default;
 };
 
@@ -228,6 +231,7 @@ struct DoorPlay {
   std::uint8_t player_number = kPlayerSelf;
   std::uint64_t placement = 0;  // not 0 and not ~0 (a placed door)
   std::uint32_t command = 0;    // not 0
+  std::uint64_t time_us = 0;  // server time, 0: at once (base.hpp kEventTimeRangeUs)
   bool operator==(const DoorPlay&) const = default;
 };
 
@@ -261,6 +265,27 @@ struct StoryEnd {
   std::uint32_t name = 0;                    // flag_hash of the story name or setting; not 0
   std::uint8_t bits = 0;                     // story_end::skipped; other bits refused
   bool operator==(const StoryEnd&) const = default;
+};
+
+// STORY_RUNS (366, design-story-start-after-entry-0153, no protocol bump): the
+// sender's game started this shared story cutscene in this scene (and sent it
+// as DUNGEON_EVENT) and what it started still goes on: said again every 2 s
+// while its event runs, then, only for one that left a fight, every 6 s until
+// that fight is over, so a player who came into the scene after the start holds
+// it as one who was there but not near does (docs/scenes.md, "A player
+// who comes in later"). Relayed as DUNGEON_EVENT is. An older game or server
+// skips the type. In no lost-message count (ring_lane_of): an older game
+// cannot count it.
+namespace story_runs {
+inline constexpr std::uint8_t running = 1;  // its event still runs in the sender's game
+}  // namespace story_runs
+struct StoryRuns {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::string scene;
+  std::string name;                          // the story name or setting, 1 to kMaxEventNameChars
+  std::array<float, 3> place = {};           // where the sender's Link was at the start
+  std::uint8_t bits = 0;                     // story_runs::running; other bits refused
+  bool operator==(const StoryRuns&) const = default;
 };
 
 // SWITCH_STATE (room-objects; docs/protocol.md, "Switch states"): one of the sender's room switches (a timed step, eye

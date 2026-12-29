@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -664,7 +665,7 @@ struct WaitLift {
             sent.push_back(std::get<proto::PlatformCounter>(m));
         }
         for (const auto& w : out.writes) {
-            remaining = w.remaining;
+            remaining = std::max(w.remaining, 0.001f);  // the game itself ends a pause written to 0
         }
         notes.insert(notes.end(), out.notes.begin(), out.notes.end());
     }
@@ -751,6 +752,33 @@ TEST_CASE("counters: a lift far out of step (beyond one pause) comes back in ste
         CHECK(b.sync.Writes() > 0);
         CHECK(WorstEndGap(a, b, 6) < 0.15);
     }
+}
+
+TEST_CASE("counters: Dodongo's rising pillar, late by a rider each loop, is never held for most of a loop (0152)") {
+    // Its real numbers: 3.6 m up at 0.6 m/s, 45 frames at the top, down at 0.4 m/s, 180 frames at home. The
+    // follower's rider makes its way up 1.5 s longer: more than the wait at the top.
+    const auto pillar = [](WaitLift& l, std::uint8_t self, double up) {
+        l.self = self;
+        l.pause = 180.0f;
+        l.far_pause = 45.0f;
+        l.by_plug = true;  // one key for both waits
+        l.moves = {up, 9.0};
+    };
+    WaitLift a;
+    WaitLift b;
+    pillar(a, 1, 6.0);
+    pillar(b, 2, 7.5);
+    std::uint64_t time = 0;
+    Run({&a, &b}, time, 300.0);
+    CHECK(a.sync.Writes() == 0);
+    CHECK(b.sync.Writes() > 0);
+    REQUIRE(b.pause_ends.size() > 24);
+    for (std::size_t i = 1; i < b.pause_ends.size(); ++i) {
+        CAPTURE(i);
+        // A move and its wait: 9 + 3 s at most; held for the leader's next start it was over 20 s.
+        CHECK(static_cast<double>(b.pause_ends[i].first - b.pause_ends[i - 1].first) / 1e6 < 13.0);
+    }
+    CHECK(WorstEndGap(a, b, 8) < 1.6);  // late by its own slower way, never more
 }
 
 TEST_CASE("counters: a leader whose lift stops starting does not hold the others (PR 279 review M1)") {
@@ -1180,4 +1208,256 @@ TEST_CASE("counters: design-looping-movers-phase-0143 phase 1: a Fire Temple flo
     Run({&a}, time, 240.0);
     CHECK(a.pause_ends.size() > 12);
     CHECK(a.sync.Writes() == 0);
+}
+
+namespace {
+// design-sync-holes-sweep-0152 phase 4: a Shadow Temple guillotine (Obj_ShadowTemple_Guillotine_A_01). Two plain counter
+// nodes, its top and its bottom wait, with the fall and the rise between them. The five placed ones wait 30 frames at
+// both ends, or 15 (the two fast ones). The fall and rise times are the test's own (not read from the pack).
+struct Guillotine {
+    std::uint8_t self = 1;
+    int wait = 0;  // the wait both nodes read: 0 with its placement in the room table, -1 without
+    float length = 30.0f;
+    int state = 0;  // top wait, fall, bottom wait, rise
+    double left = 0.0;
+    std::array<float, 2> remaining{};
+    int stall = 0;  // frames its game stands still (a hitch)
+    CounterSync sync;
+    std::vector<proto::PlatformCounter> sent;
+    std::vector<double> falls;
+
+    void Step(double now) {
+        if (stall > 0) {
+            --stall;
+            return;
+        }
+        if (state % 2 == 0) {
+            float& r = remaining[static_cast<std::size_t>(state / 2)];
+            r -= 1.0f;
+            if (r <= 0.0f) {
+                if (state == 0) {
+                    falls.push_back(now);
+                }
+                left = state == 0 ? 0.4 : 1.0;
+                ++state;
+            }
+            return;
+        }
+        left -= 1.0 / 60.0;
+        if (left <= 0.0) {
+            state = (state + 1) % 4;
+            remaining[static_cast<std::size_t>(state / 2)] = length;
+        }
+    }
+    void Tick(std::uint64_t time_us) {
+        std::vector<Seen> seen;
+        for (std::size_t i = 0; i < 2; ++i) {
+            Seen s;
+            s.node = 0x2140002000 + 0x100 * i;
+            s.owner_hash = kHash;
+            s.owner_name = "Obj_ShadowTemple_Guillotine_A_01";
+            s.remaining = remaining[i];
+            s.duration = length;
+            s.key = KeyOf(kHash, length, s.node, 0x2140001f00);
+            s.wait = wait;
+            seen.push_back(s);
+        }
+        CounterSync::Out out;
+        sync.Tick("ShadowTemple", self, time_us, seen, false, out, {});
+        for (auto& m : out.send) {
+            sent.push_back(std::get<proto::PlatformCounter>(m));
+        }
+        for (const auto& w : out.writes) {
+            remaining[w.node == 0x2140002000 ? 0 : 1] = w.remaining;
+        }
+    }
+};
+
+// Two games' guillotine for three minutes, the second 0.7 s behind and hitching 10 frames every 9 s, messages 80 ms
+// late: the mean gap between the second's falls and the first's nearest, over the last minute.
+double MeanFallGap(float length, int wait) {
+    std::array<Guillotine, 2> g;
+    for (std::size_t i = 0; i < 2; ++i) {
+        g[i].self = static_cast<std::uint8_t>(i + 1);
+        g[i].wait = wait;
+        g[i].length = length;
+        g[i].remaining[0] = length;
+    }
+    g[1].stall = 42;
+    std::vector<std::pair<std::uint64_t, proto::PlatformCounter>> flight;
+    std::uint64_t time = 1'000'000;
+    for (int f = 1; f <= 60 * 180; ++f) {
+        time += 16'667;
+        if (f % 540 == 0) {
+            g[1].stall = 10;
+        }
+        for (Guillotine& x : g) {
+            x.Step(static_cast<double>(time) / 1e6);
+            x.Tick(time);
+            for (auto& m : x.sent) {
+                m.player_number = x.self;
+                flight.push_back({time + 80'000, m});
+            }
+            x.sent.clear();
+        }
+        std::erase_if(flight, [&](const auto& m) {
+            if (m.first > time) {
+                return false;
+            }
+            g[m.second.player_number == 1 ? 1 : 0].sync.Receive(m.second);
+            return true;
+        });
+    }
+    const double end = static_cast<double>(time) / 1e6;
+    double sum = 0.0;
+    int count = 0;
+    for (const double b : g[1].falls) {
+        if (b > end - 60.0 && b < end - 3.0) {
+            double best = 1e9;
+            for (const double a : g[0].falls) {
+                best = std::min(best, std::fabs(a - b));
+            }
+            sum += best;
+            ++count;
+        }
+    }
+    return count > 10 ? sum / count : 1e9;
+}
+}  // namespace
+
+TEST_CASE("counters: design-sync-holes-sweep-0152 phase 4: a placed guillotine falls with the leader's, hitches or not") {
+    for (const float length : {30.0f, 15.0f}) {
+        CAPTURE(length);
+        const double placed = MeanFallGap(length, 0);
+        const double before = MeanFallGap(length, -1);  // no placement: the period rule only
+        CAPTURE(placed);
+        CAPTURE(before);
+        CHECK(placed < 0.1);
+        CHECK(placed < before);
+    }
+}
+
+namespace {
+// design-census-families-rest-0152 phase 13: a falling ceiling (Obj_ForestTemple_FallingCeiling_A_01). Two by-plug
+// counter nodes of one loop: one counts while it rises and waits at the top (started on the ground: the far wait), the
+// other while it falls and lies on the ground (started at the top: its placement). Both are 4 s in the actor's table.
+struct Ceiling {
+    std::uint8_t self = 1;
+    bool boot = true;  // BootUp: this game's Link is in its area (or the room's event runs)
+    float length = 240.0f;
+    int state = 0;  // 0 rise and wait, 1 fall and ground
+    std::array<float, 2> remaining{};
+    CounterSync sync;
+    std::vector<proto::PlatformCounter> sent;
+    std::vector<double> falls;
+
+    void Step(double now) {
+        float& r = remaining[static_cast<std::size_t>(state)];
+        r -= 1.0f;
+        if (r > 0.0f || (state == 0 && !boot)) {
+            return;  // without BootUp it stays up, its counter run out
+        }
+        if (state == 0) {
+            falls.push_back(now);
+        }
+        state = 1 - state;
+        remaining[static_cast<std::size_t>(state)] = length;
+    }
+    void Tick(std::uint64_t time_us) {
+        std::vector<Seen> seen;
+        for (std::size_t i = 0; i < 2; ++i) {
+            Seen s;
+            s.node = 0x2140002000 + 0x100 * i;
+            s.owner_hash = kHash;
+            s.owner_name = "Obj_ForestTemple_FallingCeiling_A_01";
+            s.remaining = remaining[i];
+            s.duration = length;
+            s.key = KeyOf(kHash, KeyLength(ClassOf(0x499f638), length), s.node, 0x2140001f00);
+            s.wait = i == 0 ? 1 : 0;
+            s.switched = true;  // BootUp+IsForceFall in the room table
+            seen.push_back(s);
+        }
+        CounterSync::Out out;
+        sync.Tick("ForestTemple", self, time_us, seen, false, out, {});
+        for (auto& m : out.send) {
+            sent.push_back(std::get<proto::PlatformCounter>(m));
+        }
+        for (const auto& w : out.writes) {
+            remaining[w.node == 0x2140002000 ? 0 : 1] = w.remaining;
+        }
+    }
+};
+
+void RunCeilings(std::array<Ceiling, 2>& g, std::uint64_t& time, int seconds) {
+    std::vector<std::pair<std::uint64_t, proto::PlatformCounter>> flight;
+    for (int f = 0; f < 60 * seconds; ++f) {
+        time += 16'667;
+        for (Ceiling& x : g) {
+            x.Step(static_cast<double>(time) / 1e6);
+            x.Tick(time);
+            for (auto& m : x.sent) {
+                m.player_number = x.self;
+                flight.push_back({time + 80'000, m});
+            }
+            x.sent.clear();
+        }
+        std::erase_if(flight, [&](const auto& m) {
+            if (m.first > time) {
+                return false;
+            }
+            g[m.second.player_number == 1 ? 1 : 0].sync.Receive(m.second);
+            return true;
+        });
+    }
+}
+
+// The largest gap between the second game's falls and the first's nearest, over the last `seconds`.
+double WorstFallGap(const std::array<Ceiling, 2>& g, std::uint64_t time, double seconds) {
+    const double end = static_cast<double>(time) / 1e6;
+    double worst = 0.0;
+    int count = 0;
+    for (const double b : g[1].falls) {
+        if (b > end - seconds && b < end - 1.0) {
+            double best = 1e9;
+            for (const double a : g[0].falls) {
+                best = std::min(best, std::fabs(a - b));
+            }
+            worst = std::max(worst, best);
+            ++count;
+        }
+    }
+    return count > 2 ? worst : 1e9;
+}
+}  // namespace
+
+TEST_CASE("counters: design-census-families-rest-0152 phase 13: the falling ceilings fall together, however far apart") {
+    CHECK(IsCounterVtable(0x499f638));  // ExecuteGenericCounterByPlug
+    for (const float behind : {40.0f, 120.0f, 200.0f}) {
+        CAPTURE(behind);
+        std::array<Ceiling, 2> g;
+        g[1].self = 2;
+        g[0].remaining[0] = 60.0f;
+        g[1].remaining[0] = 60.0f + behind;
+        std::uint64_t time = 1'000'000;
+        RunCeilings(g, time, 120);
+        CHECK(WorstFallGap(g, time, 60.0) < 0.15);
+        CHECK(g[0].sync.Writes() == 0);
+        CHECK(g[1].sync.Writes() > 0);
+    }
+}
+
+TEST_CASE("counters: design-census-families-rest-0152 phase 13: a ceiling parked in the leader's game holds nobody's") {
+    std::array<Ceiling, 2> g;
+    g[1].self = 2;
+    g[0].remaining[0] = 60.0f;
+    g[1].remaining[0] = 160.0f;
+    std::uint64_t time = 1'000'000;
+    RunCeilings(g, time, 90);
+    g[0].boot = false;  // player 1 leaves its area: his ceiling stays up
+    const std::size_t before = g[1].falls.size();
+    RunCeilings(g, time, 60);
+    CHECK(g[1].falls.size() >= before + 6);  // 8 s a loop: held for at most the leader's next start
+    g[0].boot = true;
+    RunCeilings(g, time, 90);
+    CHECK(WorstFallGap(g, time, 40.0) < 0.15);
 }

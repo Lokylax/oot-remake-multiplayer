@@ -1579,6 +1579,79 @@ TEST_CASE("lift-model-b step 2 (review-c123-35): a held donor stays left to the 
     CHECK(CarrierHolds(true, 2, 2, true, false));
 }
 
+TEST_CASE("warp-while-carried: a carrier's real Player lets go before it is parked, and never rises with a held Link") {
+    using D = ThirdHold::Do;
+    using third_hold::HoldKept;
+    using third_hold::ParkOf;
+    using third_hold::ParkStep;
+    // One carrier copy as Director::NewFrame (the park) and ThirdHoldCall (the hold) step it, a frame each. The held
+    // Link follows the carrier's hand: `top` is the highest place of the carrier copy while its Lifter holds.
+    struct Game {
+        ThirdHold h;
+        bool parked = false, held = false, last_held = false;
+        ParkStep step = ParkStep::park;
+        float top = 0.0f;
+        int let_go_in_event = 0, takes = 0;
+        void Frame(bool park_wanted, bool our_event, bool carry) {
+            if (park_wanted) {
+                step = ParkOf(parked, last_held || h.Bound(), our_event);
+                if (step == ParkStep::park) parked = true;
+            } else {
+                step = ParkStep::park;
+                parked = false;
+            }
+            if (held) top = std::max(top, parked ? 500.0f : 0.0f);
+            if (our_event) return;  // row 448: no carrier call at all
+            const D d = h.Frame(carry && HoldKept(step, parked, held), held, false, !held && parked);
+            last_held = held;
+            if (d == D::lift) { held = true; ++takes; }
+            if (d == D::let_go) held = false;
+        }
+        void Take() {
+            for (int i = 0; i < 6; ++i) Frame(false, false, true);
+            REQUIRE(held);
+            REQUIRE(last_held);
+        }
+    };
+    {   // lane 209 A 40504: the carrier's boss intro (their cutscene) while the carry goes on.
+        Game g;
+        g.Take();
+        for (int i = 0; i < 60; ++i) g.Frame(true, false, true);
+        CHECK(g.top == 0.0f);  // (before: 500, our Link at y 587)
+        CHECK_FALSE(g.held);
+        CHECK(g.parked);
+        for (int i = 0; i < 6; ++i) g.Frame(false, false, true);  // the intro over, the carry still on: held again
+        CHECK(g.held);
+        CHECK(g.takes == 2);
+    }
+    {   // our own warp, door or void-out while carried: no let-go inside it (row 448), so no park under the hold.
+        Game g;
+        g.Take();
+        for (int i = 0; i < 60; ++i) g.Frame(true, true, false);
+        CHECK(g.top == 0.0f);
+        CHECK(g.held);
+        CHECK_FALSE(g.parked);
+        for (int i = 0; i < 6; ++i) g.Frame(true, false, false);  // the event over in the same scene: let go, then parked
+        CHECK_FALSE(g.held);
+        CHECK(g.parked);
+        CHECK(g.top == 0.0f);
+    }
+    {   // the park asked on every step of a take (bound, lifted but not read yet): never up there with our Link.
+        for (int at = 0; at < 5; ++at) {
+            CAPTURE(at);
+            Game g;
+            for (int i = 0; i < at; ++i) g.Frame(false, false, true);
+            for (int i = 0; i < 20; ++i) g.Frame(true, false, true);
+            CHECK(g.top == 0.0f);
+            CHECK_FALSE(g.held);
+            CHECK(g.parked);
+        }
+    }
+    // Nothing held: parked at once, as before.
+    CHECK(ParkOf(false, false, false) == ParkStep::park);
+    CHECK(ParkOf(false, false, true) == ParkStep::park);
+}
+
 TEST_CASE("lift-model-b (review-c123-35 nit): a carrier that goes idle without a delete starts its next carry clean") {
     using D = ThirdHold::Do;
     // A carrier mid-carry: bound cell, carries P2, its Lifter held P2's donor when last read, the gate line said.
@@ -3199,7 +3272,13 @@ TEST_CASE("row 501: another player's held bomb: arms first, kept carry variables
           std::string::npos);
     CHECK(src.find("kCarryVarsEvery") == std::string::npos);  // F2: read back every frame
     CHECK(src.find("if (any && !all) slot.as_vars.ReassertCarry();") != std::string::npos);
-    CHECK(src.find("!CoopNativePlayer::IsNativeCharacter(slot.actor_name) &&  // row 501 tidy") != std::string::npos);
+    // fix-playable-npc-carry-0152: a character's real Player takes its player's poses while it holds, at the world build.
+    CHECK(src.find("(CoopPose::CharacterPoseOn() || !CoopNativePlayer::IsNativeCharacter(slot.actor_name)) &&") !=
+          std::string::npos);
+    CHECK(src.find("r.character != 0 && !CoopPose::Fits(r.number, now_ms),") != std::string::npos);
+    CHECK(src.find("(pose_fits_ & (std::uint64_t{1} << PlayerOf(slot.number))) == 0 &&") != std::string::npos);
+    CHECK(src.find("!slot.native && BodyTakesPose(slot.actor_name) &&") != std::string::npos);
+    CHECK(src.find("if (pose_copy_ && BodyTakesPose(slot.actor_name) &&") != std::string::npos);
     CHECK(src.find("g_bomb_held[r.number].load(std::memory_order_relaxed) != 0 || bomb_real;") != std::string::npos);
     const std::string spawn = SourceOf("coop_spawn.cpp");
     CHECK(spawn.find("CoopPuppet::SetBombHolders(bomb_holders, bombs_in_hands);") != std::string::npos);
@@ -4439,6 +4518,12 @@ TEST_CASE("row 461: our Link in another player's hands does not take its own Pre
     CHECK(src.rfind("HOS_COOP_WRAP_ACTION_VERB", k) == src.rfind("HOS_COOP_WRAP_ACTION_VERB", a));
     CHECK(src.find("!CoopFormCopiesGame::IsCopy(x[0]) && CoopNativeGuard::CopyOfBsa(x[0]) == 0)) {") < k);
     CHECK(puppet.find("CoopNativeGuard::SetBsa(slot.number, bsa, local_bsa)") != std::string::npos);
+    // fix-morpha-stuck-0153: a copy left in a swim is asked to wait before the skip answers its ask as taken.
+    const auto wait = src.find("CoopLiftPlayer::RequestToWait(wait);", k);
+    REQUIRE(wait != std::string::npos);
+    CHECK(src.find("CoopNativeGuard::CopyLeavesSwim(copy, copy_ask->verb, copy_ask->slot,", k) < wait);
+    CHECK(wait < src.find("CoopNativeGuard::NoteCopyVerbSkipped(copy, copy_ask->verb);", k));
+    CHECK(puppet.find("CoopNativeGuard::SetDry(slot.number,") != std::string::npos);
     // fix-epona-seat-ride-command-0144: a seated copy's own Fall / SlippingDown / Slide, in the same CopyOfBsa block,
     // after the judged verbs, read only while seated.
     const auto s = src.find("seat_ask && CoopNativeGuard::CopySeatedSkipsVerb(copy, seat_ask->verb)");
@@ -4605,8 +4690,30 @@ TEST_CASE("carry-free P1: the wrap's branch order, the pad site, the struggle ma
     CHECK(src.find("CoopLiftPlayer::HeldVerb(ask->verb, main_now)", held) < actions);
     CHECK(src.find("CoopLiftPlayer::RequestToWait(r);", held) < actions);
     CHECK(src.find("CoopLiftPlayer::PadWhileOff(") != std::string::npos);
-    CHECK(src.find("CoopLiftPlayerGame::NotePad(b & CoopLiftPlayer::StruggleMask(held_free, HeldAimPass(held_free)));") !=
+    // (design-n64-aim-stick-0152: "Aim with the left stick" aiming is no struggle either)
+    CHECK(src.find("CoopLiftPlayerGame::NotePad(b & CoopLiftPlayer::StruggleMask(held_free, aiming));") !=
           std::string::npos);
+    const auto aiming = src.find("const bool aiming = HeldAimPass(held_free) ||");
+    REQUIRE(aiming != std::string::npos);
+    CHECK(src.find("CoopAimStick::OurSwapActive().load(std::memory_order_relaxed);", aiming) <
+          src.find("StruggleMask(held_free, aiming)", aiming));
+    // The swap runs first at the sticks' site: before what is zeroed there and before the Frame is kept.
+    const auto swap = src.find("if (id == CoopPlayerInput::kPadSticks) AimStickSite(x[19], v);");
+    REQUIRE(swap != std::string::npos);
+    CHECK(swap < src.find("CoopLiftPlayer::PadSiteOff("));
+    // Solo works: our Link is the game's own player there, never the session's object walk's (unset with no session).
+    const auto site = src.find("void AimStickSite(");
+    REQUIRE(site != std::string::npos);
+    const std::string body = src.substr(site, src.find("\n}\n", site) - site);
+    CHECK(body.find("CoopPose::FindPlayer(") != std::string::npos);
+    CHECK(body.find("= CoopObjects::OurLinkActor()") == std::string::npos);
+    const auto pad_site = src.find("const int done = CoopNativePlayerGame::PadSite(id, x, v, guest, controller);");
+    REQUIRE(pad_site != std::string::npos);
+    CHECK(swap < pad_site);
+    // Seats 2 to 4: only after PadSite, which writes that seat's own controller into the registers.
+    const auto extra = src.find("if (id == CoopPlayerInput::kPadSticks) AimStickExtraSite(x[19], v);");
+    REQUIRE(extra != std::string::npos);
+    CHECK(pad_site < extra);
     CHECK(src.find("CoopLiftPlayerGame::OurInputOff() && !held_free) ||") != std::string::npos);
     const std::string objects = SourceOf("coop_objects.cpp");
     // P3: the carried pose's caller (order 76) is gone: nothing holds our held Link's slot 0 any more.
@@ -4994,4 +5101,96 @@ TEST_CASE("lift player: a character carrier's arms first, then the bind (fix-car
     CHECK(src.find("slot.third_hold.Frame(want, held, other, busy || arms_wait)") != std::string::npos);
     CHECK(src.find("(slot.third_carried != 0 && slot.third_arming)") != std::string::npos);
     CHECK(src.find("th::CarrierArmsFirst(OwnSkeleton(slot.actor_name) ||") != std::string::npos);
+}
+
+TEST_CASE("lift player: our own map change waits: held our Link is let go and the carrier told, no new lift") {
+    const proto::LiftAsk ask{1, 2};
+    const Vec3 close_by{10.5f, 0.0f, 10.0f};
+    Victim v;
+    Local l = Here();
+    v.LetGo();  // no lift: nothing kept for the next one
+    REQUIRE(v.Ask(ask, l, close_by, 0).refusal == proto::LiftRefusal::none);
+    CHECK_FALSE(v.Frame(l, kFrame).freed);
+    v.LetGo();
+    const auto s = v.Frame(l, 2 * kFrame);
+    REQUIRE(s.freed);
+    CHECK(s.freed->refusal == proto::LiftRefusal::freed);
+    CHECK(s.let_go);
+    CHECK_FALSE(s.input_off);
+    CHECK_FALSE(v.Carried());
+    l.leaving = true;
+    CHECK(v.Ask(ask, l, close_by, 3 * kFrame).refusal == proto::LiftRefusal::event);
+    l.leaving = false;
+    CHECK(v.Ask(ask, l, close_by, 4 * kFrame).refusal == proto::LiftRefusal::none);
+    // Thrown: the flight goes on to its own landing.
+    v.Place(proto::LiftPlace{1, 2, proto::LiftPhase::flying, {10.5f, 1.0f, 10.0f}, 0, Vec3{1.0f, 0.0f, 0.0f}, {}},
+            5 * kFrame);
+    REQUIRE(v.Thrown());
+    v.LetGo();
+    CHECK(v.Frame(l, 6 * kFrame).flying);
+}
+
+TEST_CASE("carry-through-doors: our own door event does not end the carry while our Lifter holds the copy, a boss's intro does") {
+    const Vec3 floor{0.8f, 0.0f, 0.0f};
+    const Vec3 hands{0.0f, 1.25f, 0.0f};
+    const auto held_copy = [&](Vec3 at, std::optional<bool> held) {
+        CopyView c = Copy(2, floor, at);
+        c.held = held;
+        return c;
+    };
+    std::uint64_t now = 0;
+    Lifter l = Carrying(now);
+    l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+    REQUIRE(l.Now() == Lifter::State::holding);
+    l.SetOurEvent(true);
+    l.SetOurLift(OurLift::none);  // the event's verbs
+    auto out = l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+    REQUIRE(out.place);
+    CHECK(out.place->phase == proto::LiftPhase::held);
+    CHECK(l.EventKept());
+
+    SUBCASE("the copy is not drawn in the event: it goes with our Link, past kLostUs") {
+        const Vec3 through{kLink[0] + 2.0f, kLink[1], kLink[2]};
+        for (std::uint64_t t = 0; t < 2 * kLostUs; t += kFrame) out = l.Frame(through, {}, now += kFrame);
+        REQUIRE(out.place);
+        CHECK(out.place->phase == proto::LiftPhase::held);
+        CHECK(out.place->position[0] == doctest::Approx(hands[0] + 2.0f));
+        CHECK(out.place->position[1] == doctest::Approx(hands[1]));
+        // A load: no event known any more and no copy: the lift ends as before.
+        l.SetOurEvent(false);
+        bool landed = false;
+        for (std::uint64_t t = 0; t < 2 * kLostUs; t += kFrame) {
+            out = l.Frame(through, {}, now += kFrame);
+            landed = landed || (out.place && out.place->phase == proto::LiftPhase::landed);
+        }
+        CHECK(landed);
+        CHECK(l.Held() == 0);
+    }
+    SUBCASE("the event over: the verbs come back a little later, still carried") {
+        l.SetOurEvent(false);
+        for (int i = 0; i < 10; ++i) out = l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+        CHECK(l.Now() == Lifter::State::holding);
+        l.SetOurLift(OurLift::carrying);
+        out = l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+        REQUIRE(out.place);
+        CHECK(out.place->phase == proto::LiftPhase::held);
+        CHECK_FALSE(l.EventKept());
+    }
+    SUBCASE("the event over and the verbs never come back: let go after kEventTailUs") {
+        l.SetOurEvent(false);
+        for (std::uint64_t t = 0; t < kEventTailUs + 2 * kFrame; t += kFrame) {
+            l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+        }
+        CHECK(l.Now() != Lifter::State::holding);
+    }
+    SUBCASE("a boss's intro right after the door: let go at once, no tail into it") {
+        l.SetOurEvent(false, true);
+        l.Frame(kLink, {held_copy(hands, true)}, now += kFrame);
+        CHECK_FALSE(l.EventKept());
+        CHECK(l.Now() != Lifter::State::holding);
+    }
+    SUBCASE("our Lifter lets go in the event: the carry ends") {
+        out = l.Frame(kLink, {held_copy(hands, false)}, now += kFrame);
+        CHECK(l.Now() != Lifter::State::holding);
+    }
 }

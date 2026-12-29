@@ -95,25 +95,29 @@ std::optional<RunInfo> UnpackRun(std::span<const std::uint8_t> b) {
 std::vector<std::uint8_t> PackMe(const MeInfo& m) {
     std::vector<std::uint8_t> b;
     b.reserve(kMeWireSize);
-    Put<std::uint8_t>(b, kWireVersion);
+    Put<std::uint8_t>(b, kMeVersion);
     Put<std::uint8_t>(b, static_cast<std::uint8_t>(m.phase));
     Put(b, m.kills);
     Put(b, m.downs);
     Put(b, m.revives);
     Put(b, m.out_run);   // (the old spare: older games write 0 there)
+    Put(b, m.kit);       // (version 2; an older game reads the first 8 bytes of any newer version)
     return b;
 }
 
 std::optional<MeInfo> UnpackMe(std::span<const std::uint8_t> b) {
-    if (b.size() < kMeWireSize || b[0] == 0 || (b[0] == kWireVersion && b.size() != kMeWireSize)) return std::nullopt;
+    if (b.empty() || b[0] == 0) return std::nullopt;
+    if (b[0] == 1 ? b.size() != kMeWireSizeV1 : b.size() < kMeWireSize) return std::nullopt;
     if (b[1] >= kPhases) return std::nullopt;
     std::size_t at = 1;
     MeInfo m;
+    m.version = b[0];
     m.phase = static_cast<Phase>(Get<std::uint8_t>(b, at));
     m.kills = Get<std::uint16_t>(b, at);
     m.downs = Get<std::uint8_t>(b, at);
     m.revives = Get<std::uint8_t>(b, at);
     m.out_run = Get<std::uint16_t>(b, at);
+    if (m.version >= 2) m.kit = Get<std::uint8_t>(b, at);
     return m;
 }
 
@@ -153,7 +157,9 @@ RunInfo Run::Now(std::uint64_t now) const {
     const std::uint32_t in = InState(now);
     r.state_left_ms = Ms16(in >= left_ms_ ? 0 : left_ms_ - in);
     if (info_.state == RunState::waves && now > clock_at_) {
-        const std::uint64_t e = static_cast<std::uint64_t>(info_.elapsed_ms) + (now - clock_at_);
+        const std::uint64_t on = now - clock_at_;
+        const std::uint64_t e = static_cast<std::uint64_t>(info_.elapsed_ms) +
+                                (owner_ ? on : std::min<std::uint64_t>(on, kMirrorAheadMs));
         r.elapsed_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(e, 0xffffffffu));
     }
     return r;
@@ -192,6 +198,7 @@ bool Run::Tick(std::uint64_t now, const Party& party) {
         if (party.in_arena >= 1 && (party.in_arena >= party.players || InState(now) >= kGatherMaxMs)) {
             info_.party_size = static_cast<std::uint8_t>(std::clamp(party.in_arena, 1, 255));
             info_.xp_need = CoopRogueLevel::NeedFor(1, info_.party_size);   // (level 1's need, design-rogue-levelup 4.0)
+            level_party_ = info_.party_size;
             Enter(RunState::countdown, now);
             return true;
         }
@@ -231,26 +238,43 @@ bool Run::AddKill(std::uint32_t xp) {
     return true;
 }
 
-int Run::AddXp(std::uint32_t points, int party_now) {
+bool Run::SetParty(int in_arena) {
+    if (!owner_ || info_.state != RunState::waves) return false;
+    const auto n = static_cast<std::uint8_t>(std::clamp(in_arena, 1, 255));
+    if (n == info_.party_size) return false;
+    info_.party_size = n;
+    return true;
+}
+
+int Run::LevelParty() const {
+    if (level_party_ > 0) return level_party_;
+    // (a mirror taken over: the count whose need is the run's xp_need; none matches: the arena's count now)
+    const int level = std::max<int>(info_.party_level, 1);
+    for (int p = 1; p <= CoopRogueLevel::kMaxParty; ++p)
+        if (CoopRogueLevel::NeedFor(level, p) == info_.xp_need) return p;
+    return std::max<int>(info_.party_size, 1);
+}
+
+int Run::AddXp(std::uint32_t points) {
     if (!owner_ || info_.state != RunState::waves || points == 0) return 0;
     CoopRogueLevel::Progress p;
     p.level = std::max<int>(info_.party_level, 1);
     p.xp_into = info_.xp;
-    p.party = std::max<int>(info_.party_size, 1);
-    const int gained = CoopRogueLevel::AddXp(p, points, party_now);
+    p.party = LevelParty();
+    const int gained = CoopRogueLevel::AddXp(p, points, std::max<int>(info_.party_size, 1));
     info_.party_level = static_cast<std::uint16_t>(std::min(p.level, 0xffff));
     info_.xp = p.xp_into;
-    info_.party_size = static_cast<std::uint8_t>(std::clamp(p.party, 1, 255));
+    level_party_ = p.party;
     info_.xp_need = CoopRogueLevel::NeedFor(p.level, p.party);
     if (gained > 0) dirty_ = true;
     return gained;
 }
 
-bool Run::Again(std::uint64_t now, std::uint32_t run_id, std::uint64_t seed) {
+bool Run::Again(std::uint64_t now, std::uint32_t run_id, std::uint64_t seed, std::optional<std::uint8_t> arena) {
     if (!owner_ || info_.state != RunState::result) return false;
     const RunInfo was = info_;
     info_ = RunInfo{};
-    info_.arena = was.arena;
+    info_.arena = arena.value_or(was.arena);
     info_.flags = was.flags;
     info_.run_id = run_id;
     info_.seed = seed;
@@ -282,10 +306,13 @@ void Run::Cancel() {
     info_ = RunInfo{};
     owner_ = true;
     left_ms_ = 0;
+    level_party_ = 0;
+    orphaned_ = false;
     dirty_ = dirty_ || was_on;   // (the cleared value goes out once)
 }
 
 void Run::Mirror(const RunInfo& in, std::uint64_t now, std::uint64_t wall) {
+    orphaned_ = false;
     if (in.state == RunState::idle) {
         info_ = RunInfo{};
         owner_ = true;
@@ -293,17 +320,36 @@ void Run::Mirror(const RunInfo& in, std::uint64_t now, std::uint64_t wall) {
         dirty_ = false;
         return;
     }
+    // trial-hud-look: read every frame, but sent on a change only in a countdown (SendDue): the same value again is the
+    // one heard before, and its time left goes on from then. Stamped anew each time, it stood still on a guest.
+    const bool heard_before = !owner_ && in.run_id == info_.run_id && in.state == info_.state &&
+                              in.state_left_ms == info_.state_left_ms;
+    // The clock in waves the same way: a value read again runs on, one that only came late does not step it back.
+    const bool same_waves = !owner_ && in.run_id == info_.run_id && in.state == info_.state && in.state == RunState::waves;
+    const bool clock_heard = same_waves && in.elapsed_ms == heard_elapsed_;
+    const std::uint32_t base = info_.elapsed_ms;
+    const std::uint32_t ours = Now(now).elapsed_ms;
+    const bool late = same_waves && !clock_heard && ours > in.elapsed_ms && ours - in.elapsed_ms <= kMirrorLateMs;
     info_ = in;
+    heard_elapsed_ = in.elapsed_ms;
     owner_ = false;
-    left_ms_ = in.state_left_ms;
-    state_at_ = now;
-    clock_at_ = now;
+    level_party_ = 0;   // (the owner's; LevelParty finds it again after a TakeOver)
+    if (!heard_before) {
+        left_ms_ = in.state_left_ms;
+        state_at_ = now;
+    }
+    if (clock_heard) {
+        info_.elapsed_ms = base;   // (counted from clock_at_, as before)
+    } else {
+        if (late) info_.elapsed_ms = ours;
+        clock_at_ = now;
+    }
     heard_at_ = wall;
     dirty_ = false;
 }
 
 bool Run::TakeOver(std::uint64_t now) {
-    if (owner_ || info_.state == RunState::idle) return false;
+    if (owner_ || orphaned_ || info_.state == RunState::idle) return false;
     const RunInfo at = Now(now);
     const std::uint32_t in = InState(now);
     const std::uint32_t left = in >= left_ms_ ? 0 : left_ms_ - in;   // (the state's time left, as run on)
@@ -325,12 +371,31 @@ bool Run::TakeOver(std::uint64_t now) {
 }
 
 bool Run::HostCancelled(bool cleared) const {
-    return cleared && !owner_ && info_.state != RunState::idle && info_.state != RunState::leaving;
+    return cleared && !owner_ && !orphaned_ && info_.state != RunState::idle && info_.state != RunState::leaving;
 }
 
 bool Run::HostLost(std::uint64_t wall) const {
-    return !owner_ && info_.state != RunState::idle && info_.state != RunState::leaving && wall >= heard_at_ &&
-           wall - heard_at_ >= kNoHostMs;
+    return !owner_ && !orphaned_ && info_.state != RunState::idle && info_.state != RunState::leaving &&
+           wall >= heard_at_ && wall - heard_at_ >= kNoHostMs;
+}
+
+bool Run::Orphan(std::uint64_t now, std::uint64_t wall) {
+    if (owner_ || orphaned_) return false;
+    switch (info_.state) {
+    case RunState::countdown:
+    case RunState::waves:
+    case RunState::over: Enter(RunState::result, now); break;
+    case RunState::result: break;
+    default: return false;
+    }
+    orphaned_ = true;
+    orphan_at_ = wall;
+    dirty_ = false;   // (ours alone: nothing on the wire)
+    return true;
+}
+
+bool Run::OrphanDone(std::uint64_t wall) const {
+    return orphaned_ && wall >= orphan_at_ && wall - orphan_at_ >= kOrphanResultMs;
 }
 
 UnderHost OwnerUnderHost(bool owner, RunState state, bool connected, std::uint8_t host, std::uint8_t self,
@@ -344,6 +409,7 @@ UnderHost OwnerUnderHost(bool owner, RunState state, bool connected, std::uint8_
 void Run::Drop(std::uint64_t now) {
     if (info_.state == RunState::idle) return;
     owner_ = true;
+    orphaned_ = false;
     info_ = Now(now);
     if (info_.state != RunState::leaving) Enter(RunState::leaving, now);
     ever_sent_ = false;   // (a guest's own end: nothing to clear on the wire)
@@ -379,6 +445,7 @@ std::atomic<bool> g_wave_start{false};
 std::atomic<bool> g_revive_all{false};
 std::atomic<bool> g_all_down{false};
 std::atomic<bool> g_trip_safe{false};
+std::atomic<bool> g_party_held{false};
 }  // namespace
 
 bool TripSafe(RunState s, TripStep step) {
@@ -392,6 +459,8 @@ void SignalWaveStart() { g_wave_start.store(true, std::memory_order_relaxed); }
 bool TakeWaveStart() { return g_wave_start.exchange(false, std::memory_order_relaxed); }
 void SetReviveAll(bool on) { g_revive_all.store(on, std::memory_order_relaxed); }
 bool ReviveAll() { return g_revive_all.load(std::memory_order_relaxed); }
+void SetPartyHeld(bool on) { g_party_held.store(on, std::memory_order_relaxed); }
+bool PartyHeld() { return g_party_held.load(std::memory_order_relaxed); }
 void NoteAllDown() { g_all_down.store(true, std::memory_order_relaxed); }
 bool TakeAllDown() { return g_all_down.exchange(false, std::memory_order_relaxed); }
 
@@ -449,6 +518,38 @@ bool BackInRun(bool said_left, const MeInfo& now) { return said_left && now.phas
 bool RejoinOpen(const std::optional<RunInfo>& host, std::uint32_t done_run_id) {
     return host && done_run_id != 0 && host->run_id == done_run_id &&
            (host->state == RunState::gather || host->state == RunState::countdown || host->state == RunState::waves);
+}
+
+bool LateJoin(bool was_idle, RunState state, bool asked) {
+    return was_idle && !asked && (state == RunState::countdown || state == RunState::waves || state == RunState::over ||
+                                  state == RunState::result);
+}
+
+bool ArriveAt(std::uint16_t arrived_wave, std::uint16_t wave, RunState state) {
+    if (state == RunState::gather || state == RunState::countdown) return true;
+    return state == RunState::waves && wave > arrived_wave;
+}
+
+bool JoinedRun(bool seen_in, const MeInfo& now) { return !seen_in && now.phase == Phase::in_arena; }
+
+bool LateLineDue(int said, std::uint16_t said_wave, const RunInfo& host) {
+    if (said >= kLateLines || (host.state != RunState::countdown && host.state != RunState::waves)) return false;
+    return said == 0 || (host.state == RunState::waves && host.wave != said_wave);
+}
+
+RunNews NewsOf(PlayerSeen& p, const MeInfo& now, std::uint32_t run_id, RunState state, bool first) {
+    const bool gathering = state == RunState::gather || state == RunState::countdown;
+    if (state == RunState::gather) p.part = true;
+    if (LeftRun(p.left, now, run_id)) {
+        p.left = true;
+        return p.part ? RunNews::left : RunNews::none;
+    }
+    if (now.phase != Phase::in_arena) return RunNews::none;
+    // (back: only one whose leaving was said; a late joiner's "out" was never news, so he joins)
+    const bool back = p.part && BackInRun(p.left, now);
+    const bool joined = JoinedRun(p.in, now) && !gathering && !first;
+    p = PlayerSeen{true, true, false};
+    return back ? RunNews::back : joined ? RunNews::joined : RunNews::none;
 }
 
 }  // namespace CoopRogue

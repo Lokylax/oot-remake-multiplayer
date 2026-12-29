@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_clipboard_posix.h"
+#include "coop_child_env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +64,16 @@ enum class Ran {
 // (no `timeout` on this system, or a tool that ignores it): the clipboard's thread never waits for good.
 constexpr int kDeadlineMs = 3000;
 
+std::atomic<ClockMsFn> g_clock_test{nullptr};   // (SetClockForTest)
+
+long long NowMs() {
+    if (const ClockMsFn fn = g_clock_test.load(std::memory_order_acquire)) {
+        return fn();
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 // The game's open descriptors from 3 up, to be closed in the tool (Linux: /proc/self/fd; else all up to max_fd).
 std::vector<int> OpenDescriptors(long max_fd) {
     std::vector<int> fds;
@@ -116,7 +127,13 @@ pid_t Spawn(const char* cmd, int in, int out, int err, long max_fd) {
         char dash_c[] = "-c";
         std::string line(cmd);
         char* argv[] = {sh, dash_c, line.data(), nullptr};
-        if (posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, environ) != 0) {
+        // (a helper's environment, coop_child_env.h: no Steam LD_PRELOAD / runtime libraries; DISPLAY, WAYLAND_DISPLAY,
+        // XDG_RUNTIME_DIR and PATH kept, fix-linux-child-env-steam-0152)
+        std::vector<std::string> env = CoopChildEnv::FromEnviron();
+        std::vector<char*> envp;
+        for (std::string& e : env) envp.push_back(e.data());
+        envp.push_back(nullptr);
+        if (posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, envp.data()) != 0) {
             pid = -1;
         }
     }
@@ -182,10 +199,10 @@ Ran Run(bool copy, const std::string& input, std::string* out, int* exit_code = 
             close(fd);
         }
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kDeadlineMs);
+    const long long deadline = NowMs() + kDeadlineMs;
     const auto left_ms = [deadline] {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        return left.count() > 0 ? static_cast<int>(left.count()) : 0;
+        const long long left = deadline - NowMs();
+        return left > 0 ? static_cast<int>(left) : 0;
     };
     bool late = false;   // past the deadline: the tool and what it started are killed
     if (pipe_fd[0] >= 0) {
@@ -193,8 +210,13 @@ Ran Run(bool copy, const std::string& input, std::string* out, int* exit_code = 
             char buf[512];
             while (out == nullptr || out->size() < kRead) {
                 pollfd p{pipe_fd[0], POLLIN, 0};
-                const int ready = poll(&p, 1, left_ms());
+                const int left = left_ms();
+                const bool test_clock = g_clock_test.load(std::memory_order_acquire) != nullptr;
+                const int ready = poll(&p, 1, test_clock ? std::min(left, 5) : left);   // (a test's clock is looked at often)
                 if (ready < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (ready == 0 && test_clock && left > 0) {
                     continue;
                 }
                 if (ready == 0) {
@@ -455,6 +477,10 @@ void* GameSdl(const char* name) {
 
 int GameSdlMajor() {
     return TheSdl().major;
+}
+
+void SetClockForTest(ClockMsFn fn) {
+    g_clock_test.store(fn, std::memory_order_release);
 }
 
 void SetSdlCopyForTest(SdlCopyFn fn) {

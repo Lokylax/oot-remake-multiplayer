@@ -3,7 +3,7 @@
 // Trial of Courage (code prefix rogue): the level rules (reports/design-rogue-levelup.md section 4.0; phase P0).
 // Pure: no game memory, no emulator code; tests/lichii/rogue_level_test.cpp.
 //  - The curve: to leave level L (from 1) a party needs base(L) = 6 + 5(L-1) + (L-1)(L-1)/2 XP (integer division),
-//    times the party: need = base x (10 + 6(p-1)) / 10 x kXpNeedTimes, p = the players in the run when the level
+//    times the party: need = base x (10 + 6(p-1)) / 10 x kXpNeedTenths[L] / 10, p = the players in the run when the level
 //    began (1..16).
 //    Overflow XP carries; several levels can fall due at once (the pick queue takes one pick per level).
 //  - The roll: MY game rolls MY offers: rng = SplitMix64(run_seed ^ player x 0x9E3779B97F4A7C15 ^ level << 8 ^ reroll).
@@ -21,6 +21,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -37,7 +38,16 @@ inline constexpr int kOffers = 3;
 // live caps, not the budget (co-op own cap 8 -> 20 a game, solo awake 18 -> 32/48: 1.8-2.7x; past them entries wait
 // and drop). Need x 2 keeps level ups at least as frequent as before (owner: the horde, not slower upgrades) and
 // never back to back; x 5 would have halved their pace.
-inline constexpr std::uint32_t kXpNeedTimes = 2;
+// build-trial-xp-strength-0152: a kill gives cost x tier (1/2/4/6, boss 10) x LifePct(wave) (CoopRogueWaves::XpOf).
+// Early waves give what they gave before (small kinds, LifePct ~100), later waves several times more (wave 10 ~5x), so
+// one flat factor either slows the early level ups or speeds the late ones. The factor ramps with the level instead:
+// x 2 (as before) to leave L1-L2, then up to x 10.9 from L11 on. Fitted so no wave is really slower (owner: no slower level
+// ups): per wave 1-20, parties 1/2/3/4/8 and live caps 20/30/40, the average level is at most 0.5 (from wave 11 0.75) under
+// the old rule's and about 1 over it; the first level up still comes in wave 1 (tests/lichii/
+// rogue_level_test.cpp "the pace"): who gives the XP changes, not how fast a party levels.
+inline constexpr std::array<std::uint32_t, 11> kXpNeedTenths{20, 20, 24, 26, 32, 44, 64, 78, 80, 96, 109};
+// The need factor (in tenths) to leave level `level` (below 1 counts as 1; past the table its last value).
+std::uint32_t NeedTenthsFor(int level);
 inline constexpr int kDefaultWeaponSlots = 4, kDefaultAbilitySlots = 4;
 
 // XP needed to leave level `level` (1..; below 1 counts as 1) with `party` players (clamped 1..kMaxParty).
@@ -86,6 +96,9 @@ struct Row {
     // A grant whose level is only what my inventory holds now, never my own takes (MeOf): the Bottled Fairy, which the
     // game's death uses up.
     bool held_only = false;
+    std::uint8_t kit = 0;   // a hero kit's bonus row (the arsenal's .kit): never offered, KitRows gives it
+    // design-trial-feats-0153: the feat (coop_rogue_feats.h, its id below 32) this row waits for (0: open for all).
+    std::uint8_t feat = 0;
 };
 
 // What my game knows of me (P1 fills it from the run's state).
@@ -96,7 +109,10 @@ struct Me {
     bool hearts_low = false;         // at or below half
     std::uint32_t items = 0;         // the items my inventory has (bit = item number; coop_rogue_grants ItemsHeld)
     bool rows_full = false;          // my picks hold kMaxPickRows rows: a new row could not be stored, so none is offered
+    std::uint8_t kit = 0;            // my hero kit (coop_rogue_kits.h): its items' rows and its first pick weigh x2
+    std::uint32_t opened = 0;        // the feats open for me (bit = id, CoopRogueFeats::OpenedBits): their rows are offered
     int Owned(std::uint8_t id) const;
+    bool Opens(std::uint8_t feat) const { return feat == 0 || (feat < 32 && ((opened >> feat) & 1u) != 0); }
     bool HasItem(std::uint8_t item) const { return item < kMostItems && ((items >> item) & 1u) != 0; }
 };
 
@@ -153,6 +169,14 @@ std::span<const Row> Table();
 const Row* Find(std::uint8_t id);              // in Table(); nullptr: unknown (an id of another version)
 std::string_view ArsenalId(std::uint8_t id);   // the arsenal row's id ("bomb_bloom"); "" for a filler or unknown
 
+// build-trial-ability-abouts-0152 (owner 12-20: "our abilities dont really have descriptions"): the pick card's line for
+// `row` at the `level` the pick gives (clamped to 1..max level), English (the i18n key): what it does with that
+// level's numbers, "Lv N: " first when the row has more than one level; a combo names the two rows it replaces. Never
+// empty (a row with no words: its name).
+std::string AboutOf(const Row& row, int level);
+// The same line for the arsenal's row `index` (coop_rogue_arsenal.h kRows, trial rows too: Table() has none of them).
+std::string ArsenalAbout(std::size_t index, int level);
+
 // My picks as MOD_DATA mod "coop" key "rogue" (design 3 Wire): u8 version 1, u8 flags (bit0 choosing now), u8 the
 // highest level answered, then up to 30 x (u8 row id, u8 level): at most 63 bytes.
 inline constexpr std::string_view kModKey = "rogue";
@@ -165,6 +189,13 @@ struct Picks {
     int Level(std::uint8_t id) const;   // 0: not owned
     bool operator==(const Picks&) const = default;
 };
+// fix-trial-party-pause-and-card-0153: whether my picks hold the party's world (Picks::choosing, PartyPause's 'mine').
+// An open pick always does. One still to open (waiting in the picker, or a level still owed: the next opens kGapMs after
+// the last, and the party must not run between) does only while this game can open it: `held` (the game's menu, the talk
+// window, the swap strip, an event, a load, or no pick screen in this game) opens nothing, and nobody waits for it.
+inline bool Choosing(bool open, std::size_t waiting, std::size_t owed, bool held) {
+    return open || (!held && (waiting > 0 || owed > 0));
+}
 std::vector<std::uint8_t> PackPicks(const Picks& p);   // rows past kMaxPickRows are left out
 // Nothing: empty (the cleared value), short, odd, version 0. A newer version is read by its known fields.
 std::optional<Picks> UnpackPicks(std::span<const std::uint8_t> b);
@@ -178,7 +209,16 @@ std::vector<std::pair<std::uint8_t, std::uint8_t>> Gained(const Picks& was, cons
 // (row id, level); a row counts at the higher of its pick and its held level. `items` (item upgrades P1b): the items
 // my inventory has (coop_rogue_grants Held::items).
 Me MeOf(const Picks& p, std::uint8_t age, bool hearts_low,
-        std::span<const std::pair<std::uint8_t, int>> held = {}, std::uint32_t items = 0);
+        std::span<const std::pair<std::uint8_t, int>> held = {}, std::uint32_t items = 0, std::uint8_t kit = 0);
+
+// design-trial-hero-kits-0153 phase 2: my hero kit's own rows, ordinary rows of my picks: its first pick at level 1 (once:
+// mine already stays as it is) and its bonus row at CoopRogueKits::BonusLevel of the party's level; 'adult' (Adult Link
+// taken): the kit's adult rows too, the child's stay and rest. Returns the rows new or higher now (to arm), none with
+// nothing to do or no room (kMaxPickRows).
+std::vector<std::pair<std::uint8_t, std::uint8_t>> KitRows(Picks& p, std::uint8_t kit, int party_level, bool adult);
+// Gained as the watchers' notices say it: what the player took. A kit's bonus row is never one, nor is a row owned before
+// the first level was answered (the kit's first pick).
+std::vector<std::pair<std::uint8_t, std::uint8_t>> Taken(const Picks& was, const Picks& now);
 
 // What one player owes (design 4.0 pick queue, 4.4 join mid-way). The first party level my game sees in a run says
 // what came before me: a joiner at level L owes the picks of levels 2..L, at most kJoinMostPicks of them (the newest;
@@ -186,6 +226,9 @@ Me MeOf(const Picks& p, std::uint8_t age, bool hearts_low,
 inline constexpr int kJoinMostPicks = 5;
 class Ledger {
 public:
+    Ledger() = default;
+    // A rejoin with my picks kept (Kept): the levels up to `answered` are done, only later ones are owed (the same cap).
+    explicit Ledger(int answered) : queued_(answered > 1 ? answered : 1) {}
     // The levels newly due at `party_level`, oldest first, each once.
     std::vector<int> Due(int party_level);
     int Dropped() const { return dropped_; }
@@ -196,6 +239,28 @@ private:
     bool seen_ = false;
     int dropped_ = 0;
 };
+
+// design-trial-midrun-players-0152 phase 4: a guest who left a run (Leave run, a lost link) keeps his picks for a Rejoin
+// of that same run (this game's memory only; another run id: nothing kept).
+struct Kept {
+    std::uint32_t run_id = 0;   // 0: nothing kept
+    Picks picks;
+    int rerolls_left = 0;
+    int rerolls_most = 0;    // the rerolls that run gave me (coop_rogue_pick.h Picker::Most)
+    bool boons_due = false;  // left before my feats' boons were given (never in the arena): the rejoin gives them
+    bool For(std::uint32_t run) const { return run_id != 0 && run_id == run; }
+    // Run `run` begins for me: true = a rejoin of the run kept (the keep stays: this trip can still be given up);
+    // another run drops it.
+    bool Began(std::uint32_t run) {
+        if (For(run)) return true;
+        *this = Kept{};
+        return false;
+    }
+};
+// The gifts my picks stand for, given again into a fresh kit: each grant row's levels from 1 up (a Heart Container
+// level is one more heart), in the order first taken; the ice_arrow row's Ice Arrows item. Arsenal rows are armed at
+// their level by the glue, not given.
+std::vector<std::pair<std::uint8_t, int>> GiftsOf(const Picks& p);
 
 // Design 4.4 Shield: while my pick screen is open my Link takes 0 of an enemy's hit; a player's hit (PvP) and a heal
 // pass as they are.

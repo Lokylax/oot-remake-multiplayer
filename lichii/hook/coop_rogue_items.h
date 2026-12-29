@@ -166,8 +166,8 @@ struct Blow {
     std::uint32_t word = 0;
     std::string_view of{};
 };
-// Does a row cover a hit of 'item' held as 'weapon' (CoopRogueArsenal::Covers), or, an effect row, a made actor of its
-// .of row ('of': the hit's made row id)?
+// Does a row cover a hit of 'item' held as 'weapon' (CoopRogueArsenal::Covers), or, an effect row (or a kit's bonus with
+// an .of), a made actor of its .of row ('of': the hit's made row id)?
 bool Covered(const Row& row, Item item, std::uint32_t weapon, std::string_view of = {});
 // Does owned 'row' act on a hit of 'item' struck as 'blow'? Covered, and spin_only / finisher_only by the word.
 bool Acts(const Row& row, Item item, Blow blow);
@@ -177,10 +177,23 @@ bool Acts(const Row& row, Item item, Blow blow);
 std::vector<Owned> Effects(std::span<const Owned> owned, Item item, std::uint32_t weapon = kWeaponNone,
                            std::string_view of = {});
 
+// design-element-fx-0152 phase 3: the element row a sword held as 'weapon' throws (the first owned one with an element
+// and a condition), as its own hit would: the condition, its chance at the owned level. Nothing: no wave.
+struct SwordWave {
+    const Row* row = nullptr;
+    std::uint32_t chance = 0;
+};
+std::optional<SwordWave> WaveOf(std::span<const Owned> owned, std::uint32_t weapon);
+
 // SCALE: the sum after every owned scale row that acts on the blow (each in turn, CoopRogueEffects::Scaled's rounding:
 // a positive sum stays at least 1; a sum of 0 stays 0, design U5). 'said': the rows that changed it.
+// 'carry' (design-trial-hero-kits-0153): the hundredths of a life a kit's bonus row left over, put on its next hit: most
+// plain hits take 1 or 2, where 110 % rounds to nothing at all (110 %: every tenth hit of 1 takes 2). None: rounded.
 std::int32_t Scale(std::span<const Owned> owned, Item item, std::int32_t sum, std::vector<const Row*>* said = nullptr,
-                   Blow blow = {});
+                   Blow blow = {}, std::uint32_t* carry = nullptr);
+// design-cool-abilities-owner-request-0152 3: the owned effect rows' scale for weapon row 'of' in percent (100: none), for
+// what that row does without a made actor's hit (a condition-only area's power: ember_heart on dins_ember).
+std::uint32_t OfPct(std::span<const Owned> owned, std::string_view of);
 // Whether a row covering 'item' held as 'weapon' asks the strength word (spin_only / finisher_only): the Life step
 // reads it only then.
 bool NeedsWord(std::span<const Owned> owned, Item item, std::uint32_t weapon);

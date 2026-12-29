@@ -13,6 +13,7 @@
 #include <span>
 #include <ostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <enet/enet.h>
@@ -304,6 +305,43 @@ TEST_CASE("loopback: two clients join, relay, ping and leave over real ENet") {
   REQUIRE(pump_until(server, {&a, &b}, [&] { return b.find<PlayerLeft>() != nullptr; }));
   CHECK(*b.find<PlayerLeft>() == PlayerLeft{1, LeaveReason::left});
   CHECK(server.session().player_count() == 1);
+}
+
+// design-player-left-hold-0153 phase 2: a game that ends its connection to join again by itself says so
+// (net::kDisconnectRetry), heard a moment ago or not; with the test delay on, too.
+TEST_CASE("loopback: a close that says the game joins again is told as timed out") {
+  for (const std::uint32_t delay_ms : {0u, 40u}) {
+    CAPTURE(delay_ms);
+    EnetLife enet;
+    ServerOptions options = server_options();
+    options.test_delay = TestDelay{delay_ms, 0, 1};
+    EnetServer server(options);
+    REQUIRE(server.start());
+    Client a, b, c;
+    std::vector<Client*> all;
+    const auto in = [&](Client& game, const char* name) {
+      game.connect(server.port());
+      all.push_back(&game);
+      REQUIRE(pump_until(server, all, [&] { return game.connected; }));
+      game.send(hello_from(name), kChannelSession);
+      REQUIRE(pump_until(server, all, [&] { return game.find<Welcome>() != nullptr; }));
+    };
+    in(a, "Link");
+    in(b, "Zelda");
+    in(c, "Saria");
+    const auto told = [&a] {
+      std::vector<PlayerLeft> out;
+      for (const auto& r : a.inbox) {
+        if (const auto* left = std::get_if<PlayerLeft>(&r.message)) out.push_back(*left);
+      }
+      return out;
+    };
+    enet_peer_disconnect_now(b.peer, coop::net::kDisconnectRetry);   // (as Client::end_attempt)
+    REQUIRE(pump_until(server, {&a, &c}, [&] { return told().size() == 1; }));
+    enet_peer_disconnect_now(c.peer, 0);                             // (as Client::stop: Leave)
+    REQUIRE(pump_until(server, {&a}, [&] { return told().size() == 2; }));
+    CHECK(told() == std::vector<PlayerLeft>{{2, LeaveReason::timed_out}, {3, LeaveReason::left}});
+  }
 }
 
 TEST_CASE("loopback: a wrong protocol version gets REFUSED and is disconnected") {
@@ -651,6 +689,18 @@ TEST_CASE("loopback: the server sends long samples as unreliable fragments") {
   CHECK(packet_flags(kChannelOwnership) == ENET_PACKET_FLAG_RELIABLE);
   CHECK(packet_flags(kChannelPlayerSamples) == ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
   CHECK(packet_flags(kChannelObjectSamples) == ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
+  // design-sync-smoothness-0152 P2: the server relays the order-free types unsequenced too (MessageType order_free).
+  const auto type = [](MessageType t) { return static_cast<std::uint16_t>(t); };
+  constexpr std::uint32_t kFree = ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT | ENET_PACKET_FLAG_UNSEQUENCED;
+  CHECK(packet_flags(kChannelPlayerSamples, type(MessageType::player_sample)) == kFree);
+  CHECK(packet_flags(kChannelPlayerSamples, type(MessageType::player_pose)) == kFree);
+  CHECK(packet_flags(kChannelObjectSamples, type(MessageType::object_sample)) == kFree);
+  CHECK(packet_flags(kChannelObjectSamples, type(MessageType::platform_clock)) == kFree);
+  CHECK(packet_flags(kChannelVoice, type(MessageType::voice_frame)) == kFree);
+  CHECK(packet_flags(kChannelPlayerSamples, type(MessageType::navi_sample)) == kFree);
+  CHECK(packet_flags(kChannelPlayerSamples, type(MessageType::lift_place)) == ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
+  CHECK(packet_flags(kChannelObjectSamples, type(MessageType::world_move)) == ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
+  CHECK(packet_flags(kChannelOwnership, type(MessageType::object_sample)) == ENET_PACKET_FLAG_RELIABLE);
 }
 
 namespace {
@@ -691,6 +741,10 @@ class LossyPath {
         ++lost;
         continue;
       }
+      if (hold_to_server) {
+        held_.emplace_back(data, data + n);
+        continue;
+      }
       pass(inner_, server_, data, static_cast<std::size_t>(n));
     }
     for (;;) {  // server to client
@@ -703,8 +757,17 @@ class LossyPath {
     }
   }
 
+  // What was held (hold_to_server) goes on to the server, the last sent first: a reorder with nothing lost.
+  std::size_t release_reversed() {
+    const std::size_t n = held_.size();
+    for (auto it = held_.rbegin(); it != held_.rend(); ++it) pass(inner_, server_, it->data(), it->size());
+    held_.clear();
+    return n;
+  }
+
   std::function<bool(std::size_t)> lose_to_server;
   int lost = 0;
+  bool hold_to_server = false;
 
  private:
   static ENetSocket open() {
@@ -730,6 +793,7 @@ class LossyPath {
   ENetAddress client_{};
   bool have_client_ = false;
   std::uint16_t port_ = 0;
+  std::vector<std::vector<std::uint8_t>> held_;
 };
 
 // Link's pose: about 3.4 KB, three full datagrams and a short one.
@@ -983,6 +1047,8 @@ TEST_CASE("host service: stop after the host's own game left tells every guest t
 
     stop_as_the_host_menu_does(service, host_game, in);
     CHECK(said(log, "told " + std::to_string(guests) + " connection(s) the host ended the session"));
+    CHECK(said(log, "left: Zelda (the connection closed, "));   // (no drop: nobody comes back to an ended session)
+    CHECK_FALSE(said(log, "(dropped, "));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     const auto all_told = [&] {
       for (Client* c : in) if (!c->disconnected) return false;
@@ -1469,6 +1535,9 @@ TEST_CASE("loopback: a reliable message ENet refuses is counted, and its player 
   a.send(TestPayload{1, std::vector<std::uint8_t>(8, 'x')}, kChannelSession);
   REQUIRE(pump_until(server, {&a, &b}, [&] { return b.disconnected; }));
   CHECK(b.disconnect_data == coop::net::kDisconnectSendRefused);
+  // (the others read a drop, not a leave: design-player-left-hold-0153 phase 2)
+  REQUIRE(pump_until(server, {&a}, [&] { return a.find<PlayerLeft>() != nullptr; }));
+  CHECK(*a.find<PlayerLeft>() == PlayerLeft{2, LeaveReason::timed_out});
   const EnetServer::RefusedSends& refused = server.refused_sends();
   CHECK(refused.reliable == 1);
   CHECK(refused.unreliable == 0);
@@ -1512,4 +1581,69 @@ TEST_CASE("loopback: an unreliable message ENet refuses is only counted (fix-net
   CHECK(server.refused_sends().by_type.at(static_cast<std::uint16_t>(MessageType::player_sample)) >= 1);
   CHECK_FALSE(b.disconnected);
   CHECK(server.session().player_count() == 2);
+}
+
+TEST_CASE("loopback: samples that arrive out of order are all handed over when order-free, dropped when sequenced") {
+  // design-sync-smoothness-0152 P2 (C2): ten small samples, each its own datagram, none lost, the last sent first.
+  EnetLife enet;
+  const auto delivered = [](std::uint32_t flags) {
+    ENetAddress at{};
+    REQUIRE(enet_address_set_host_ip(&at, "127.0.0.1") == 0);
+    at.port = 0;
+    ENetHost* host = enet_host_create(&at, 1, kChannelCount, 0, 0);
+    REQUIRE(host != nullptr);
+    ENetAddress bound{};
+    REQUIRE(enet_socket_get_address(host->socket, &bound) == 0);
+    LossyPath path(bound.port);
+    ENetHost* game = enet_host_create(nullptr, 1, kChannelCount, 0, 0);
+    REQUIRE(game != nullptr);
+    ENetAddress to{};
+    REQUIRE(enet_address_set_host_ip(&to, "127.0.0.1") == 0);
+    to.port = path.port();
+    ENetPeer* peer = enet_host_connect(game, &to, kChannelCount, 0);
+    REQUIRE(peer != nullptr);
+    int got = 0;
+    bool host_up = false;
+    bool game_up = false;
+    const auto pump = [&] {
+      path.service();
+      ENetEvent e;
+      while (enet_host_service(host, &e, 0) > 0) {
+        if (e.type == ENET_EVENT_TYPE_CONNECT) host_up = true;
+        if (e.type == ENET_EVENT_TYPE_RECEIVE) {
+          ++got;
+          enet_packet_destroy(e.packet);
+        }
+      }
+      while (enet_host_service(game, &e, 0) > 0) {
+        if (e.type == ENET_EVENT_TYPE_CONNECT) game_up = true;
+      }
+    };
+    const auto pump_for = [&](std::chrono::milliseconds most, const std::function<bool()>& done) {
+      const auto end = std::chrono::steady_clock::now() + most;
+      while (!done() && std::chrono::steady_clock::now() < end) {
+        pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    };
+    pump_for(std::chrono::seconds(5), [&] { return host_up && game_up; });
+    REQUIRE(host_up);
+    REQUIRE(game_up);
+    path.hold_to_server = true;
+    for (int i = 0; i < 10; ++i) {
+      const std::array<std::uint8_t, 40> sample{};
+      REQUIRE(enet_peer_send(peer, kChannelObjectSamples,
+                             enet_packet_create(sample.data(), sample.size(), flags)) == 0);
+      enet_host_flush(game);
+      path.service();
+    }
+    path.hold_to_server = false;
+    REQUIRE(path.release_reversed() >= 10);
+    pump_for(std::chrono::milliseconds(300), [&] { return got >= 10; });
+    enet_host_destroy(game);
+    enet_host_destroy(host);
+    return got;
+  };
+  CHECK(delivered(packet_flags(kChannelObjectSamples)) < 10);  // as before 0.15.2: late ones thrown away
+  CHECK(delivered(packet_flags(kChannelObjectSamples, static_cast<std::uint16_t>(MessageType::object_sample))) == 10);
 }

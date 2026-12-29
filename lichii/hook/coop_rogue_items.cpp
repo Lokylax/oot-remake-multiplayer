@@ -3,6 +3,7 @@
 // Item upgrades' pure rules (coop_rogue_items.h, design-rogue-item-upgrades-0144 P1a).
 #include "coop_rogue_items.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "coop_rogue_effects.h"
@@ -173,7 +174,7 @@ std::string Loadout::Show() const {
 
 bool Covered(const Row& row, Item item, std::uint32_t weapon, std::string_view of) {
     if (row.item == Item::effect || item == Item::effect) {
-        return row.item == item && !of.empty() && row.of == of;
+        return (row.item == item || (item == Item::effect && row.kit != 0)) && !of.empty() && row.of == of;
     }
     return ra::Covers(row.item, item, weapon);
 }
@@ -197,16 +198,45 @@ std::vector<Owned> Effects(std::span<const Owned> owned, Item item, std::uint32_
     return out;
 }
 
+std::optional<SwordWave> WaveOf(std::span<const Owned> owned, std::uint32_t weapon) {
+    for (const Owned& o : Effects(owned, Item::sword, weapon)) {
+        const auto& h = o.row->on_hit;
+        if (h.block == HitBlock::cond && !h.on_attacker && !h.spin_only && !h.finisher_only &&
+            o.row->element != ra::Element::none) {
+            return SwordWave{o.row, ra::At(*o.row, h.chance, o.level)};
+        }
+    }
+    return std::nullopt;
+}
+
 std::int32_t Scale(std::span<const Owned> owned, Item item, std::int32_t sum, std::vector<const Row*>* said,
-                   Blow blow) {
+                   Blow blow, std::uint32_t* carry) {
     if (sum <= 0) return sum;
     for (const Owned& o : Effects(owned, item, blow.weapon, blow.of)) {
         if (o.row->on_hit.block != HitBlock::scale || !Acts(*o.row, item, blow)) continue;
         const std::int32_t was = sum;
-        sum = CoopRogueEffects::Scaled(sum, ra::At(*o.row, o.row->on_hit.pct, o.level));
+        const std::uint32_t pct = ra::At(*o.row, o.row->on_hit.pct, o.level);
+        if (o.row->kit != 0 && carry != nullptr) {
+            const std::uint64_t total = std::uint64_t{static_cast<std::uint32_t>(sum)} * pct + *carry % 100;
+            *carry = static_cast<std::uint32_t>(total % 100);
+            sum = static_cast<std::int32_t>(std::min<std::uint64_t>(total / 100, 2147483647u));
+        } else {
+            sum = CoopRogueEffects::Scaled(sum, pct);
+        }
         if (said != nullptr && sum != was) said->push_back(o.row);
     }
     return sum;
+}
+
+std::uint32_t OfPct(std::span<const Owned> owned, std::string_view of) {
+    std::uint32_t pct = 100;
+    if (of.empty()) return pct;
+    const Blow blow{kWeaponNone, 0, of};
+    for (const Owned& o : Effects(owned, Item::effect, kWeaponNone, of)) {
+        if (o.row->on_hit.block != HitBlock::scale || !Acts(*o.row, Item::effect, blow)) continue;
+        pct = pct * ra::At(*o.row, o.row->on_hit.pct, o.level) / 100;
+    }
+    return pct;
 }
 
 bool NeedsWord(std::span<const Owned> owned, Item item, std::uint32_t weapon) {

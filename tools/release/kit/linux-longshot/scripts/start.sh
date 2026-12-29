@@ -20,11 +20,15 @@
 #   bash start-squadala.sh --local 2|3|4       local co-op on this PC: a game window and a controller per player, game 1
 #                                              hosts, the others join it (start-squadala-local-coop.sh; Longshot 4 kits)
 #   bash start-squadala.sh --logs              collect the logs for a bug report, start nothing
+#   bash start-squadala.sh --report            report a problem to the Squadala team (a small window; the applications menu's
+#                                              "Squadala - Report a problem" too), start nothing
 #   bash start-squadala.sh --pack              make the puppet pack again (how you see the others), start nothing
 #   bash start-squadala.sh --problem-reports send|nosend|on|off|note-on|note-off   send problem reports after games
 #                                              (or not); local ones at each start; off: both; note-off: no "What happened?"
-# Started without a terminal (Steam's Game Mode, a desktop shortcut) it asks nothing: an update is
-# left for the next start from a terminal, and a game that is not built yet is said in a dialog.
+# Started without a terminal (Steam's Game Mode, a desktop shortcut) it asks nothing: a new version updates as with no
+# answer in a terminal (yes; auto_update = no in data/coop-options.ini keeps it off), and a game that is not built yet
+# is said in a dialog. Each start says what its update step did in one line (update: checked|skipped|failed: why),
+# kept in data/logs/update-starts.txt (the newest 10), which problem reports carry.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # The kit's layout: KIT_TOP is the kit folder (start-squadala.sh, collect-logs.sh, Tools/, "Squadala files"), KIT its
@@ -42,7 +46,7 @@ for a in "$@"; do
     if ((skip_next)); then skip_next=0; continue; fi
     case $a in
         --game | --exefs | --problem-reports) skip_next=1 ;;
-        --rebuild | --pack | --logs | --check-only | --no-update | --choose-game) ;;
+        --rebuild | --pack | --logs | --logs-window | --report | --check-only | --no-update | --choose-game) ;;
         *) restart_args+=("$a") ;;
     esac
 done
@@ -50,6 +54,9 @@ while (($#)); do
     case $1 in
         --no-update) no_update=1 ;;
         --logs) exec bash "$KIT/scripts/collect-logs.sh" ;;
+        --logs-window)   # (the menu entry's "Make a full log zip": a terminal of its own, what it says stays readable)
+            kit_open_terminal "$KIT/scripts/collect-logs.sh" && exit 0
+            fail 'No terminal program found here: open a terminal in the kit folder and type:  bash collect-logs.sh' ;;
         --pack) pack_only=1 ;;
         --game | --exefs | --jobs) build_args+=("$1" "${2-}"); shift ;;
         --rebuild | --check-only | --dlss | --no-dlss | --fsr4 | --no-fsr4) build_args+=("$1") ;;
@@ -57,11 +64,12 @@ while (($#)); do
         --local)   # (start-squadala-local-coop.sh sets OOT_COOP_LOCAL_PLAYERS itself; exported, so an update's restart keeps it)
             case ${2-} in 2 | 3 | 4) export OOT_COOP_LOCAL_PLAYERS=$2 ;; *) fail 'Use: --local 2, 3 or 4' ;; esac
             shift ;;
-        --problem-reports)
+        --problem-reports | --report)
             pr_py=$(squadala_home)/python/usr/python/bin/python3   # (longshot-install.sh squadala_builder_python's)
             [[ -x $pr_py ]] || pr_py=$DATA/builder/image/usr/python/bin/python3   # (a 0.13 kit's)
-            [[ -x $pr_py ]] || pr_py=$(command -v python3 || true)
+            [[ -x $pr_py ]] && squadala_python_fit "$pr_py" || pr_py=$(command -v python3 || true)
             [[ -n $pr_py ]] || fail 'Problem reports need Python 3 (python3), which this PC does not have.'
+            [[ $1 != --report ]] || exec "$pr_py" -I -B "$KIT/scripts/problem_report.py" --kit "$KIT" player-form
             case ${2-} in send | nosend | on | off | note-on | note-off) ;; *) fail 'Use: --problem-reports send, nosend, on, off, note-on or note-off' ;; esac
             exec "$pr_py" -I -B "$KIT/scripts/problem_report.py" --kit "$KIT" "$2" ;;
         -h | --help) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; exit 0 ;;   # (the whole header)
@@ -73,6 +81,11 @@ done
 # A new zip unzipped over an older kit, or an update that stopped half-way: the folder is tidied first (kit-layout.sh;
 # the player's data/game, saves, settings and logs move into "Squadala files", nothing of theirs is deleted).
 [[ $KIT == "$KIT_TOP" ]] || kit_layout_tidy_at_start "$KIT_TOP"
+
+# After an update this script is started in place of the one before (exec, below), with that one's start lock (fd 9)
+# still open: closed before the copy below is started, which would hold the old lock for the whole start ("This kit is
+# starting already", no game, after each update with no terminal: also from a kit whose own start.sh leaves it open).
+exec 9>&-
 
 # Without a terminal, what is said goes to data/logs/start.log too.
 mkdir -p "$LOGS" 2>/dev/null || true
@@ -152,42 +165,84 @@ fi
 # The menu and Steam entries follow the kit's start file (start-oot-coop.sh, the name up to v0.11.3, is gone from
 # v0.11.4 on; an updater up to v0.11.3 removes it without moving the entries): every start, the update check or not.
 bash "$KIT/scripts/update.sh" --tidy || true
+# One line per start about the update step (rca-old-version-installs-0152): said, and kept in data/logs/update-starts.txt
+# (the newest 10, with the UTC time and this kit's release) for problem_report.py. Never stops the start.
+kit_update_line() {
+    say "$1"
+    {
+        local f="$LOGS/update-starts.txt" v
+        v=$(kit_version 2>/dev/null) || v=''
+        mkdir -p "$LOGS" &&
+        { [[ -f $f ]] && tail -n 9 "$f"; printf '%s UTC kit %s: %s\n' "$(date -u '+%Y-%m-%d %H:%M')" "${v:-?}" "$1"; } >"$f.new" &&
+        mv -f "$f.new" "$f"
+    } 2>/dev/null || true
+}
 mode=$(kit_auto_update)
-if ((!no_update)) && [[ $mode != no ]] && [[ -z ${OOT_COOP_NO_UPDATE-} ]]; then
-    status=$(KIT_QUIET_FETCH=1 bash "$KIT/scripts/update.sh" --status 2>/dev/null || true)
+if ((no_update)) || [[ -n ${OOT_COOP_NO_UPDATE-} ]]; then
+    # (right after an update this start's line is written already: OOT_COOP_UPDATED_TO)
+    [[ -n ${OOT_COOP_UPDATED_TO-} ]] ||
+        kit_update_line "update: skipped: started with $( ((no_update)) && echo '--no-update or --pack' || echo 'OOT_COOP_NO_UPDATE set')"
+elif [[ $mode == no ]]; then
+    kit_update_line 'update: skipped: auto_update = no in data/coop-options.ini'
+else
+    status=$(KIT_QUIET_FETCH=1 bash "$KIT/scripts/update.sh" --status 2>/dev/null) || status="failed the check stopped (update.sh --status ended $?)"
     case $status in
         'newer '* | unfinished)
-            go=0
+            go=0 to=${status#newer }
+            [[ $status == unfinished ]] && to='the unfinished update'
             if [[ $status == unfinished ]]; then go=1
             elif [[ $mode == yes ]]; then go=1
             elif kit_tty; then
-                say "Co-op ${status#newer } is out (this kit: $(kit_version)). Every player needs the same version."
+                say "Co-op $to is out (this kit: $(kit_version)). Every player needs the same version."
                 read -r -t 60 -p 'Update now? Your saves and settings are kept. [Y/n] (type Y or N, then Enter; no answer in 60 s: yes) ' a || a=y
                 [[ $a =~ ^[nN] ]] || go=1
+                ((go)) || kit_update_line "update: skipped: $to is out; the player said no"
             else
-                say "Co-op ${status#newer } is out: start start-squadala.sh from a terminal to update."
+                # (no terminal, Steam's Game Mode or a desktop shortcut: as no answer in a terminal, yes. Up to 0.15.1 it
+                # waited for a start from a terminal, which such a player never makes: rca-old-version-installs-0152)
+                say "Co-op $to is out (this kit: $(kit_version)): updating (auto_update = no in data/coop-options.ini turns this off)."
+                go=1
             fi
             if ((go)); then
+                was=$(kit_version 2>/dev/null) || was=''
                 set +e
                 bash "$KIT/scripts/update.sh" --launch
                 code=$?
                 set -e
-                ((code == 3)) && exec bash "$KIT_TOP/start-squadala.sh" --no-update "${build_args[@]}"
-                ((code == 0)) || warn 'the update did not finish (said why above); starting this version.'
+                if ((code == 3)); then
+                    kit_update_line "update: checked: updated from ${was:-?} to $to"
+                    export OOT_COOP_UPDATED_TO=$to
+                    exec bash "$KIT_TOP/start-squadala.sh" --no-update "${build_args[@]}"
+                fi
+                if ((code == 0)); then kit_update_line "update: skipped: $to is out; the updater changed nothing (said why above)"
+                else
+                    kit_update_line "update: failed: the update to $to ended $code (said why above)"
+                    warn 'the update did not finish (said why above); starting this version.'
+                fi
             fi ;;
-        'failed '*) warn "no update check this time (${status#failed })." ;;
+        'failed '*)
+            kit_update_line "update: failed: the check: ${status#failed }"
+            warn "no update check this time (${status#failed })." ;;
+        '')
+            left=$(sed -n 's/^left=//p' "$KIT/stay-on-version.txt" 2>/dev/null | tr -d '\r' | head -n1) || left=''
+            kit_update_line "update: checked: no newer release for this kit ($(kit_version 2>/dev/null || echo '?'))${left:+ (you went back on purpose from $left: stay-on-version.txt)}" ;;
+        *) kit_update_line "update: failed: the check gave no answer it knows (${status:0:80})" ;;
     esac
 fi
 
 # --- the menu entry -----------------------------------------------------------------------------
 # A menu entry once (Steam Deck: Steam's "Add a Non-Steam Game" lists it), for this kit. $1: its icon.
 kit_menu_entry() {
-    local apps entry q
+    local apps entry q pre
     apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+    # SQUADALA_LAUNCH_PREFIX: what starts an entry's command inside the Nix flake's environment, as Exec= takes it
+    # (flake.nix sets it; empty everywhere else)
+    pre=${SQUADALA_LAUNCH_PREFIX:+$SQUADALA_LAUNCH_PREFIX }
     entry=$apps/oot-coop.desktop
-    # (written again when it starts another kit or still has its name up to v0.11.3, "OoT Co-op")
+    # (written again when it starts another kit, still has its name up to v0.11.3, "OoT Co-op", or lacks the prefix)
     if [[ -d $(dirname "$apps") && -z ${OOT_COOP_NO_SHORTCUT-} ]] &&
-        { ! grep -qF -- "$KIT_TOP/start-squadala.sh" "$entry" 2>/dev/null || grep -qx 'Name=OoT Co-op' "$entry" 2>/dev/null; }; then
+        { ! grep -qF -- "$KIT_TOP/start-squadala.sh" "$entry" 2>/dev/null || grep -qx 'Name=OoT Co-op' "$entry" 2>/dev/null ||
+            { [[ -n $pre ]] && ! grep -qF -- "Exec=$pre" "$entry" 2>/dev/null; }; }; then
         mkdir -p "$apps"
         # (the desktop entry spec: inside "...", \ " ` $ are escaped with a backslash)
         q=${KIT_TOP//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q//\$/\\\$}
@@ -196,7 +251,7 @@ kit_menu_entry() {
             echo 'Type=Application'
             echo 'Name=Squadala'
             echo 'Comment=Ocarina of Time co-op on Longshot: host or join in the game'
-            echo "Exec=bash \"$q/start-squadala.sh\""
+            echo "Exec=${pre}bash \"$q/start-squadala.sh\""
             echo "Path=$KIT_TOP"
             [[ -f $1 ]] && echo "Icon=$1"
             echo "StartupWMClass=squadala"
@@ -208,7 +263,8 @@ kit_menu_entry() {
     # The local co-op entry (design-linux-local-coop phase 3): its setup questions as dialogs, then a game per player.
     entry=$apps/oot-coop-local.desktop
     if [[ -f $KIT_TOP/start-squadala-local-coop.sh && -d $(dirname "$apps") && -z ${OOT_COOP_NO_SHORTCUT-} ]] &&
-        ! grep -qF -- "$KIT_TOP/start-squadala-local-coop.sh" "$entry" 2>/dev/null; then
+        { ! grep -qF -- "$KIT_TOP/start-squadala-local-coop.sh" "$entry" 2>/dev/null ||
+            { [[ -n $pre ]] && ! grep -qF -- "Exec=$pre" "$entry" 2>/dev/null; }; }; then
         mkdir -p "$apps"
         q=${KIT_TOP//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q//\$/\\\$}
         {
@@ -216,7 +272,7 @@ kit_menu_entry() {
             echo 'Type=Application'
             echo 'Name=Squadala Local Co-op'
             echo 'Comment=Ocarina of Time co-op on one PC: a game window and a controller per player'
-            echo "Exec=sh \"$q/start-squadala-local-coop.sh\""
+            echo "Exec=${pre}sh \"$q/start-squadala-local-coop.sh\""
             echo "Path=$KIT_TOP"
             [[ -f $1 ]] && echo "Icon=$1"
             echo "StartupWMClass=squadala"
@@ -224,6 +280,31 @@ kit_menu_entry() {
             echo 'Categories=Game;'
         } >"$entry"
         say "A menu entry 'Squadala Local Co-op' was added (Steam Deck: in Desktop Mode; start Steam first so the controllers work)."
+    fi
+    # Report a problem (the Windows kit's Squadala.exe button): the form; its right-click action makes the full log zip.
+    entry=$apps/oot-coop-report.desktop
+    if [[ -d $(dirname "$apps") && -z ${OOT_COOP_NO_SHORTCUT-} ]] &&
+        { ! grep -qF -- "$KIT_TOP/start-squadala.sh" "$entry" 2>/dev/null ||
+            { [[ -n $pre ]] && ! grep -qF -- "Exec=$pre" "$entry" 2>/dev/null; }; }; then
+        mkdir -p "$apps"
+        q=${KIT_TOP//\\/\\\\}; q=${q//\"/\\\"}; q=${q//\`/\\\`}; q=${q//\$/\\\$}
+        {
+            echo '[Desktop Entry]'
+            echo 'Type=Application'
+            echo 'Name=Squadala - Report a problem'
+            echo 'Comment=Tell the Squadala team what went wrong; nothing is sent before you say so'
+            echo "Exec=${pre}bash \"$q/start-squadala.sh\" --report"
+            echo "Path=$KIT_TOP"
+            [[ -f $1 ]] && echo "Icon=$1"
+            echo 'Terminal=false'
+            echo 'Categories=Game;'
+            echo 'Actions=logs;'
+            echo
+            echo '[Desktop Action logs]'
+            echo 'Name=Make a full log zip'
+            echo "Exec=${pre}bash \"$q/start-squadala.sh\" --logs-window"
+        } >"$entry"
+        say "A menu entry 'Squadala - Report a problem' was added."
     fi
 }
 
@@ -254,6 +335,14 @@ kit_window_env() {
 # after-game-bg starts it on its own and returns at once; nothing waits for the upload).
 # 9>&-: the game and everything after it get no copy of the start lock's file (fd 9): a background report still running
 # after a restart from the game's menu would hold the lock, and the start after it would say "starting already".
+# kit_player_watch: beside the game (this script's process, the same through a restart from the game's menu) what the player
+# reports from the game's Report page is sent, whatever the automatic reports' answer is (problem_report.py player-watch,
+# docs/problem-reports.md "A report from the game"). A second one ends at once; it never stops the start.
+kit_player_watch() {
+    [[ -n ${py-} && -f $KIT/scripts/problem_report.py ]] || return 0
+    "$py" -I -B "$KIT/scripts/problem_report.py" --kit "$KIT" player-watch-bg "$$" >/dev/null 2>&1 9>&- || true
+}
+
 # kit_run_game COMMAND...: runs the game and ends this script with it.
 kit_run_game() {
     local code
@@ -273,13 +362,13 @@ kit_run_game() {
         # warn-nopipe: a log that cannot be written (a full disk) never stops the game's own output.
         if [[ -w $LOGS ]] && tee --output-error=warn-nopipe </dev/null >/dev/null 2>&1; then
             say "--- $(date '+%Y-%m-%d %H:%M:%S') the game, from a terminal" >>"$LOGS/game-output.log"
-            "$@" > >(exec 9>&-; tee -i --output-error=warn-nopipe -a "$LOGS/game-output.log") 2>&1 9>&- || code=$?
+            kit_game "$@" > >(exec 9>&-; tee -i --output-error=warn-nopipe -a "$LOGS/game-output.log") 2>&1 9>&- || code=$?
             wait "$!" 2>/dev/null || true   # (the copy's last lines before the problem report and the exit)
         else
-            "$@" 9>&- || code=$?
+            kit_game "$@" 9>&- || code=$?
         fi
     else
-        "$@" >>"$LOGS/game-output.log" 2>&1 9>&- || code=$?
+        kit_game "$@" >>"$LOGS/game-output.log" 2>&1 9>&- || code=$?
     fi
     if [[ -n $py && -f $KIT/scripts/problem_report.py ]] && grep -qs '"send": "on"' "$LOGS/problem-send.json"; then
         "$py" -I -B "$KIT/scripts/problem_report.py" --kit "$KIT" after-game-bg >/dev/null 2>&1 9>&- || true
@@ -333,7 +422,8 @@ kit_run_game() {
     esac
     export LONGSHOT_NO_UPDATE_CHECK=1 OOT_COOP_KIT=$DATA LONGSHOT_CACHE=$SQUADALA_CACHE
     # (build-devlost-fault-map-0144, patches-v4 0086: after a lost GPU device, the renderer's fault-address map for the next
-    # starts, until 5 newer crash records say no more; a value of your own, even an empty one, is kept)
+    # starts: a loss among the newest 5 crash records, or its mark in install.json under 60 days old; a value of your own, even
+    # an empty one, is kept)
     if [[ -z ${RX_VK_FAULT_MAP+x} && -n $py && -f $KIT/scripts/problem_report.py ]] &&
         "$py" -I -B "$KIT/scripts/problem_report.py" --kit "$KIT" fault-map >/dev/null 2>&1; then
         export RX_VK_FAULT_MAP=1
@@ -377,6 +467,7 @@ kit_run_game() {
                 code=0 LOCAL_COOP_SOLO=
                 kit_memory_warn "$local_n"
                 memory_said=1
+                kit_player_watch
                 local_coop_start "$local_n" || code=$?
                 if [[ -z $LOCAL_COOP_SOLO ]]; then   # (LOCAL_COOP_SOLO=1: it said why it could not start; the solo game below)
                     if [[ -n $py && -f $KIT/scripts/problem_report.py ]] && grep -qs '"send": "on"' "$LOGS/problem-send.json"; then
@@ -388,6 +479,7 @@ kit_run_game() {
         fi
     fi
     [[ -n ${memory_said-} ]] || kit_memory_warn 1
+    kit_player_watch
     export OOT_COOP_RESTART_LOOP=1
     cd "${SQUADALA_PROGRAM%/*}"
     kit_run_game "$SQUADALA_PROGRAM" play --profile "$SQUADALA_PROFILE" --output user

@@ -55,6 +55,8 @@ public:
     bool is_count(coop::host::FlagKey key) override { return inner_.is_count(key); }
     bool is_max(coop::host::FlagKey key) override { return inner_.is_max(key); }
     bool holds(coop::host::FlagKey key) override { return inner_.holds(key); }
+    bool holds_exact(const coop::protocol::FlagEntry& entry) override { return inner_.holds_exact(entry); }
+    const char* refusal() override { return inner_.refusal(); }
     bool busy(coop::host::FlagKey key) override { return inner_.busy(key); }
     Known known(coop::host::FlagKey key) override { return inner_.known(key); }
     bool is_one_way(coop::host::FlagKey key) override { return inner_.is_one_way(key); }
@@ -76,6 +78,10 @@ struct Result {
 // The item flags a grant row gives at `level` (1..), in order; empty for a filler (its writes are refills) or an
 // unknown row / level. Every name is an item flag of coop/host game_items (rogue_grants_test).
 std::vector<std::string_view> FlagsOf(std::uint8_t id, int level);
+
+// design-trial-hero-kits-0153: what growing up adds of hero kit 'kit' (coop_rogue_kits.h): the grant rows, each at level 1,
+// that give the items its adult Link starts with and its child does not (the bow, the hammer). Given with Adult Link.
+std::vector<std::uint8_t> AdultGear(std::uint8_t kit);
 
 // Gives row `id` at `level` into `store` (a LinkBackedFlags in the game: Life, MaxLife and MP go into our Link's
 // components first).
@@ -111,7 +117,9 @@ bool Wanted();
 // refreshes the held view. Returns the log lines ("rogue: grant ..."). A gift that wrote nothing (no Link yet, a
 // load) waits for a later frame, at most kTries frames.
 inline constexpr int kTries = 300;
-std::vector<std::string> Frame(coop::host::FlagStore& game, CoopCheatGive::LinkLife* link);
+// `down` (owner-trial-pick-while-downed-0152: our Link downed or spectating): the heart gifts (Heart Container, the
+// hearts refill) wait, no try counted: down but not out puts a downed Link's life back, so the fill would be lost.
+std::vector<std::string> Frame(coop::host::FlagStore& game, CoopCheatGive::LinkLife* link, bool down = false);
 // build-trial-child-start-0144: true once after Frame gave Adult Link (kGrantAdult): the present frame then does the
 // game's own age change (Sequence_IsChildhood off, the adult kit worn, the area loaded again). Any thread.
 bool TakeAgeUp();

@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "coop_objects_sync.h"  // SwordHitHangs
+
 namespace CoopStrike {
 
 // An actor the walk knows by name and place but does not share (enemy shots, the Scrub Brothers, extras the director
@@ -84,10 +86,40 @@ inline bool OwnGameMob(std::string_view name, bool gold_not_shared) {
     return gold_not_shared && name == "Enemy_Skulltula_Gold";
 }
 
+// The walk's answer to a real hit on a boss that no player's sword or arrow could hit now; what to wait for follows
+// it ("out of reach: ...").
+inline constexpr std::string_view kOutOfReach = "out of reach";
+
+// Why this boss cannot be hit now, with what to wait for; empty: it can. `move` is the boss's own animation (without
+// its LOD suffix), `takes_no_hit` its game's guard (CoopBossNative::HitGuard). The guard alone does not refuse a
+// boss whose small hit reaction never ends (CoopObjects::SwordHitHangs), nor in the two moves named here: Phantom
+// Ganon reacted to scripted hits given in 'Run', and Volvagia's guard read open in 'InGroundWait'.
+inline std::string OutOfReachWhy(std::string_view name, std::string_view move, bool takes_no_hit) {
+    if (name == "Enemy_DungeonBoss_PhantomGanon" && move == "Run") {
+        return "he rides inside a painting ('Run'): wait for him to come out ('Appear')";
+    }
+    if (name == "Enemy_DungeonBoss_Volvagia" && move == "InGroundWait") {
+        return "he is down a hole ('InGroundWait'): wait for him to be out ('GroundAttackLoop' or "
+               "'ChanceTimeDamageLoop')";
+    }
+    if (CoopObjects::SwordHitHangs(name, move)) {
+        // (the guard reads open there; the hit's reaction would never end: ganondorf-hang-0153)
+        return "no sword reaches this boss in '" + std::string(move) + "': bring it down first (Ganondorf: send his "
+               "ball back, then a light arrow; Twinrova: her own beams), then hit while it is down";
+    }
+    if (!takes_no_hit) {
+        return {};
+    }
+    if (move.empty()) {
+        return "its game takes no hit now: wait, then try again";
+    }
+    return "its game takes no hit now (move '" + std::string(move) + "'): wait for that move to end";
+}
+
 // What the walk left for the bridge about the newest strike it ran.
 struct Result {
     std::uint64_t seq = 0;
-    std::string result;  // done, gone, not shared or none with a life
+    std::string result;  // done, gone, not shared, none with a life or "out of reach: ..."
     std::string name;
     std::uint64_t id = 0;  // the id asked for; 0: by name
 };

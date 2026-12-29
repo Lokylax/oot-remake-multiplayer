@@ -398,7 +398,8 @@ public:
     // time). `gave_up` gets the players given up this call (for a log line).
     std::vector<Want> Plan(const std::optional<std::string>& scene, const std::set<std::string>& pack,
                            std::uint64_t now_ms, std::vector<Want>* gave_up = nullptr,
-                           const std::set<std::uint8_t>& pvp = {});
+                           const std::set<std::uint8_t>& pvp = {},
+                           const std::set<std::uint8_t>& unseen = {});   // `unseen`: spirits not drawn here (hide and seek)
     // The game's side: whether `player`'s copy of `epoch` is on our actor list now.
     void Live(std::uint8_t player, std::uint32_t epoch, bool live, std::uint64_t now_ms = 0);
     // A3m step 1c: `player`'s new copy waits for their held Foe copy's delete (HoldDelete): its make time starts
@@ -673,7 +674,10 @@ Place Beside(const Place& them, const Place& us, float radius);
 // A player first seen from Link says nothing (today's answer); Forget a player who left.
 class ShownFrom {
 public:
-    std::optional<std::string> Note(std::uint8_t player, bool copy);
+    // fix-hv-issue-400-0152: from a copy, the line also names the tag spot (at: the copy's place, head: the tag's
+    // height over it), so a player log proves where a formed player's or a Villain spirit's tag stands.
+    std::optional<std::string> Note(std::uint8_t player, bool copy, const std::optional<Place>& at = std::nullopt,
+                                    float head = 0.0f);
     void Forget(std::uint8_t player) { copy_.erase(player); }
 
 private:

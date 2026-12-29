@@ -32,7 +32,7 @@ namespace {
 // Common_ door events, the generic Dm_/Demo_ scenes, camera shots that are no
 // one room's state (FocusOnGimmick_Basic, the Ganon's Castle barrier looks),
 // and one-way rides that would leave a player on the wrong side (the Shadow
-// Temple boat, the Forest Temple elevator and room spins).
+// Temple boat, the Forest Temple's room spins).
 // Left out on purpose (issue 148): flags that say where ONE player is in a
 // boss fight, not what the group has done. Shared, they shut the boss door on
 // a player who is still outside it, and the join snapshot gives them back
@@ -40,13 +40,29 @@ namespace {
 //   InsideTheDekuTree_BossArea_ShutIn, InsideTheDekuTree_BossArea_ChangeENVForBoss,
 //   ShadowTemple_Level_StartBossBattle, InsideGanonCastle_IsEnterBossRoom,
 //   DodongoCavern_BossGroundChange, FireTemple_BossGroundChange (the arena's
-//   floor as the fight starts: the same kind as ChangeENVForBoss).
+//   floor, warp and heart container after the boss's death: each game's own death sets it, and the beaten set
+//   gives it to a game that did not see the death, coop_boss_beaten.inc).
+//   IsChainLockDoorOpen.4569037702968299446 and ...14259177240930796551, Ganondorf's door
+//   (Obj_InsideGanonCastle_SwitchShutter_A_03) in his castle and in the boss rush (DreamWorld): the event
+//   that takes its chain off also carries the player in and plays his intro
+//   (Common_Dungeon_OpenDoorChainLock_UnlockGanonBossRoomMoveTo0, the door's OpenChainEvent and OpenChainShutterEvent). With the
+//   chain gone the door asks the plain walk-through, and the lattice right behind it stays shut (its LockPlusZ is
+//   constant true in Logic/DungeonSwitchShutterBossWithChainLockSet_15e6 there), so whoever finds the chain gone never
+//   gets in. Every other boss door's chain event is a plain walk-through: their Bools stay shared (IsOwnLock).
 // The boss beaten (..._Boss_Defeat and the heart container) and a boss door's
 // lock opened with the boss key (ForestTemple_BossRoom_LockOpne) stay shared.
-constexpr std::array<std::string_view, 6> kNotShared{
+// Left out too, but not in the list below (an own fight sets it for good): ForestTemple_SageOfForest_BossAppearance,
+// Phantom Ganon's appear flag, as King Dodongo's and Volvagia's Enemy_DungeonBoss_*_BossAppear. The boss room reads
+// it to make the boss; shared, the second player's room made him before that player's own appear event. A save that
+// got it from another player: CoopBoss::StaleBossFlags (kAppearMends).
+constexpr bool IsGanondorfDoor(std::uint32_t flag) {  // the two Bools above, in kLockDoorFlags and kLockDoors
+    return flag == 0x41d7e4ce || flag == 0x1f3d2692;
+}
+constexpr std::array<std::string_view, 8> kNotShared{
     "InsideTheDekuTree_BossArea_ShutIn", "InsideTheDekuTree_BossArea_ChangeENVForBoss",
     "ShadowTemple_Level_StartBossBattle", "InsideGanonCastle_IsEnterBossRoom",
-    "DodongoCavern_BossGroundChange", "FireTemple_BossGroundChange"};
+    "DodongoCavern_BossGroundChange", "FireTemple_BossGroundChange",
+    "IsChainLockDoorOpen.4569037702968299446", "IsChainLockDoorOpen.14259177240930796551"};
 
 // Also left out (issue 149): records of one player's failed or reset try that
 // a room graph sets (InsideTheDekuTree_RoomK_Failure, the Scrub Brothers' wrong
@@ -76,7 +92,17 @@ constexpr std::array<std::string_view, 6> kNotShared{
 // Room14_PlayerIsUnder, Room18_IsInHiddenArea; Deku Tree RoomA_NearScaffold; Shadow Temple Room_09_Away,
 // Room_13_PlayerPosCheck; Spirit Temple Room 02 PlayerPosChange1/1_2/2/2_2, Room16_PlayerPosCheck; Water
 // Temple Room00_Switch_NearThePlatform/NearTheShutter; Ice Cavern Room01Demo_Far. Room state that a graph also
-// sets both ways (switches, fires, air walls, lifts, Ruto's reactions) stays shared.
+// sets both ways (switches, fires, air walls, lifts) stays shared.
+// The same kind in Jabu-Jabu, found by the followers audit (Logic/InsideJabuJabuBelly_*):
+//   Room07_StepSwitch_Ruto, _Clear_OnlyRuto (Room_07_Prefab_ea32: Ruto in the first switch's area; read by that room's
+//     own solve sound and its event), RutoReaction_04, _17 (Room 02), _12, _15 (Room 07), _25 (Room 14): Ruto in an
+//     area, read only by her own AI; Ruto_IsChangeMassScale (Common_d8d9): our Link in an area, read only by her actor.
+//   Insidejabujabu_Room7_01_Cleared (Room_07_Prefab_ea32): not a "cleared" record but the first switch's held state.
+//     It is set true while the switch's OnState holds, false by its OffState, and the gate's lock is its inverse.
+// Shared, a game that loaded the room with its own switch up, or its Ruto not there yet, wrote the 0 back over the game
+// where Ruto sat on the switch, and that gate shut with her still on it. Now the press itself crosses:
+// the switch share (coop_room_objects.cpp kSwitchPlugs) holds the other games' switch, and so their flag. That the gate
+// was opened once stays shared: Insidejabujabu_Gimmick_Room7Event.
 // The Water Temple's Dark Link rooms (room survey, 2026-11-21): the event WaterTemple_DarkLink_DoorMovement sets
 // WaterTemple_Room23_DeleteBackRoom / _DeleteFrontRoom / _ResetDeletedRoom, WaterTemple_SwitchDarkLinkDome and
 // WaterTemple_Room22_CreateDome true then false while ONE player passes the room 22/23 doors, and the room graph
@@ -284,7 +310,6 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xa2befb49, false, "ForestTemple_Room_13_AppearTreasureChest"},
     {0xee0a514f, false, "ForestTemple_Room_18_AppearTreasureChest"},
     {0x65f404d8, false, "ForestTemple_SageOfForest_Appearance_Enemy_MiddleBoss_Poe_Meg"},
-    {0xd99e718a, false, "ForestTemple_SageOfForest_BossAppearance"},
     {0x0ec037d6, false, "ForestTemple_SageOfForest_ElevatorSwitch_01"},
     {0x9fa20f98, false, "ForestTemple_SageOfForest_ElevatorSwitch_02"},
     {0x4ab5937a, false, "ForestTemple_SageOfForest_HaveSearchedTimeBlock"},
@@ -393,6 +418,13 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xd7dba229, false, "HavePlayedEvent.ForestTemple_OpenShutterPlusZ_FocusOnEnemy_02"},
     {0x1844352b, false, "HavePlayedEvent.ForestTemple_Room02_ShutterOpen"},
     {0x2ab9875a, false, "HavePlayedEvent.ForestTemple_Room04_OpenDoor_AppearTBox"},
+    // The room 11 elevator's start (census-flags-dungeons): it says WHICH elevator the room has. Room graph
+    // ForestTemple_Level_Room_11_Prefab_c3af makes the everyday lift from it and deletes the first-ride one; both go up
+    // and down for whoever stands on their floors (IsTargetFloor, IsInPlayer), so it is no one-way ride. The switch
+    // flags (ElevatorSwitch_01 / _02) are shared and stop our own asker, so without this a game whose partner pressed
+    // the switch kept the first-ride lift for good while the partner had the other one. Held until the room loads
+    // (HeldIn), so no lift goes away under a player.
+    {0x3c82a64d, false, "HavePlayedEvent.ForestTemple_Room11_ElevatorStart"},
     {0xdf877d0e, false, "HavePlayedEvent.ForestTemple_Room11_TBoxAppear"},
     {0x636495b3, false, "HavePlayedEvent.ForestTemple_Room12_WaterLevelDrop"},
     {0x3179b9fb, false, "HavePlayedEvent.ForestTemple_Room17_BigTBoxAppear"},
@@ -663,8 +695,6 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xf9070a6f, false, "InsideJabuJabuBelly_Room02_RemoveLightRig"},
     {0x2b7f1efd, false, "InsideJabuJabuBelly_Room07_StepSwitch_ClearSound"},
     {0x98ae94b6, false, "InsideJabuJabuBelly_Room07_StepSwitch_ClearSoundL"},
-    {0xf79b37eb, false, "InsideJabuJabuBelly_Room07_StepSwitch_Clear_OnlyRuto"},
-    {0x0a8079db, false, "InsideJabuJabuBelly_Room07_StepSwitch_Ruto"},
     {0xfdec26af, false, "InsideJabuJabuBelly_Room09Door"},
     {0x8a3e5a4c, false, "InsideJabuJabuBelly_Room09_TBoxDemo"},
     {0x8f1208d9, false, "InsideJabuJabuBelly_Room12_TBoxDemo"},
@@ -676,24 +706,19 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0x5564f932, false, "InsideJabuJabuBelly_RutoReaction_01"},
     {0x96d9dcf7, false, "InsideJabuJabuBelly_RutoReaction_02"},
     {0x42bfcd10, false, "InsideJabuJabuBelly_RutoReaction_03"},
-    {0x806d2c09, false, "InsideJabuJabuBelly_RutoReaction_04"},
     {0xe8e3372a, false, "InsideJabuJabuBelly_RutoReaction_05"},
     {0x576f4e35, false, "InsideJabuJabuBelly_RutoReaction_07"},
     {0xc490c1c2, false, "InsideJabuJabuBelly_RutoReaction_08"},
     {0xaa2d97ae, false, "InsideJabuJabuBelly_RutoReaction_09"},
     {0x912902ab, false, "InsideJabuJabuBelly_RutoReaction_11"},
-    {0x6afb11d3, false, "InsideJabuJabuBelly_RutoReaction_12"},
     {0x957d29a5, false, "InsideJabuJabuBelly_RutoReaction_13"},
     {0x97ba02a9, false, "InsideJabuJabuBelly_RutoReaction_14"},
-    {0x0b8e56be, false, "InsideJabuJabuBelly_RutoReaction_15"},
     {0x84264871, false, "InsideJabuJabuBelly_RutoReaction_16"},
-    {0x39de8f5f, false, "InsideJabuJabuBelly_RutoReaction_17"},
     {0xe6e280c1, false, "InsideJabuJabuBelly_RutoReaction_18"},
     {0xe69faebb, false, "InsideJabuJabuBelly_RutoReaction_21"},
     {0x617bc338, false, "InsideJabuJabuBelly_RutoReaction_22"},
     {0x7a02a81e, false, "InsideJabuJabuBelly_RutoReaction_23"},
     {0xa41aa908, false, "InsideJabuJabuBelly_RutoReaction_24"},
-    {0xf2fd238c, false, "InsideJabuJabuBelly_RutoReaction_25"},
     {0x4f8e502e, false, "InsideJabuJabuBelly_RutoReaction_26"},
     {0xe8a869d0, false, "InsideJabuJabuBelly_RutoReaction_27"},
     {0x666bccbf, false, "InsideJabuJabuBelly_RutoReaction_28"},
@@ -721,7 +746,6 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xd5c58514, false, "InsideJabuJabuBelly_RutoReaction_Executed_30"},
     {0x23ded4d5, false, "InsideJabuJabuBelly_RutoReaction_IgnoreTogetherReaction"},
     {0xe02a8dfb, false, "InsideJabuJabuBelly_Ruto_IntoRoom11"},
-    {0x7567d9dd, false, "InsideJabuJabuBelly_Ruto_IsChangeMassScale"},
     {0x8cd0e403, false, "InsideJabuJabuBelly_Ruto_LookClearRoom11"},
     {0x9daa6ebd, false, "InsideJabuJabuBelly_TentacleBlue"},
     {0x909e9e58, false, "InsideJabuJabuBelly_TentacleBlue_Obj00"},
@@ -831,6 +855,10 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0x559da429, false, "ShadowTemple_RoomB3FB4FP_Cleared"},
     {0xe53a50c5, false, "ShadowTemple_RoomB3FB4F_OpenCounter"},
     {0x461327a8, false, "ShadowTemple_Room_01_GimmickClear"},
+    // The room 1 statue's right direction (sync-holes sweep p3; its AI, Obj_ShadowTemple_Statue_A_01.root): picked at
+    // random by each game (QueryMathRandomS32Once; -1 = not picked yet) and saved, and it also says which skull candle
+    // is the true one. The statue's turns are shared (IsCapstan), so its answer must be too. Read as the statue loads.
+    {0x085b41e8, true, "ShadowTemple_Statue_CorrectIndex"},
     {0xfdd4db41, false, "SpiritTemple_Adult_NaviGuideTimeTemple"},
     {0x09ed9480, false, "SpiritTemple_Level_Room_07_AppearEnemy"},
     {0x754623ed, false, "SpiritTemple_Level_Room_07_DefeatEnemy"},
@@ -1019,8 +1047,9 @@ constexpr std::array kFlags = std::to_array<Flag>({
     // Left out: the Room7 area sensors (_InsideArea, _NearTheSwitch*: set true and
     // false from where a player or Ruto is), Room7_Switch2_OnlyLinkOrLuto (Ruto),
     // two-way state a switch or torch HOLDS (the Water Temple torch shutters
-    // Gimmick_Ignition_Open_*, Jabu-Jabu's Room 17 stone switch: the game with
-    // nobody on its switch would write it back) and the Spirit Temple stone
+    // Gimmick_Ignition_Open_*, Jabu-Jabu's Room 17 stone switch and Room 7's
+    // first switch, Insidejabujabu_Room7_01_Cleared: the game with nobody on
+    // its switch would write it back) and the Spirit Temple stone
     // tablets (what Link reads, not room state).
     // Jabu-Jabu's Room 14 water IS shared (fable-g3-objects, issue 249): the two
     // flags are the saved state of placement groups (the scene's PlgGdTable: the
@@ -1055,7 +1084,6 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xeddaa0bd, false, "Insidejabujabu_Room14_Cleared"},
     {0x2ea0d05d, false, "Insidejabujabu_Room1_Cleared"},
     {0x695a1137, false, "Insidejabujabu_Room5_Cleared"},
-    {0xf13c8337, false, "Insidejabujabu_Room7_01_Cleared"},
     {0xd3cbed11, false, "Insidejabujabu_Room7_Cleared"},
     {0xfb335d8a, false, "Insidejabujabu_Room8_Cleared"},
     {0xed5247fb, false, "Insidejabujabu_Room9_Cleared"},
@@ -1073,6 +1101,9 @@ constexpr std::array kFlags = std::to_array<Flag>({
     {0xa77c636f, false, "HavePlayedEvent.Dm_InsideGanonCastle_0090"},
     {0x95228e5a, false, "HavePlayedEvent.Dm_WaterTemple_0010"},
     {0x4a022de3, false, "HavePlayedEvent.Dm_WaterTemple_0015"},
+    // Ruto leaves room 17 by it (one-way, set by her meeting's flow only). Not shared, she stood there for good, with
+    // her meeting's area gone, for a player who got the meeting's played flag from another game.
+    {0xa54c7399, false, "Npc_Zora_Ruto_Adult_FastTouch"},
     {0x023e190f, false, "Npc_Goron_001_ShutterisOpen"},
     {0x7b118b57, false, "Npc_Goron_002_ShutterisOpen"},
     {0x92cb9a2f, false, "Npc_Goron_003_ShutterisOpen"},
@@ -1091,6 +1122,34 @@ constexpr std::array kFlags = std::to_array<Flag>({
     // stay each game's own, as the boss rooms' shut-in flags (issue 148).
     {0x26c6448d, false, "Get_StoneOfWater_BigOctoDefeat"},
     {0xe9547a14, false, "Enemy_MiddleBoss_IronKnuckle_Nabooru_BossDefeat"},
+    // Flag census (0.15.2). A freed Goron: _Delete unlocks the cell's chest, _Adult_FireTemple_Delete takes the
+    // Goron and his air wall away. Only the freeing player's scene set them, so with the shutter shared the others
+    // had an open cell, a Goron still in it and a locked chest.
+    {0x963cce38, false, "Npc_Goron_001_Delete"},
+    {0x7defc137, false, "Npc_Goron_002_Delete"},
+    {0x453a0d7e, false, "Npc_Goron_003_Delete"},
+    {0x4631d402, false, "Npc_Goron_004_Delete"},
+    {0x5984f34c, false, "Npc_Goron_005_Delete"},
+    {0xa5207b77, false, "Npc_Goron_007_Delete"},
+    {0x7c6a945f, false, "Npc_Goron_008_Delete"},
+    {0x0fa4811b, false, "Npc_Goron_009_Delete"},
+    {0x20dc1f8a, false, "Npc_Goron_010_Delete"},
+    {0x364ca911, false, "Npc_Goron_001_Adult_FireTemple_Delete"},
+    {0x82f96c80, false, "Npc_Goron_002_Adult_FireTemple_Delete"},
+    {0x483f6db0, false, "Npc_Goron_003_Adult_FireTemple_Delete"},
+    {0xdd85b926, false, "Npc_Goron_004_Adult_FireTemple_Delete"},
+    {0x7dd185ea, false, "Npc_Goron_005_Adult_FireTemple_Delete"},
+    {0x8cb3fdb7, false, "Npc_Goron_007_Adult_FireTemple_Delete"},
+    {0x05f23212, false, "Npc_Goron_008_Adult_FireTemple_Delete"},
+    {0xa3b2eb1c, false, "Npc_Goron_009_Adult_FireTemple_Delete"},
+    {0xa4e7353f, false, "Npc_Goron_010_Adult_FireTemple_Delete"},
+    // The Forest Temple's Poe sisters: the pictures all shot (_Appears) and the sister let out (_Generate). Their
+    // defeats and chests were shared, not these: a player who was elsewhere had the pictures to shoot again.
+    {0xfa3e8797, false, "Second_Daughter_Appears"},
+    {0x16282cdb, false, "Second_Daughter_Generate"},
+    {0x4c6d1baf, false, "Third_Daughter_Appears"},
+    {0x71ac9d84, false, "Third_Daughter_Generate"},
+    {0xaec3a41f, false, "Eldest_Daughter_Generate"},
 });
 
 // Every placement in a dungeon's Banc files (Banc/<Dungeon>/*.bcett.byml)
@@ -1810,6 +1869,42 @@ std::span<const Flag> LiveFlags() {
 }
 
 namespace {
+// coop_dungeon.h LiveKeys. Generated by tools/puppet_pack/autogen_flags.py --instances from the romfs (it fails unless
+// every placed cow bone outside the dream battles is here with a key of ResetTypeValue 88).
+constexpr std::array kLiveKeys = std::to_array<Key>({  // 13 cow bones
+    {0x16d6f198f1f36ddb, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0x209b24f93f95d308, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0x3f330255bd10db5a, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0x6131d241f7e0812b, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0x71fd28602e36d864, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0xf409d18c330f7fd9, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0x2bbb15bbd3464716, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_02"},
+    {0x4050e2bba2acdfc1, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_02"},
+    {0xc0d0c04530f185cb, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_02"},
+    {0xf411ae224e84e933, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_02"},
+    {0xec019cc555704fdd, "GerudoFortress", "Obj_Gerudo_CowBoneDecoration_B_03"},
+    {0x2ed0d251b4dad0a8, "GerudoTrainingGround", "Obj_Gerudo_CowBoneDecoration_B_01"},
+    {0xa166d8619fe4afc4, "GerudoTrainingGround", "Obj_Gerudo_CowBoneDecoration_B_02"},
+});
+// coop_dungeon.h OpenHole. Generated by the same run: every member of the GameDataList struct IsOpenHole is a placed
+// hole here and its Bool is saved for good (ResetTypeValue 24).
+constexpr std::array kOpenHoles = std::to_array<OpenHole>({  // 4 Obj_InsideJabu_Jabu_Hole_A_01, room 2
+    {0x62259c78, "InsideJabuJabuBelly", 751566735700036627ull},
+    {0x6909d9f7, "InsideJabuJabuBelly", 5721977407981584105ull},
+    {0x89b41a33, "InsideJabuJabuBelly", 15604539328636746118ull},
+    {0xd554a117, "InsideJabuJabuBelly", 1383735379876805009ull},
+});
+} // namespace
+
+std::span<const Key> LiveKeys() {
+    return kLiveKeys;
+}
+
+std::span<const OpenHole> OpenHoles() {
+    return kOpenHoles;
+}
+
+namespace {
 // Unnamed saved bools of room gimmicks (fire-temple-a, player report #116): a room graph's
 // OperateGameDataAllocAutogenGameData node keeps one per placement, named
 // "AutogenGameDataLogicNode.<AiGroup Hash><module path><__GUIDHash, signed>" (docs/dungeon.md "Unnamed
@@ -2083,12 +2178,11 @@ namespace {
 // Song of Time signs' saved Bools (sot-blocks; coop_dungeon.h SongOfTimeFlag). Read from the romfs: the 13
 // members of GameDataList's IsSongOfTimeSymbolChangeState struct (Bools, ResetTypeValue 24 as the chests) are
 // murmur3("IsSongOfTimeSymbolChangeState.<sign Hash>") of the 13 Obj_SongOfTimeSign_A_01 placements
-// (Banc/<scene>/*_Static.bcett.byml), every one matched. The 12 with isSaveGameData are here. Left out:
-// Spirit Temple room 22's sign (11723591217473557144, Bool 0xcb75045e) has no isSaveGameData, so its AI
-// never writes the Bool (its OneShotSetGameDataBool is behind isSaveGameData); that room's block is kept by
-// SpiritTemple_Room22_MarkBlock_Appear, a shared named flag. The Sacred Forest Meadow's child and adult maps
+// (Banc/<scene>/*_Static.bcett.byml), every one matched, and all are here: the sign's AI writes the Bool
+// with isSaveGameData, which 12 placements name. Spirit Temple room 22's (Bool 0xcb75045e) does not, and the
+// sign's blackboard table gives true for it, so it is saved too. The Sacred Forest Meadow's child and adult maps
 // place the same sign (one Hash, one Bool). No Temple of Time map places a Song of Time sign or block.
-constexpr std::array kSongOfTimeFlags = std::to_array<SongOfTimeFlag>({  // 12 signs
+constexpr std::array kSongOfTimeFlags = std::to_array<SongOfTimeFlag>({  // 13 signs
     {0x13507ad4, "SpiritTemple", 10944141327475646774ull, false},        // room 16, second sign
     {0x3a43ca37, "GerudoTrainingGround", 4923622512860446091ull, false},
     {0x4372b4f3, "GerudoTrainingGround", 3280895279059699505ull, false},
@@ -2098,6 +2192,7 @@ constexpr std::array kSongOfTimeFlags = std::to_array<SongOfTimeFlag>({  // 12 s
     {0xbb96f8b7, "FireTemple", 17299931325276432152ull, false},
     {0xbf9a59f0, "SacredForestMeadow", 5248675950647315553ull, true},    // child and adult maps
     {0xc46094ca, "SpiritTemple", 282862333568476644ull, false},          // room 16, first sign
+    {0xcb75045e, "SpiritTemple", 11723591217473557144ull, false},        // room 22
     {0xe14ddd71, "InsideGanonCastle", 12822736547740863902ull, false},
     {0xe747e584, "GerudoTrainingGround", 14142504315033903691ull, true},
     {0xea2c02b1, "FireTemple", 13965138192752257772ull, false},
@@ -2106,6 +2201,20 @@ constexpr std::array kSongOfTimeFlags = std::to_array<SongOfTimeFlag>({  // 12 s
 
 std::span<const SongOfTimeFlag> SongOfTimeFlags() {
     return kSongOfTimeFlags;
+}
+
+namespace {
+// coop_dungeon.h CapstanDir. Generated by tools/puppet_pack/autogen_flags.py --capstans from the romfs (it fails
+// unless every placed mirror is a member of CapstanMirrorDirIndex, Hash and Value both, and its Int is saved).
+constexpr std::array kCapstanDirs = std::to_array<CapstanDir>({  // 3 mirrors
+    {0x006d8a32, 18, 4134211295195530777ull},
+    {0x4ad80871, 31, 10089077959982954475ull},
+    {0xd18c2aa4, 31, 9030734802946582124ull},
+});
+} // namespace
+
+std::span<const CapstanDir> CapstanDirs() {
+    return kCapstanDirs;
 }
 
 std::span<const LockDoor> LockDoors() {
@@ -2117,6 +2226,12 @@ const LockDoor* LockDoorOf(std::uint64_t lock) {
         if (l.lock == lock) return &l;
     }
     return nullptr;
+}
+
+bool IsOwnLock(std::uint64_t lock) {
+    // Asked for every object of every walk: the two locks of IsGanondorfDoor's doors by name, no search of kLockDoors
+    // (dungeon_test checks them against the table).
+    return lock == 13270606936311844433ull || lock == 7934496846596328412ull;
 }
 
 std::span<const LockDoor> LocksOfDoorFlag(std::uint32_t flag) {
@@ -2146,6 +2261,38 @@ constexpr std::string_view kCorridor[] = {
 // class-asker event (the Deku slingshot room's RoomC_Cleared, once held here by hand) is a generated result guard now
 // (CoopEventResult::HoldFor): it waits only until our result is set, instead of until we leave the dungeon.
 
+// Played scenes whose room results are all made from the played flag itself, read live, and which no room asker of
+// that name waits for (so nothing is lost when the flag comes first): not held. Ganon's Castle's last trial
+// (Defeat_Ganon's BarrierRemove_All plays Dm_InsideGanonCastle_0090): room 01 makes the tower lift's upper sensor
+// (Room_01_Prefab_e183 node 9 -> Area_725e) and the lobby's four pots (_75af node 1) from it. Held, a player in
+// another trial's room had the tower barrier gone (InsideGanonCastle_IsAllBarrierClear is live) but no lift sensor
+// and no pots until they left the castle. A player in the starter's room still plays the scene with them: its start
+// goes out at once (DUNGEON_EVENT), the played flag only at its end.
+// The Water Temple's first water song (WaterTemple_WaterLevelChange01) and Ruto's first scene there (Dm_WaterTemple_0010):
+// no water level hangs on either. The levels are WaterTemple_Room00_WaterLevel and the plain WaterTemple_WaterLevelChange
+// 01/02/03 flags, which were never held. The song's played flag takes away the air wall on the main hall's floor
+// (FldObj_AirWall_Player_Unridable, Presence), and both step the map's room counters of rooms 00 and 17, which only go
+// up (TriggerDungeonRoomStepForward). Held, the wall stood for the other player on every load of the hall. The song's
+// asker (the tablet) and Ruto's (room 17's Demo_WaterTemple_MeetAgainRutoEvent) read neither flag.
+constexpr std::string_view kLiveScenes[] = {"Dm_InsideGanonCastle_0090", "Dm_WaterTemple_0010",
+                                            "WaterTemple_WaterLevelChange01"};
+
+// Ruto's meeting in the Water Temple's room 17: her area is deleted by Dm_WaterTemple_0015's played flag, she herself
+// by Npc_Zora_Ruto_Adult_FastTouch (Room_17_Prefab_8d7f nodes 14 and 34). Both wait together (each player in the temple
+// can still meet her), and once our own game has played 0015 (also joined: a joined scene never sets FastTouch, its
+// starter's flow does) she goes.
+constexpr std::uint32_t kRutoGone = 0xa54c7399;    // Npc_Zora_Ruto_Adult_FastTouch
+constexpr std::uint32_t kRutoPlayed = 0x4a022de3;  // HavePlayedEvent.Dm_WaterTemple_0015
+
+// The Forest Temple's Poe Sisters scene: the door from room 1 to the hall (ForestTemple_OpenDoor_Room01To02) plays it
+// only while its played flag is 0, so it waits for a player who has not come through that door (report 108). A player
+// who is past the hall without it (beside a partner by a warp or an unstuck) has no such door ahead, and room 16's
+// ghost picture reads the flag live (Room_16_Prefab_90d8 node 5 IsGhostAppear): held, their picture stayed empty and
+// Amy could not be fought. DefaultDungeonRoomIndex 0 and 1 are before the door, 2 is the hall (the door moves Link
+// into it before it asks).
+constexpr std::uint32_t kPoeSisters = 0x8d604980;  // HavePlayedEvent.Dm_ForestTemple_0010
+constexpr int kPoeHall = 2;
+
 std::string_view SceneOfEvent(std::string_view event) {
     // The game's own spellings, and the scene names that are not prefixes.
     if (event.starts_with("SpritTemple_")) return "SpiritTemple";
@@ -2167,7 +2314,15 @@ std::string_view EventOf(std::uint32_t hash) {
     for (const Flag& f : kFlags) {
         if (f.hash == hash) {
             const std::string_view name = f.name;
-            return name.starts_with(kPlayed) ? name.substr(kPlayed.size()) : std::string_view();
+            // fix-forest-0013-sets-0014-played-0153: a marked event's played mark is its marker flag, and its
+            // HavePlayedEvent flag (another event's asker writes it too) names no event.
+            for (const auto& m : CoopEventResult::PlayedMarkers()) {
+                if (name == m.flag) return m.event;
+            }
+            if (!name.starts_with(kPlayed) || CoopEventResult::MarkerOf(name.substr(kPlayed.size())) != nullptr) {
+                return {};
+            }
+            return name.substr(kPlayed.size());
         }
     }
     return {};
@@ -2185,17 +2340,40 @@ std::optional<std::string_view> HeldIn(std::uint32_t hash) {
         if (f.hash != hash) continue;
         const std::string_view name = f.name;
         constexpr std::string_view kPlayed = "HavePlayedEvent.";
+        // fix-forest-0013-sets-0014-played-0153: a marked event is held by its marker flag (what its own asker
+        // sets), as the others are by their played flag.
+        for (const auto& m : CoopEventResult::PlayedMarkers()) {
+            if (name != m.flag) continue;
+            if (CoopEventResult::IsLive(m.event)) return std::nullopt;
+            return m.scene;
+        }
         if (name.starts_with(kPlayed)) {
             const std::string_view event = name.substr(kPlayed.size());
+            // Its HavePlayedEvent flag is also the other scene's result (the box puzzle set up, the blue fire made):
+            // a room flag, written at once.
+            if (CoopEventResult::MarkerOf(event) != nullptr) return std::nullopt;
             if (CoopEventResult::IsLive(event)) return std::nullopt;
+            for (const std::string_view live : kLiveScenes) {
+                if (event == live) return std::nullopt;
+            }
             return SceneOfEvent(event);
         }
         for (const std::string_view c : kCorridor) {
             if (name == c) return std::string_view("ForestTemple");
         }
+        if (hash == kRutoGone) return std::string_view();  // as long as its scene's played flag
         return std::nullopt;
     }
     return std::nullopt;
+}
+
+bool HoldsHere(std::uint32_t hash, std::string_view scene, std::optional<int> room,
+               const std::function<bool(std::uint32_t)>& ours) {
+    const auto in = HeldIn(hash);
+    if (!in || !(in->empty() ? IsDungeonScene(scene) : scene == *in)) return false;
+    if (hash == kPoeSisters && scene == "ForestTemple" && room && *room > kPoeHall) return false;
+    if (hash == kRutoGone && ours && ours(kRutoPlayed)) return false;
+    return true;
 }
 
 std::span<const std::string_view> NotShared() {
@@ -2229,9 +2407,21 @@ std::size_t Merge(std::optional<coop::host::SharedFlags>& shared, bool on) {
         keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
     }
     for (const LockDoorFlag& f : kLockDoorFlags) {  // row 73: a door any player opened is open for all
+        if (IsGanondorfDoor(f.hash)) {
+            continue;  // each player's own (kNotShared)
+        }
         keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
     }
     for (const SongOfTimeFlag& f : kSongOfTimeFlags) {  // a block any player moved with the song is moved for all
+        keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
+    }
+    for (const OpenHole& f : kOpenHoles) {  // a hole of Jabu-Jabu's floor that opened is open after a reload too
+        keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
+    }
+    for (const Key& k : kLiveKeys) {  // a cow bone that gave its rupee (one way: coop_hook.cpp)
+        keys.push_back(coop::host::FlagKey::key64_flag(k.key));
+    }
+    for (const CapstanDir& f : kCapstanDirs) {  // a Spirit Temple mirror points the same way after a reload
         keys.push_back(coop::host::FlagKey(f.hash, std::uint16_t{0}));
     }
     for (const Key& k : kKeys) {

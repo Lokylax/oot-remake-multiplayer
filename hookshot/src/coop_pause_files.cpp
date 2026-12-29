@@ -17,15 +17,20 @@
 
 #include "coop_gold_mode.h"
 #include "coop_race_mode.h"
+#include "coop_rogue_feats.h"
 #include "coop_hv_mode.h"
 #include "coop_pause_world_mode.h"
 #include "coop_switch_stand_mode.h"
 #include "coop_pickup_share.h"
+#include "coop_rogue_kits.h"
+#include "coop_save.h"
 #include "coop_name_privacy.h"
 #include "coop_runtime.h"
 #include "coop_host_sym.h"
 #include "coop_problem_ask.h"
+#include "coop_start_env.h"
 #include "coop_mod_library.h"
+#include "coop/protocol/ini_text.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -91,11 +96,21 @@ static std::mutex& FilesMutex() {
 }
 
 std::string ReadText(const fs::path& p) {
+    return ReadTextIfAble(p).value_or(std::string());
+}
+
+std::optional<std::string> ReadTextIfAble(const fs::path& p) {
     std::lock_guard lock(FilesMutex());
     std::ifstream f(p, std::ios::binary);
+    if (!f.is_open()) {
+        std::error_code ec;
+        if (fs::status(p, ec).type() == fs::file_type::not_found) return std::string();
+        return std::nullopt;
+    }
     std::ostringstream s;
     s << f.rdbuf();
-    return s.str();
+    if (f.bad() || s.bad()) return std::nullopt;
+    return coop::protocol::ini_text(s.str());   // (coop.ini / coop-options.ini as Notepad may save them: fix-coop-ini-bom-0152)
 }
 
 // Written whole (CoopFileWrite::WriteWhole: a new file beside it, then moved over the old one, the move tried again for a
@@ -266,14 +281,23 @@ CoopTitleMenu::Options ReadOptions() {
     const std::string coop = ReadText(CoopIni());
     // (Longshot 4, LONGSHOT_PROFILE set: no split screen, whatever local_split says; the launcher's rule, local-coop.ps1)
     const char* profile = std::getenv("LONGSHOT_PROFILE");
-    auto o = CoopTitleMenu::Options::Read(coop, CoopTitle::ReadKitOptions(), profile != nullptr && *profile != '\0');
+    const std::string file = CoopTitleMenu::WithLaunchSwitches(CoopTitle::ReadKitOptions(), [](const std::string& k) {
+        return CoopStartEnv::TheOwn().Launched(k, [](const std::string& name) -> CoopStartEnv::Value {
+            const char* v = std::getenv(name.c_str());
+            return v ? CoopStartEnv::Value{v} : CoopStartEnv::Value{};
+        });
+    });
+    auto o = CoopTitleMenu::Options::Read(coop, file, profile != nullptr && *profile != '\0');
     // Row 63: the next Host's Gold Skulltula mode (a Host.bat start too: this is read at the module's start).
     CoopGoldMode::SetChoice(o.gold_own ? CoopGoldMode::Mode::own : CoopGoldMode::Mode::shared);
     CoopRaceMode::SetChoice(o.race);   // (race mode, the same way)
+    CoopRogueFeats::SetAllOpen(o.trial_feats_all);   // (our own Trial feats' rewards, a guest's too)
     CoopSwitchStandMode::SetChoice(o.floor_switches);   // (shared floor switches too)
     CoopPickupShare::SetChoice(o.pickups_shared);       // (and item pickups, design-shared-pickups-0143)
+    CoopSave::SetGroupSaveOffer(o.group_save_offer);    // (design-rehost-newer-save-0153: on without the line)
     CoopPauseWorldMode::SetChoice(o.pause_world);       // (and the world runs in menus, row 299)
     CoopHvMode::SetChoice(o.hv);                        // (Heroes vs Villains)
+    CoopRogueKits::SetChoice(o.trial_kit);              // (our own kit of a Trial run, a guest's too)
     if (o.name.empty() && !g_fallback_name.empty()) {
         o.name = g_fallback_name;
     }
@@ -388,6 +412,7 @@ bool SetClipboardText(const std::string& text) {
 
 void SetCoopEnvironment(const CoopTitleMenu::Options& o) {
     for (const auto& [k, v] : o.Environment()) {
+        CoopStartEnv::TheOwn().Note(k, std::getenv(k.c_str()) != nullptr);   // (ours: a restart leaves it out)
         SetEnv(k, v);
     }
 }

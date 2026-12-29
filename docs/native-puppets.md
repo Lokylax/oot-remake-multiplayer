@@ -23,6 +23,7 @@ were never run and are not planned. "Owner saw it" holds only what is written do
 | PvP damage + knockback | 540-542, `DecidePathB` / `CountPathB` (coop_pvp_native.h): the amount is the count the attacker's game made on the copy, under our ceiling; knock-down by the strength word (pvp-knockdown-2) | yes (PvP on by default since 0.13.0) | yes: ragdoll fixed by pvp-knockdown-2, in 0.13.0 | none: the kind table (U2/U7) is not needed, the game's own count is used |
 | Shield block, synced | victim: the game's guard bit and angles (`Guarding` / `GuardRing` / `GuardsStrike`, EquipmentUser +0x13a0 bit 5, 120 / 90 deg) -> `PvpOutcome::guarded`. Phase 1: the victim's guard reaches the attacker (sample component 12, `CopyGuards`), which withholds the flinch on a blocked strike (`WithholdsFlinch`, settled by `SettleWithheld`). Phase 2b: no guard break between players; the shield's own `BadConditionAttackGuard` (`GuardFails`: Deku fails fire and ice). Phase 3: the game's guard word, `GuardWords{defender = 3, copy = 4}` on Life +0xf4 / +0xdf for one step (victim's push and clang, attacker's bounce) | yes (with PvP) | not yet: before phase 1 no `guarded` line in any owner log (bit 5 read 0); phases 1-3 built after his last logs | the owner's play of phases 1-3; the victim's clang relayed to third screens (unproven); a force-smash strike on a guarding copy may smash (the game's row 4) |
 | Puppet physics sync | body rule + Yield; throw = `LIFT_PLACE flying`; a hit copy's knockback is the game's own (its Life step) | yes | throw: the "invisible wall" fixed before 0.13.0 | B2 (a rider on a walking copy) |
+| Princess Ruto carried by a friend | no puppet piece: the shared Ruto (rows 304, `CoopSensorClaim::Carried`) held by the carrier's copy with the game's own Lifter, row 414 (`Director::ObjectHoldCall`, coop_puppet.cpp) | yes | not yet (log line `P<n>'s Lifter takes object ... row 414`) | a two-player check in Jabu-Jabu |
 | Navi physics sync | NAVI_SAMPLE 545 (0.13.0) + NAVI_STATE 546 (0.13.2) + her effects (LINK_EFFECT piece 9); coop_fairy.cpp | yes | owner 12-10: "Navi animation still choppy in forms" -> fixed on dev | the hold case above |
 
 Removed in phase 4: the U5 / U6 probe log lines (`U5: our Link's main AS at a strike`, `U5 bits at P<n>'s strike`)
@@ -35,8 +36,8 @@ lines stay: `coop: pvp: our guard bit a -> b`, `strike N on P: flinch withheld`,
 The other players stop being picture-only puppets and become things the game itself handles:
 
 1. **Bodies.** You bump into another player, can stand on them, push them, and they block a doorway.
-2. **Lift and throw a young player**, the way Link lifts and carries Ruto in Jabu-Jabu (owner rule: only a
-   young Link can be lifted; any Link may lift him).
+2. **Lift and throw another player**, the way Link lifts and carries Ruto in Jabu-Jabu (owner rule since
+   2026-12-14: any Link lifts any Link, child or adult; section 4).
 3. **Take another player's bomb.** Pick up the bomb they put down (or catch it), and the bomb changes
    hands the way enemies and bosses do today: one fuse and one explosion in every game. An unlit bomb
    you hold can go back into your own bomb count, through the game's own count.
@@ -245,6 +246,72 @@ her param, own file in the puppet pack), and on the owner game a "lifted" state 
   knockback field), and owns its place again.
 - Ownership of the lifted Link never moves; only "who drives the place" does, for the lift time. This
   is the same split as a boss carried by its root.
+- **The carrier is parked only with empty hands** (2026-12-23, `third_hold::ParkOf`). A real Player is parked 500 m
+  above its place in its player's cutscene (a boss intro, a song warp, a void-out), in ours and in a crawlspace. What
+  its Lifter holds follows its hand, so our carried Link went up with it (y 92 to 587) and fell from there. Now the
+  Lifter lets go first, on its place, and the park comes after. In our own event no let-go may be called (row 448): the
+  carrier stays on its place, hidden, until the event ends or the scene goes. The same for a carried player on a third
+  game's screen and for a held thing (a pot, a Cucco, a bomb).
+- **A carry goes on through a door the carrier opens** (2026-12-25; only a door or passage of the same map by the game's
+  own event name, `coop::host::passage_event`). Two causes ended it at every door. On the carrier's game the verbs read
+  0/0 for the whole event, and `Lifter::Carry` took that as a let-go, though its Lifter still held the copy
+  (`Lifter::SetOurEvent`: in a door event only the Lifter's held id ends the carry, and for 1 s after it, `kEventTailUs`;
+  a copy not drawn goes with our Link). On the carried game a carrier in an event was held as in a cutscene, so their
+  real Player was to be parked and `ParkOf` let our Link go first; a carrier whose status says `passage` is now shown
+  carrying (`Planner::Plan`). Every other event (a boss's intro, a talk, a map change) sets the carried player down as
+  before, also an intro that starts right after its door.
+- **A held player's bodies touch nothing** (2026-12-25, `coop_held_bodies.h`). With the carry kept through the door the
+  carrier stopped in front of it. The game carries Ruto through doors: her `LiftableType` 3056776872 is one that
+  `QueryPlayerIsKeepLiftableDoorMove` keeps (asked by the events `Common_Dungeon_OpenDoorChainLockMove`,
+  `Common_Dungeon_OpenDungeonDoorSingleMove` and `Common_Dungeon_OpenShutterMove`), and her AI gives her a small
+  `Lifting` shape (0.85 m) while bound. A lifted player kept Link's whole body (1.17 m child, 1.68 m adult) over the
+  carrier's hands, against an opening of 2.5 m. So while a Lifter holds a player (our Link, a copy in our hands, a copy
+  in a third player's) its entity bodies leave every layer by the game's own setter (`kLayerMaskSetter`), and get their
+  own masks back on the frame the hold ends. The sensors stay (but at a door, below). In a game the carrier still stopped at the door with this
+  on, so the held body is not shown to be the cause.
+- **A at a door while a player is carried** (2026-12-27, `coop_carry_door.h`; this start was played the same day: Forest Temple, PvP on, a plain door and the boss door, both players through).
+  While Link carries, the game's do-action picker offers only the actions 24, 5 (`OpenShutter`) and 4 (`OpenDoor`),
+  only for a held thing of `LiftableType` 7 and after more checks, and never 20 (`OpenForEvent`); without an offer A
+  is the throw. When a door event did begin while carrying, the carrier did not get through; alone he does. The first
+  version waited for a door in the attention's list. Played with two players (Forest Temple, a plain door twice, the
+  boss door once) the list had no door at any press, though the same Link alone was offered both. Played again, the
+  door was found by its actor but its sender said no. The cause, read from the game (2026-12-27): each frame a door's AI
+  (`Obj_DungeonDoor.root.ainb`, `Obj_SwitchShutter.root.ainb`) turns its own `OpenShutter` client on only while
+  `DoSendAttention` is true (not locked, barred or shut in a fight) and `QueryShutterDoorPhysicsCheckObstacle`
+  (main+0xcb49b0) finds nothing in the way. Its checkers in front of the door have the mask `HitToObjectAndEnemy`
+  (sensor layers Object, Enemy, CustomReceiver). With PvP on (the default) a player's copy has its target on layer
+  Enemy, and the query leaves out a held thing only for contacts on Object and NPC. So the player in our hands, or set
+  down before the door, shut it. While a dungeon door is within 6 m of a carrier, and from the set-down until the door
+  is done, that one player's sensors on those layers are off (`Passenger`, `BlocksDoor`, `HeldBodiesCaller`), then
+  they get their own masks back. The door's own word is still asked, so a locked or barred door stays shut. PvP was on in the
+  played session that failed, which fits. Any other player's copy standing right before a door shuts it in the same way,
+  also for empty hands: not changed here. So
+  the door is also found by its own actor (`NearDoor`): one of the dungeon doors (Forest, Shadow, Fire Temple) or a
+  `*_SwitchShutter_*` (boss doors too), Link in front of it (within the game's own box, 1.5 m, and its 0.1 m margin, in the width of the way) and facing it
+  within about 45 degrees, and its attention sender has a valid `OpenShutter` client, which is the game's own word
+  that it may be opened now (the switch main+0x6b9890 keeps it). The log line names the read that said no, with its value
+  (`SenderOffer`), and where Link stood. A chain lock is not a door here, also with a key: set the player down and open it. The rule for the player:
+  facing such a door A is the door's; turned away, or anywhere else, A sets down or throws. The prompt on the screen
+  stays the game's own (put down or throw) until the hands are empty, then it is the door's. A at the door sets the
+  carried player down by the Lifter's own drop (`Lifter::EndOurDown`). A is held back until the hands are empty and
+  the game's own prompt is the door's, then given to the game. Until then the pick answers the door wherever it is in the list, not 'Pick Up' of
+  the player just set down, and until the door's event is over that copy's bodies are off the players' layers (the
+  ground stays: it stands), so it blocks nobody. After 3 s without a prompt A is the player's again; a menu ends it,
+  and A in a menu is never taken. A press while carrying that is not taken as the door's logs why (`coop: carry door:
+  A while carrying is not a door's`), and every step has a line with the door found and the attention list as it was.
+  On the carried player's game (`Follower`), a set-down followed within 5 s by an event of the carrier's moves our Link
+  past the door once that event is over, if the carrier went through. That is read off the door (`Crossing`): the
+  dungeon door by our Link when it was set down, and the carrier's places within 6 m of it while the event runs, on
+  which side they are. The event must start with the carrier right before that door, and only a place straight behind
+  it counts, so the next door in the wall or a scene past an open door moves nobody. Where the carrier stands at the event's end does not count: a door's event may hold a scene
+  (`ForestTemple_OpenDoor_Room01To02` has `Dm_ForestTemple_0010`, the Poe Sisters, as its child event), which is long
+  and may leave Link far off; the 20 s and 15 m limits of before then left the carried player at the door. Nor does the
+  event's name: Darunia's door, Dark Link's and the trial doors of Ganon's Castle have a scene's own name, no `passage`.
+  With no such door found, the old rule holds: a `passage`, and the carrier 1.5 m to 15 m on at its end. A menu or
+  event of ours only delays the move (20 s after the carrier's event at most). The end of a try is one line on each
+  game: the door found at the start, both places and the reason. No message is new. Not
+  covered: a town door (not looked for: it has no event, A sets down or throws there) or an older game on the carried
+  side: set down, and they walk.
 
 ### Phase 3 status (native-puppets-c, branch `native-puppets-lift`)
 
@@ -474,6 +541,9 @@ returns before anything when not connected).
     for 2 s every new ask is refused `busy` so the freed player is not caught again at once. About 1.3 s of
     mashing frees; a held button or a press every 0.6 s never does. Our numbers (the game's grab escape count is
     not read). The lifter's game gets `freed` as for every other free and lets the copy go (`Lifter::Drop`).
+    **Our own map change (warp-held-softlock):** a `/teleport` to another scene, or any other map change the module asks,
+    ends the lift first the same way, for the carried player (`freed`) and for the carrier (its landed place), and is
+    asked 1 s after the game's Lifter is read to hold no more ([scenes.md](scenes.md)). Seen in two games 2026-12-24.
     A downed player (row 317) struggles free the same way (struggle-312: the presses were dropped while downed);
     freed, it falls still downed, and its crawl and anchor come back as when it is set down.
     Host test: `tests/lichii/lift_player_test.cpp` "row 312". Not proven in a game yet.
@@ -997,13 +1067,12 @@ delay after the victim saw the blade pass. Now the victim's own game swings the 
 - **The gate** (`CoopPvpNative::GateOpen`, Frame): PvP on, the copy is the `_Pvp` actor, `KeptOff` false as for a
   strike of that player, our mercy not running, that player's net-paid second over.
 - **The Life step** (patch 0007's `HOS_COOP_WORLD_LIFE_STEP`, hookshot coop_hookshot.cpp, with row 230's read of our
-  Link's new hit): `CoopPvpNativeGame::OnOurLinkStep` matches the record's attacker word to a body or its sword
-  (else the attacker place within 1 m of a body; row 230's probe showed the word is a hit-sensor object, so in the
-  game the place is the match; our own replays name our Link and never match). Gate open: the game
-  takes its own count and a CREDIT is noted; gate closed while that player's sword may still be on 8 (the layer we
-  last asked is 8, or our 7 has not had `kLayerLandMs` to land: `BladeGate::Hot`), or the word is its sword or body:
-  the sum is 0 (the reaction plays, nothing is taken). A place match of a player whose sword is surely on 7 is an
-  enemy's hit beside its copy: untouched. The effect is the game's own enemy hit on our Link; nothing of ours is drawn.
+  Link's new hit): `CoopPvpNativeGame::OnOurLinkStep` matches the attacker the game names
+  (`CoopHitReplay::ResolveAttacker` of the record's handle) to a body or its sword, and nothing else: never by the
+  attacker's place (0.15.2: a Gohma larva's bite beside P2's copy was told as "P2 hit you", and an enemy's hit could be
+  refused). Gate open: the game takes its own count and a CREDIT is noted; gate closed: the sum is 0 (the reaction
+  plays, nothing is taken). A hit that names no player's copy (an enemy, a bomb, a shot) is the game's own: untouched,
+  no credit, no `PVP_HURT`. The effect is the game's own enemy hit on our Link; nothing of ours is drawn.
 - **The ledger** (`CoopPvpNative::NativeLedger`): a SWORD strike of a player with a credit (<= 2 s) only settles it
   (`DecidePathB`'s `ledger`: PVP_RESULT taken with the game's count, or guarded for 0; no replay, no rewind check);
   a credit no strike settles stays taken (logged); a sword strike path B takes closes that player's gate for 1 s, so a
@@ -1044,7 +1113,7 @@ Sizes: S = under a day of one worker, M = 1 to 3 days, L = more. Every proof is 
 | 0 | Facts | S | One module-only research run: lift grades, the Free body test, stash path, throw velocity setter (the UNKNOWNs above) | Logs + screenshots of each probe; no product change |
 | 1 | Body | S-M | Pack switch `--puppet-body` (built, below): the copy gets Link's own shapes and character body in Free move state, plus his cloth; no sensors, no ragdoll | A walks into B's copy: A stops (screenshot both); A jumps on the copy: A stands on it (A's y = copy's top, screenshot); B walks away: the copy's place read back = samples (no jitter lines). Same with an adult copy. Solo and idle unchanged (pack built without the switch is byte for byte today's) |
 | 2 | Bomb hand-over | M | Bomb as a shared object (owner, epoch, fuse left, held by); lift of a copy asks for it; stash through the pouch path | A puts down a lit bomb, B lifts it: one explosion in both games at B's hands (screenshots both, the same frame window); A puts down an unlit bomb, B lifts and stashes: B's count +1, A's unchanged, the bomb gone in both |
-| 3 | Lift a young player (owner rule: young only, Ruto's carry) | M-L | Ruto's `LiftableRef` on the child copies only; `LIFT_ASK` / `LIFT_ANSWER` / `LIFT_PLACE` messages (the throw is `LIFT_PLACE flying`); young-only gates on the lifter, the server (`not_young`) and the lifted game; the lifted game places its real Link, its copies play the carried pose (built, not run: "Phase 3 status") | A lifts young B: both screens show B in A's hands with A in Ruto's carry (screenshot both), A walks, B follows; A throws: B lands where A's screen shows (within 1 m), both screenshots; A tries adult B: nothing happens, no message; B ages mid-carry: safe drop; B in a talk: the lift is refused |
+| 3 | Lift a young player (owner rule then: young only, Ruto's carry; every age since 2026-12-14, section 4) | M-L | Ruto's `LiftableRef` on the child copies only; `LIFT_ASK` / `LIFT_ANSWER` / `LIFT_PLACE` messages (the throw is `LIFT_PLACE flying`); young-only gates on the lifter, the server (`not_young`) and the lifted game; the lifted game places its real Link, its copies play the carried pose (built, not run: "Phase 3 status") | A lifts young B: both screens show B in A's hands with A in Ruto's carry (screenshot both), A walks, B follows; A throws: B lands where A's screen shows (within 1 m), both screenshots; A tries adult B: nothing happens, no message; B ages mid-carry: safe drop; B in a talk: the lift is refused |
 | 4 | PvP on real bodies | M-L | Section 5 (design native-puppets-e): copy gets `Tgt`/`Atk` receipt sensors, `SensorHitRef`, an invincible `LifeRef` + `ReactionRef`, `AttentionSenderRef` (LockOn, AutoAim); the copy's hit record is sent as `PVP_STRIKE`; the victim's game decides (sensor path A or life path B, rewind check), `PVP_RESULT` to the scene; enemy hits on copies dropped | Section 5.9 (eight scenarios: lock-on, sword hit, guard, invincible frames, every weapon and item, downed, enemy and PvP off, a third game) |
 | 5 | Option A track | L | native-player steps 2-5 (input wraps, correction) as a separate switch | As native-player.md |
 
@@ -1206,12 +1275,26 @@ game's lift is now (coop_platforms.h keeps them in step). On a lift moving v m/s
 (the Jabu-Jabu lift, ~2 m/s: 0.2 m inside it going up; a copy with a body was then pushed out or warped each frame).
 Every copy, body or not, standing on one of our lifts is now carried by what that lift moved over the delay
 (`Carry(lift then, lift now, place)`). "Stands on" is CoopLiftRide's rider footprint (1.8 m around, 0.5 m under,
-2.5 m over the lift's actor place) asked of the lift's place THEN, so only the lift it stood on carries it. The
+2.5 m over the lift's actor place; the Shadow Temple's ship has a box of its own, turned with it) asked of the lift's place THEN, so only the lift it stood on carries it. The
 lifts are #65's (`IsRideLift`: ElevatorLift_ and MoveFloor_), recorded by the objects walk (every two frames); they
 do not turn, so no yaw is kept. A carry over 2 m (a lift record that jumped) and a lift unseen for 500 ms carry
 nothing; race mode carries nothing (its lifts are not in step). The log says `P<n> lift carry: on our lift, carried
 <m> m (show delay <ms> ms)` and `... off our lift` on each change. `LICHII_COOP_PUPPET_CARRY=0` turns it off.
 Host test: `tests/lichii/puppet_body_test.cpp` ("platform carry: ..."). Not proven in a game yet.
+
+**Never inside a motor lift** (fix-owner-dodongo-entry-pillar-0152: Dodongo's Cavern's rising pillar stopped with both
+players on it). Five lifts are physics sliders driven by a motor (an `UpDownLift` parameter and a Dynamic body):
+Dodongo's `MoveFloor_A_01` / `_A_02` (MoveForce 1 and 1.25), the Shadow Temple's `MoveFloor_A_03` / `_A_04` and the
+Water Temple's `FloatFloor_HookShot_A_02` (MoveForce 100). They are in step pause by pause, not height by height, so
+the other player's place on their lift can be up to the lift's whole travel (Dodongo: 3.6 m) under the floor of ours,
+and the copy's body, moved by a teleport, was put inside our lift every frame, against its motor. Now
+`CoopPlatformCarry::Solids::KeepOut` moves a body place that is inside the lift's solid on top of it (when the top is at
+most the lift's travel over the place), else out sideways; a player really under a lift keeps the place. The solid is
+the lift's own collision shape: `coop_lift_solids.inc`, written by `tools/puppet_pack/lift_solids.py` from the game's
+files. The picture stays on their place. Lifts of any other motion type are moved by place, no body holds them, and
+they are not in the table. Log: `P<n> lift body: their place is inside our <lift>: body kept on top|beside it, <m> m off
+it`, `... lift body: out of our lift, on their place again`, and `motor lift: <lift>: stopped mid-way (...)` when one stands
+still 3 s away from both ends of its way (its motor or a stopped game, never a wait), `... moves again`.
 
 ## The phase 1 switch (built)
 

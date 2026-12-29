@@ -13,8 +13,9 @@ bool WearsPart(std::string_view actor_name, const ParamPart& part) {
     const std::string_view prefix = part.actor;
     if (actor_name.substr(0, prefix.size()) != prefix) return false;
     const std::string_view rest = actor_name.substr(prefix.size());
-    // (the game's item, or a co-op copy: _Look<k> for a colour slot, _Blade<n> for a player number)
-    return rest.empty() || rest.substr(0, 5) == "_Look" || rest.substr(0, 6) == "_Blade";
+    // (the game's item, or a co-op copy: _Look<k> for a colour slot, _Blade<n> for a player number, _Game: the game's
+    // piece kept beside the model your own Link wears)
+    return rest.empty() || rest == "_Game" || rest.substr(0, 5) == "_Look" || rest.substr(0, 6) == "_Blade";
 }
 
 std::array<float, 3> Linear(std::uint32_t rgb) {
@@ -58,7 +59,9 @@ public:
         if (!v) failed = true;
         return v;
     }
-    std::uint64_t Virtual(std::uint64_t object, std::uint64_t offset) const { return R64(R64(object) + offset); }
+    std::uint64_t Virtual(std::uint64_t object, std::uint64_t offset) const {
+        return CoopCharColours::Method(g_, object, offset);   // (0 when it is no code: no call)
+    }
 
     // The unit's by-name call (+0xd0 a material, +0xe0 a parameter of `mat`) with the name in the cell. -1: none.
     std::int16_t ByName(std::uint64_t unit, std::uint64_t offset, std::uint64_t name, std::optional<std::int16_t> mat) {

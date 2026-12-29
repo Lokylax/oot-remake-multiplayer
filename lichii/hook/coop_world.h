@@ -34,6 +34,10 @@ namespace CoopWorld {
 // True for the breakable world objects (by actor name). False for a gold twin.
 bool IsBreakable(std::string_view name);
 
+// A fruit bound to its palm (Desert Colossus). A breakable like a pot, but its sway and its fall are its own game's
+// and never sent as moves: only its break is shared, so its drop is its owner's one roll.
+bool IsHungFruit(std::string_view name);
+
 // A randomizer gold twin (OOTRR `<breakable>_Gold`, pot_slice/twin.rs KINDS +
 // SUFFIX): the shuffled pot, crate, beehive, lift rock or grass tuft that
 // always respawns and makes its check's pickup when broken (row 484). Not
@@ -100,7 +104,8 @@ bool IsGrassActor(std::string_view name);
 // Obj_HammerSlipPillar, destruction FallingRock). Shared by WorldSync like a
 // breakable, but never moved and never deleted: another game's break writes
 // life 0 so the game drops it here too (breakables, sync-coverage P1). Not
-// IsBreakable: the enemy-style object sharing leaves them alone.
+// IsBreakable: the enemy-style object sharing leaves them alone. The falling
+// icicles (Obj_FallingIcicle_*) too: their break is shared, their fall never.
 bool IsFaller(std::string_view name);
 
 // A small key lying in a dungeon or the Gerudo Fortress (Obj_Dungeon_SmallKey*,
@@ -120,6 +125,9 @@ bool IsLyingKey(std::string_view name);
 // known yet (a Skulltula knocked away as it died, a token that fell:
 // items-sync).
 bool IsGoldToken(std::string_view name);
+// audit-rando-coop-locations-0152: a randomizer seed's Gold Skulltula drop in place of the token (OOTRR
+// shuffle_skulltulas: "Obj_<pickup>_GS", "Obj_<pickup>_GH"); IsGoldToken holds for it too.
+bool IsSeedGoldDrop(std::string_view name);
 // True for the placement hash of a Gold Skulltula (gold_skulltula_keys).
 bool IsGoldSkulltulaKey(std::uint64_t hash);
 // The Gold Skulltula placement a taken key names: the placement for its own key
@@ -711,6 +719,15 @@ public:
     // keeper are not made here; they land once it is no keeper. Our own push or hit of it goes out as usual. Present
     // thread, before Tick.
     void SetTriggerKeepers(std::set<std::uint64_t> hashes) { trigger_keepers_ = std::move(hashes); }
+    // fix-deku-blocks-0152 (3.1, handout: a block tied to a puzzle jingle did not move for the other player): the step
+    // switch a keeper may rest on. Such a keeper follows another game's moves and rest places that stay more than
+    // kTriggerSpotM across from it; only the stretch onto the switch waits for the event, as before.
+    void SetTriggerSpots(std::map<std::uint64_t, std::array<float, 3>> spots) { trigger_spots_ = std::move(spots); }
+    static constexpr float kTriggerSpotM = 2.5f;
+    // The actors ending here by their own end for another player's take (CoopObjects::Sync::Endings): their break is
+    // not made a second time, never deleted, and their fall neither follows the other game's moves nor is sent. Present
+    // thread, before Tick.
+    void SetEnding(std::set<std::uint64_t> actors) { ending_ = std::move(actors); }
     // Present thread: the host loaded a save (host-save's FLAG_RESET): kept
     // breaks (locks) are forgotten, so our locks come back with their rooms.
     void ForgetKept();
@@ -724,17 +741,24 @@ public:
     // be taken a second time (41 -> 42). The key is the fact that crosses
     // every game; the token's actor is what it removes.
     void TakenKey(std::uint64_t placement);
+    // A randomizer's Gold Skulltula item we delete with nothing saved (coop_gs_item.h, the NET): its going is not sent as
+    // taken, or its Skulltula, back with the scene, would give nothing any more.
+    void NotTaken(std::uint64_t address);
     // Row 63, Gold Skulltulas Shared (coop_gold_mode.h): another game's player killed this placement's
     // Gold Skulltula, whose copy was here at `at`. Its token is owed to our game: if no token of it shows
     // in our walk within kTokenOwedUs (our copy's death did not run: far, asleep, or deleted after the
     // objects sync's grace), MadeTokens asks for one there, made by the game's own create. A token of it
     // our game makes itself in that time settles it; a second one of the same id is deleted, so the
     // group sees one. Not when the placement is taken, or in Not shared mode.
+    // fix-rando-owed-token-item-0152: in a seed that moves the tokens, the Skulltula leaves the seed's item, and which
+    // one only a game that has it lying there knows. That game names it (TellDrops: DROP_SPAWN, sourced by the
+    // Skulltula's placement; again for each DROP_ASK), and the owed one is made as that actor; never without the name.
     void OweToken(std::uint64_t placement, const coop::protocol::Vec3& at, std::uint64_t now_us);
     struct MadeToken {
         std::uint64_t placement = 0;
         coop::protocol::Vec3 at{};
         std::uint64_t actor = 0;  // the director's actor once made (BindMadeToken), else 0
+        std::string name = "Obj_Token_Gold";  // the actor to make: the token, or the seed's item there
     };
     // The tokens to make or that we made in this scene (the objects' frame hands them to the director).
     std::vector<MadeToken> MadeTokens() const;
@@ -787,7 +811,16 @@ public:
     // design-drop-owner-roll-0142 P1: a break from elsewhere (its mover's or owner's WORLD_BREAK) is being made here.
     bool BreakWritten(std::uint64_t address) const {
         const auto it = objects_.find(address);
-        return it != objects_.end() && it->second.life_written_us != 0;
+        return it != objects_.end() && (it->second.life_written_us != 0 || it->second.break_waits);
+    }
+    // design-sync-all-0152 S6: another player's break of this world object is known (or its owner's life 0 for it is
+    // here first) and is not shown yet: that life is not written into our copy, nor our copy deleted, before it. The
+    // break itself (MakeBreak) comes when `player`, who broke it, is drawn at the moment it broke. Never for what a
+    // break here would decide: a lock, a key or token, a seed's one-time holder.
+    bool HoldsBreak(std::uint64_t address, std::uint8_t player, std::uint64_t now_us);
+    bool BreakShownLater(std::uint64_t address) const {
+        const auto it = objects_.find(address);
+        return it != objects_.end() && it->second.break_waits;
     }
     // Issue 194: Poses moves this actor (a world object, or a moved block's base anchor):
     // no event's partner, so its pose goes on while our Link is in an event.
@@ -833,6 +866,14 @@ private:
         bool key = false;           // a lying key or token we took
         std::string count;          // its count, to give one back (may be empty)
         std::uint8_t player = 0;    // who broke it (another game's break; 0: ours or not known)
+        std::uint64_t time_us = 0;  // when it broke in their game (S6: shown at that time; 0: at once)
+    };
+    struct SignHit {  // another player's sword at a sign
+        coop::protocol::Vec3 at{};
+        coop::protocol::Vec3 from{};
+        std::uint8_t player = 0;
+        std::uint64_t time_us = 0;
+        std::uint64_t got_us = 0;
     };
     struct Sample {
         std::uint64_t time_us = 0;
@@ -861,8 +902,11 @@ private:
         bool grass = false;
         bool sign = false;
         bool faller = false;  // IsFaller: falls and stays, never moved or deleted
+        bool hung = false;    // IsHungFruit: a breakable whose sway and fall are never a move
         bool twin = false;    // IsGoldTwin: broken here only by life 0, never deleted, never "back"
         bool key = false;     // IsLyingKey or IsGoldToken: its taking is a break
+        bool named = false;   // TellDrops named it to the other games
+        bool not_taken = false;  // NotTaken: gone is no break
         std::string count;    // the count it adds to (KeyCountOf, kTokenCount)
         bool shifter = false; // IsShifter
         bool hold = false;    // HoldsPlace: a given place is held for good
@@ -880,6 +924,8 @@ private:
         std::uint64_t held_us = 0;  // since when our Link stands at it, opened elsewhere (0: not)
         // A break from elsewhere being made here.
         std::uint64_t life_written_us = 0;
+        bool break_waits = false;        // S6: known, not shown yet (HoldsBreak)
+        std::uint64_t life_told_us = 0;  // S6: its owner's life 0 first came, the break not here yet
         int faller_tries = 0;  // life 0 writes to a faller or a gold twin (kFallerTries)
         bool remove = false;
         // Moves.
@@ -896,6 +942,11 @@ private:
         bool roller = false;               // IsRoller: rolls on its own
         std::uint32_t place_seen = 0;      // the rest place we last took (Remote::place_serial)
         std::optional<coop::protocol::Vec3> follow_from;  // where it rested before another game moved it
+        // fix-deku-blocks-0152: the last place it rested at in this follow (where it started, or a rest place of the
+        // mover taken since). A trigger keeper whose last stretch waits goes back there, held until back_until (0: not),
+        // so it never stops off its push grid in the middle of a push.
+        std::optional<Sample> follow_rest;
+        std::uint64_t back_until = 0;
         // The proof line of this follow (coop_seen.h): where and when it started, and whose move it is.
         coop::protocol::Vec3 seen_from{};
         std::uint64_t seen_from_us = 0;
@@ -926,7 +977,10 @@ private:
     // is set when one near it belongs to another block or a shared grid base.
     std::uint64_t OwnAnchor(const Object& o, const coop::protocol::Vec3& from, bool& shared);
     std::set<std::uint64_t> trigger_keepers_;
+    std::set<std::uint64_t> ending_;  // by address (SetEnding)
     std::set<std::uint64_t> trigger_said_;  // keepers logged
+    std::map<std::uint64_t, std::array<float, 3>> trigger_spots_;  // SetTriggerSpots
+    std::set<std::uint64_t> trigger_spot_said_;  // keepers logged as followed away from their switch
     // A lying small key we took that has not gone out as our break yet.
     std::optional<std::string> TookKey(std::uint64_t hash) const;  // its count
     // A token's id (TokenId) from where it is, or 0: not known.
@@ -948,6 +1002,7 @@ private:
     // Drops a held break when the mover's break or a new rest place came; sends it once the mover stopped.
     void HeldBreaks(std::uint64_t now_us, Out& out);
     std::map<std::uint64_t, Held> held_breaks_;  // by placement hash, this scene
+    bool BreakWaits(const Object& o, const Break& b, std::uint64_t now_us) const;  // S6
     void MakeBreak(Object& o, Break& b, std::uint64_t now_us, Out& out);
     void TwinBreak(Object& o, const Break& b, std::uint64_t now_us, Out& out);  // a gold twin: life 0 only
     // One small key back to our game for a lock opened twice (marks `b`),
@@ -981,6 +1036,7 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint64_t>> own_drops_;  // (key flag, when)
     bool no_key_logged_ = false;
     bool twins_said_ = false;  // the scene's gold twins logged once
+    bool seed_drops_said_ = false;  // audit-rando-coop-locations-0152: the scene's seed Skulltula drops logged once
     std::uint64_t lent_hash_ = 0;         // the lock a lent key is out for (0: none)
     std::uint32_t lent_key_ = 0;            // its count's flag, to take it back
     std::vector<std::uint32_t> lend_back_;  // lent keys to take back, for this Tick's Out::lend_returns
@@ -1007,8 +1063,13 @@ private:
         std::uint64_t due_us = 0;
         bool made = false;          // asked of the director
         std::uint64_t actor = 0;    // BindMadeToken
+        std::string name;           // what is made
     };
     std::map<std::uint64_t, Owed> owed_;
+    // A seed's item at each Gold Skulltula of this scene, by placement, as another game named it.
+    std::map<std::uint64_t, std::string> seed_items_;
+    // Names the seed's items lying at Gold Skulltulas here for the other games, once each and again when asked.
+    void TellDrops(std::uint64_t now_us, Out& out);
     // Tokens by scene, then id: where they were. Kept across scene changes,
     // so a token the game makes again on a reload is known.
     std::map<std::string, std::map<std::uint64_t, coop::protocol::Vec3>> token_spots_;
@@ -1027,7 +1088,7 @@ private:
     // is never moved for a block's rest.
     std::map<std::uint64_t, std::uint64_t> anchor_of_;
     // Hits for signs, until our copy is there to take them (by hash).
-    std::map<std::uint64_t, std::vector<std::pair<coop::protocol::Vec3, coop::protocol::Vec3>>> hits_;
+    std::map<std::uint64_t, std::vector<SignHit>> hits_;
     // Another player's cut words for signs (SIGN_CUT), until our copy is there (by hash).
     std::map<std::uint64_t, std::vector<coop::protocol::SignWord>> cuts_;
     std::vector<std::pair<std::uint64_t, bool>> went_;  // (time, far) of everything that left lately
@@ -1059,6 +1120,13 @@ inline constexpr std::uint64_t kFoliageModule = 0x4e22540;  // main + this: Modu
 inline constexpr std::uint64_t kCutFoliage = 0xb80800;      // main + this
 inline constexpr std::size_t kCutSlotSize = 0x3c;
 
+// fix-grass-far-refused-0152: the server takes a world change only within spawn_guard::kWorldReachM of the sender's Link
+// and counts a farther one toward the auto-kick. False for one it would refuse: the walk does not send it. `link` is
+// our Link in the last walk. A stream (a field grass cut, a move) stops a little earlier, as the server's Link place is
+// a moment old. A grass cut with no Link of ours is not ours; other messages are always sent then.
+inline constexpr float kStreamReachM = 75.0f;
+bool ServerTakes(const coop::protocol::Message& m, const std::optional<coop::protocol::Vec3>& link);
+
 class GrassSync {
 public:
     using ReadWord = std::function<std::optional<std::uint64_t>(std::uint64_t)>;
@@ -1089,7 +1157,11 @@ public:
 private:
     static constexpr std::size_t kCutsPerFrame = 8;
     static constexpr std::size_t kMaxWaiting = coop::protocol::kMaxGrassCuts;
-    static constexpr std::uint64_t kEchoMs = 3000;
+    // How long a cut we made for another game is known as theirs. Every read of it counts, not only the first: the
+    // game reuses its few slots at once, so two queue entries of one walk can show the same slot (fix-grass-far-
+    // refused-0152), and a walk held up by a load or a cutscene comes late.
+    static constexpr std::uint64_t kEchoMs = 60'000;
+    static constexpr std::size_t kMaxMade = 2 * kMaxWaiting;
     static constexpr std::uint64_t kSettleMs = 2000;
 
     std::optional<CoopPuppet::Call> Next(CoopPuppet::Guest& guest, std::uint64_t now_ms);
@@ -1098,6 +1170,10 @@ private:
     struct Waiting {
         std::string scene;
         Slot slot;
+        // design-sync-all-0152 S6: made when its player is drawn at its time.
+        std::uint8_t player = 0;
+        std::uint64_t time_us = 0;
+        std::uint64_t got_us = 0;
     };
 
     mutable std::mutex mutex_;

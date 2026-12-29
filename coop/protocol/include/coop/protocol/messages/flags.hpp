@@ -60,10 +60,18 @@ enum class FlagKind : std::uint8_t {
   float32 = 2,   // IEEE-754 bits, finite
   uint32 = 3,    // an enum flag's hash, or any other unsigned value
   // A change to a count (small keys, Gold Skulltula tokens, heart pieces),
-  // two's complement: +1 got, -1 used. FLAG_SET only, named keys only; the
-  // host adds it to its value and answers FLAG_STATE with the int32 total.
+  // two's complement: +1 got, -1 used. FLAG_DELTA (and FLAG_SET), named keys
+  // only; the host adds it to its value and states the int32 total.
   count_delta = 4,
+  // A change that gives back what the same player spent for nothing (a door two players opened at once), always above
+  // 0. The host gives back only what that spend took from the group, and nobody is told of a find. Where count_delta
+  // may go.
+  count_back = 5,
 };
+
+constexpr bool is_count_change(FlagKind kind) {
+  return kind == FlagKind::count_delta || kind == FlagKind::count_back;
+}
 
 struct FlagEntry {
   FlagKey key;
@@ -153,6 +161,35 @@ struct FlagLoad {
   bool operator==(const FlagLoad&) const = default;
 };
 
+// FLAG_DELTA (137, design-progress-loss-0152 phase 3), channel 1: one change to one count (+1 got, -1 used), until it is
+// answered. From a player: sent again every 2 s, after a reconnect and to a new host, always with the same numbers. The
+// server passes it to the host, whose game adds it once and answers FLAG_DELTA_ACK. stream: the sending game's random
+// number for its changes (never 0; player numbers are given again, this is not); seq: rises with each change of the
+// stream (never 0); a stream has at most one change of a count on its way, so for each count they come in order.
+// load: from a player, the last host save load (FLAG_LOAD's number) its game had when the change was made: one made
+// before a load that set the count is not added. Relayed to the host: how many of the host's own FLAG_RESETs the
+// server had had, for the same rule about the load on its way meanwhile.
+struct FlagDelta {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
+  std::uint64_t stream = 0;
+  std::uint32_t seq = 0;
+  std::uint32_t load = 0;
+  FlagEntry entry{};  // a count_delta or count_back
+  bool operator==(const FlagDelta&) const = default;
+};
+
+// FLAG_DELTA_ACK (138), channel 1: the change is settled (added, or not to be added: made before a save load). From the
+// host for `to_player`, before the FLAG_STATE with the new total; the server keeps the number (it answers the same
+// change itself from then on) and the total in one step, and passes it on. entry: the count's total, an int32; or a
+// count_delta of 0 when the sender has no total for it.
+struct FlagDeltaAck {
+  std::uint8_t to_player = 1;  // 1 to 16
+  std::uint64_t stream = 0;
+  std::uint32_t seq = 0;
+  FlagEntry entry{};
+  bool operator==(const FlagDeltaAck&) const = default;
+};
+
 // SAVE_ASK: a guest asks the host for its save (docs/protocol.md, "Save
 // transfer"). The server passes it to the host only, with the asker's number.
 struct SaveAsk {
@@ -163,7 +200,8 @@ struct SaveAsk {
 // SAVE_PART: one part of the host's save (a packed save slot, see
 // coop/host/save_transfer.hpp). Every part carries the whole transfer's
 // header, so a receiver can check each one alone. Only the host sends it; the
-// server passes it to `to_player`, or to every other player for 0.
+// server passes it to `to_player`, or to every other player for 0. The one
+// exception is reason offered, below.
 inline constexpr std::uint32_t kMaxSaveBytes = 1u << 20;  // a slot is about 170 KB
 inline constexpr std::size_t kMaxSavePart = 16384;
 inline constexpr std::uint16_t kMaxSaveParts =
@@ -171,6 +209,7 @@ inline constexpr std::uint16_t kMaxSaveParts =
 enum class SaveReason : std::uint8_t {
   join = 1,       // a guest asked (it joined)
   host_load = 2,  // the host loaded a save: every guest reloads
+  offered = 3,    // a guest's kept save the host's player took (SAVE_OFFER): from that guest to the host only
 };
 struct SavePart {
   std::uint8_t player_number = kPlayerSelf;  // 0 from the host, 1 to 4 relayed
@@ -188,6 +227,34 @@ struct SavePart {
 // a size out of range.
 std::uint16_t save_part_count(std::uint32_t total_size);
 std::size_t save_part_size(std::uint32_t total_size, std::uint16_t index);
+
+// SAVE_OFFER (208, design-rehost-newer-save-0153, no protocol bump: only to a host whose settings say coop/group_save): a
+// guest has a save of the game this session plays, played on without this host. What it is, never the save itself. The
+// server passes it to the host only, at most 2 a connection.
+struct SaveOffer {
+  std::uint8_t player_number = kPlayerSelf;  // 0 from the guest, 1 to 4 relayed
+  std::uint32_t offer_id = 0;                // the guest's own number for it, not 0
+  std::uint64_t game_id = 0;                 // the game the save is of (the coop/game setting's 16 hex digits)
+  std::uint32_t age_s = 0;                   // saved this long ago, by the guest's own clock
+  std::uint32_t total_size = 0;              // of the packed slot, 1 to kMaxSaveBytes
+  std::uint32_t crc32 = 0;                   // of the packed slot
+  std::uint32_t base_crc32 = 0;              // of the host's packed slot it was played on from
+  bool led = false;                          // saved while the guest's game led the group (or after the session)
+  bool gold_own = false;                     // Gold Skulltulas Not shared: it holds the guest's own, not the group's
+  bool operator==(const SaveOffer&) const = default;
+};
+// SAVE_OFFER_ANSWER (209): the host's player answered. Take: the server lets that guest send that save to the host as
+// SAVE_PARTs with reason offered, for 60 s, once for each take (two at most). Keep: nothing follows.
+enum class SaveAnswer : std::uint8_t {
+  take = 1,
+  keep = 2,
+};
+struct SaveOfferAnswer {
+  std::uint8_t to_player = 0;  // 1 to 4: who offered it
+  std::uint32_t offer_id = 0;
+  SaveAnswer answer = SaveAnswer::keep;
+  bool operator==(const SaveOfferAnswer&) const = default;
+};
 
 // FLAG_SNAPSHOT: every shared flag, in parts 0 to part_count - 1, sent in
 // order on the progress channel. The server sends it to a player who joins;

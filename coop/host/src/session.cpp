@@ -122,6 +122,17 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
         out.emplace_back(std::move(message));
       }
     }
+    // fix-owner-deku-blocks-resync-0152: on the title our game is in no scene; the server is told once (an empty
+    // OBJECT_PRESENT with no scene). A save that loads back into the scene we left is then an entry the server sees,
+    // so it replays that scene's world (blocks where the others left them, broken webs) as for any player who comes
+    // in. Before, nothing was sent on the title, the scene never changed for the server, and the reloaded room kept
+    // the map's places. Only Hookshot knows the title (set_title_up); nothing changes elsewhere.
+    if (title_up_ && !title_told_) {
+      title_told_ = true;
+      out.emplace_back(protocol::Message{protocol::ObjectPresent{}});
+    } else if (!title_up_) {
+      title_told_ = false;
+    }
     if (watcher_ && flags != nullptr && !race_) {
       // No Link to read: the game is loading (FlagWatcher::set_loading). Hookshot's title menu up is never play
       // either, Link or not (forest-temple-a: a host's save load through it was not seen as one, and the old
@@ -133,15 +144,19 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
                                   : std::nullopt);
       watcher_->set_scene(scene_readable_);
       queue_flags(watcher_->frame(*flags), out);
+      report.progress_lines = watcher_->take_progress_lines();
       // design-flag-heal-0142: the host's digest every 15 s and its answers to asks (a plain FLAG_STATE); a guest
       // compares the host's and asks for buckets that differ twice (probe: logs only).
       const bool settled = !watcher_->settling() && !watcher_->holding() && !watcher_->table_owed() && !watcher_->run();
       FlagHealStep step = heal_.frame(*watcher_, *flags, watcher_->role() == FlagRole::host, settled,
                                       report.server_now_us, report.heal_lines);
-      if (!step.answer.empty()) out.emplace_back(FlagChanges{std::move(step.answer)});
+      if (!step.answer.empty()) out.emplace_back(FlagChanges{std::move(step.answer), watcher_->role() == FlagRole::host});
       if (step.digest) out.emplace_back(protocol::Message{std::move(*step.digest)});
       if (step.ask) out.emplace_back(protocol::Message{std::move(*step.ask)});
     }
+  } else if (watcher_ && flags != nullptr && !race_) {
+    // H4 (design-progress-loss-0152 phase 3): our counts are still followed in a drop.
+    watcher_->frame_away(*flags, !reading.has_value());
   }
   if (watcher_) {
     report.hosting = watcher_->role() == FlagRole::host;
@@ -183,7 +198,8 @@ FrameReport Session::frame(const std::optional<PlayerReading>& reading, FlagStor
 }
 
 void Session::queue_flags(const std::vector<Outgoing>& out, std::vector<Outbound>& to) {
-  FlagChanges changes;
+  const bool as_host = watcher_->role() == FlagRole::host;
+  FlagChanges changes{{}, as_host};
   FlagTable table;
   bool has_table = false;
   for (const Outgoing& m : out) {
@@ -199,8 +215,12 @@ void Session::queue_flags(const std::vector<Outgoing>& out, std::vector<Outbound
     } else if (auto* load = std::get_if<protocol::FlagLoad>(&message)) {
       // design-reset-fence-seq-0144: the ack of a host save load, in its place. The changes gathered before it were
       // made before it, so they go first; the ones after it (the frame's FLAG_SET) follow it.
-      if (!changes.flags.empty()) to.emplace_back(std::exchange(changes, FlagChanges{}));
+      if (!changes.flags.empty()) to.emplace_back(std::exchange(changes, FlagChanges{{}, as_host}));
       to.emplace_back(protocol::Message{*load});
+    } else if (auto* ack = std::get_if<protocol::FlagDeltaAck>(&message)) {
+      // design-progress-loss-0152 phase 3: a player's count change our game added, before the total it is in.
+      if (!changes.flags.empty()) to.emplace_back(std::exchange(changes, FlagChanges{{}, as_host}));
+      to.emplace_back(protocol::Message{*ack});
     } else if (auto* part = std::get_if<protocol::FlagSnapshot>(&message)) {
       // The client splits the table again; it wants it whole.
       table.flags.insert(table.flags.end(), part->flags.begin(), part->flags.end());
@@ -246,8 +266,12 @@ void Session::service() {
     on_event_(*event, client_);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
     if (ms.count() >= kSlowHoldMs) {
-      note_slow_hold(static_cast<std::uint32_t>(ms.count()),
-                     "service: the handlers of event " + std::to_string(static_cast<int>(event->kind)));
+      std::string where = "service: the handlers of event " + std::to_string(static_cast<int>(event->kind));
+      // The message's type alone (its protocol name), never what is in it: the line goes into problem reports.
+      if (event->kind == net::EventKind::message) {
+        where += " (" + protocol::type_name(static_cast<std::uint16_t>(protocol::type_of(event->message))) + ")";
+      }
+      note_slow_hold(static_cast<std::uint32_t>(ms.count()), std::move(where));
     }
   }
 }
@@ -265,7 +289,7 @@ void Session::send(Outbound& out) {
     // FLAG_SET, or FLAG_STATE when we host. When it cannot go (a drop), a
     // player's watcher still holds the changes as unanswered and sends them
     // after the reconnect; a host sends its whole table then.
-    client_.set_flags(changes->flags);
+    client_.set_flags(changes->flags, changes->as_host);
   } else {
     // False when we no longer host; the new host sends its own.
     client_.send_flag_snapshot(std::get<FlagTable>(out).flags);
@@ -316,6 +340,10 @@ void Session::handle(const net::Event& event) {
       }
       // design-reset-fence-seq-0144: the server's room and load number at our join, for the watcher's acks.
       if (sharing && std::holds_alternative<protocol::FlagLoad>(event.message)) {
+        inbox_.emplace_back(event.message);
+      }
+      // design-progress-loss-0152 phase 3: as host, a player's count change, for our game to add and ack.
+      if (sharing && std::holds_alternative<protocol::FlagDelta>(event.message)) {
         inbox_.emplace_back(event.message);
       }
       // Who made a shared change (the chat notices): the server's FLAG_ORIGIN,

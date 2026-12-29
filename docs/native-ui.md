@@ -18,7 +18,7 @@ Everything is on the game's banner, `SimpleInfo_00`: the frame `W_Bg_00` and the
 | A chat line | "Saria: hi", the line in the speaker's colour; a long line in pages, each "Saria: " and what fits after it |
 | A room notice ("Saria joined") | the notice, in the game's own colour |
 | What you type (T) | "you: hello_" (the end of what you type, a caret, "(not sent)" in red after a send that failed), changing as you type |
-| A held line (down but not out: "You are down  0:32", from `coop_dbno_draw`) | kept up while held, in the game's own colour; chat waits |
+| A held line (down but not out: "You are down  0:32", from `coop_dbno_draw`) | kept up while held, in the game's own colour; chat waits. After giving up or bleeding out it first says for 4 s why and what brings you back ("You gave up: back when the boss falls"), then whom you watch; the chat keeps the longer notice, which is no banner page (it would wait behind this line and never show). Name tags keep clear of any text on the banner: a page, a held line, the game's own |
 
 ### The chat log (0.14.3, design-chat-global-private-0143)
 
@@ -34,6 +34,11 @@ scroll mark; `hookshot/src/coop_chat_log.*`, `coop_chatbox.*`).
 | What you type (T) | the open box: 8 rows over the backing, the scroll mark (only with more than 8 rows to scroll), the typing line `All: hello_` / `To Saria: hello_` |
 | H | the same 8 rows without a typing line, for 10 s; no key taken |
 | A room notice, the held line | the banner, as below |
+
+With **Settings > You > Chat background** on (off by default, `LICHII_COOP_CHAT_BACKGROUND=1` in `coop-options.ini`, counting at
+once, this screen only) the game's own dark band (`Pa_CoopChatBack_0`, a copy of `PaMenuMessage_00`, [game-ui.md](game-ui.md))
+is behind the rows and the typing line, sized to the rows that show, or to the whole box when it is open (in place of the
+dialogue log's faint panel). It fades with the last row. Off: the text alone, and the open box on that panel.
 
 The name is placed by `CoopNativeUi::Width` (the game's font table): the drawn width the game keeps at +0x13c is
 filled a frame late and stays 0 on these panes (row 429). The rows hide (lines kept) during loads, the title, the
@@ -112,6 +117,11 @@ own layout (`W_Bg_00`, shown), no option, and the game shows its own short notic
   banner-steady-0121. With two slots the revive's share, a new text each frame, went back into the slot shown one frame
   before and the line blinked while a player was helped up: give-revive-0130), and it is closed (slot 6) when let go, only while the banner is ours. When the game closes the held line while it is up (a close asked that is not ours, its `close` playing, or shut), it is put straight back with the game's own `open_Direct` (slot 5 mode 3), its text and `Type` as they are; before, it was opened again only once shut, with the `Type` reset and the `open` played after the game's `close`, and the line blinked out and back while a player was helped up (row 381, revive-bar-0131; the log line "the game closed the held line", bridge `banner.put_back`). Why the game closed it (revive-bar-0131-2, read in main 1.1.1): the game's banner queue (the one the menu manager's `+0x520` points to; game code posts its lines with `f_804d4180`, and `f_833ce070` shows them each frame) keeps an idle clock at `+0x2c8` while the banner is open and nothing is posted, and past 180 (about 3 s) it closes the banner, whoever's it is (the owner's rc1 log: every page of ours shut 2-4 s after it opened, none by us). While a line of ours is up (the held line: the downed line, "Hold B to revive", "Reviving NN%", the downed clock, spectating; a page, the typed line) co-op sets that clock back to 0 each frame, as the game does when it posts its own line again; never while the game's own banner is up. A line the game posts wins: the queue closes ours with request -4 (or holds a line while the banner is shut), and then ours is neither put back nor opened (it would be closed again): the held line waits and comes back with the ordinary `open` once the game's line is gone, a page goes. `open_Direct` stays only for any other close not ours, now also for a page in its time (the typed line came back with its `open` played again). Chat and the typed line
   wait meanwhile.
+- **A timed line** (`CoopNativeUi::CueBanner(text, until_ms)` / `EndCue()`): a line that belongs to one moment (the
+  Trial's countdown, a wave's start, the run's result) is held like the one above and lets go by itself at `until_ms` of the game's clock.
+  Do not send such a line as a notice: notices show one after another, 3 to 6 s each, so it comes late (the Trial's
+  "3, 2, 1" showed after wave 1 had started). Down but not out goes before it, a knock and the forms strip after it.
+  Without the game's banner (`LICHII_COOP_NATIVE_UI=0`) it is the last of the drawn chat lines for its time.
 - **Typing**: while the chat box is open the typed line is on the banner, set again on each change (no opening
   again); chat that comes meanwhile waits; closing the box closes the line at once.
 - **Never opened again while it shows** (typing-blink-0121): the game's open (slot 5) with mode 2 plays the banner's

@@ -17,8 +17,10 @@
 // two that began together: the lower player number). The owner sends its word every kSendEveryUs,
 // and at once when it jumped (a switch started it, it looped). The others
 // put value + rate x (server now - sent server time) into their own word,
-// wrapped by the cycle when one was seen, and only when theirs is more than
-// kDriftS seconds of the clock off: no write every frame.
+// wrapped by the cycle when one was seen. sync-smoothness P4: theirs within
+// kGlideFromS: nothing; up to kStepOverS off: our word is nudged each Present
+// frame (Frame), the platform running at most kGlideRate faster or slower until level
+// (no step under anyone's feet); further off (a join, a pause): one write.
 //
 // No emulator code. Tested in tests/lichii/platforms_test.cpp.
 #pragma once
@@ -287,7 +289,17 @@ public:
     static constexpr std::uint64_t kOwnerQuietUs = 3'000'000;  // a lower player number this recent owns it
     static constexpr std::uint64_t kStaleUs = 5'000'000;       // a tick older than this is not used
     static constexpr std::uint64_t kWriteEveryUs = 500'000;    // per platform
-    static constexpr float kDriftS = 0.1f;                      // seconds of the clock
+    static constexpr float kDriftS = 0.1f;  // seconds of the clock: an owner back from its pause menu (#35) this far off
+    // sync-smoothness P4 (design-sync-smoothness-0152, C5): a follower within kGlideFromS writes nothing; up to
+    // kStepOverS off it glides (each Present frame its word is nudged by at most kGlideRate x the frame's time x rate:
+    // 0.1 s of clock gone in 0.2 s, never a step); further off one write as before (kWriteEveryUs, kMaxNoHold).
+    static constexpr float kGlideFromS = 0.03f;
+    static constexpr float kStepOverS = 1.0f;
+    static constexpr float kGlideRate = 0.5f;
+    static constexpr float kGlideMaxDtS = 0.1f;   // a long frame nudges no more than this much time's worth
+    // Nudges are judged (held or not) once they add up to this many seconds of the clock: well over the frame a read
+    // of either game's word can be off by.
+    static constexpr float kGlideJudgeS = 0.08f;
     static constexpr float kNearM = 40.0f;
     static constexpr std::size_t kMaxWatched = 8;               // the nearest drivers
     static constexpr int kMaxNoHold = 4;  // writes that did not hold (off again at once) before we stop
@@ -307,6 +319,8 @@ public:
         std::optional<bool> ride_plug;
         // Another player stands on its footprint (their samples): what else a plug of 1 can mean.
         bool other_on = false;
+        // A climb wall's own word that our Link is on it: its AI's bool plug IsClimbed (ClimbWall below).
+        std::optional<bool> climb_plug = std::nullopt;
     };
     // Issue 194: our Link rides this platform, so a write of its clock would move him with it (the
     // platform jumped, and bounced back each time the game took a write back). The plug RideOnPlayer
@@ -321,6 +335,12 @@ public:
     // The plug is 0 while our Link is in the air (a jump on the platform): still riding this long after
     // the last look that said so, so no write moves the platform from under his landing.
     static constexpr std::uint64_t kRideGraceUs = 1'000'000;
+    // design-census-families-rest-0152 phase 13: the Spirit Temple's sliding climb walls (room 27, two pairs). Their AI
+    // moves nothing (it reads the wall's speed for its plugs); one looping animation (AS "Auto") does, from the room's
+    // load, so their clock is the AS slot 0 frame, and a place written into one would last a frame. A climber hangs
+    // beside the wall, up to 3 m from its middle and 2.5 m up, so no footprint says who is on it: the plug IsClimbed
+    // does (its sensor meets this game's Link). A pair slides as mirrors, so our Link on one holds both (Tick).
+    static bool ClimbWall(std::string_view name);
     static bool OnFootprint(const coop::protocol::Vec3& platform, const coop::protocol::Vec3& who);
     // room-objects (coop_room_objects.h): why this driver is moved by its own logic (a switch, sensor or event input
     // in the room graph, or a rider plug: a live RideOnPlayer, which CoopLiftRide sets for the other players), so
@@ -372,6 +392,8 @@ public:
         std::uint64_t key = 0;
         float value = 0.0f;
         float was = 0.0f;
+        bool glide = false;  // sync-smoothness P4: one frame's nudge (Frame), not a log line each
+        float drift_s = 0.0f;  // design-sync-smoothness-0152 P0: the drift this write fixes, seconds of the clock
     };
     // floor-place: our floor put at `position` by the game's own setter, carried on at `velocity` each frame.
     struct Place {
@@ -397,6 +419,15 @@ public:
               std::uint64_t server_us, const std::vector<Driver>& drivers,
               const std::optional<coop::protocol::Vec3>& player, const ReadDriver& read,
               bool probe_only, Out& out);
+
+    // One word of a driver as the game has it now; nothing: not there.
+    using ReadWord = std::function<std::optional<float>(const Driver&, std::uint64_t key)>;
+    // sync-smoothness P4: Present thread, every frame, before Tick when both run: the next nudge of each glide a look
+    // set (Out::writes only). `drivers`: the last walk's. Nothing while our Link rides it, when looks stopped, or in
+    // a frame the game did not move the word itself (a pause menu, #35; a game slower than our frames).
+    void Frame(const std::string& scene, std::uint64_t steady_us, const std::vector<Driver>& drivers,
+               const ReadWord& read, Out& out);
+    bool Gliding() const;
 
     void Reset();
 
@@ -442,6 +473,20 @@ private:
         std::optional<Write> readback;
         std::uint64_t readback_us = 0;
         float readback_rate = 0.0f;
+        // sync-smoothness P4: the glide a follower's look set (the word, what is left to nudge in clock units, the
+        // owner's rate and loop, the last nudge's steady time); the drift the nudges being judged began at, and
+        // what they moved since (signed, clock units).
+        struct Glide {
+            std::uint64_t key = 0;
+            float seen = 0.0f;  // the word as we last read or left it: the same again = the game stood still
+            float left = 0.0f;
+            float rate = 0.0f;
+            float cycle = 0.0f;
+            std::uint64_t at_us = 0;
+        };
+        std::optional<Glide> glide;
+        float glide_moved = 0.0f;
+        std::optional<float> glide_drift;
         bool told_unwatched = false;
         // floor-place (FreeRunFloor): our floor's place at the last look, its axis and signed speed (0: it stands),
         // the ends of the track seen (where it turned), whether we must line up with a running floor before we

@@ -6,6 +6,9 @@
 #include "coop/host/session.hpp"
 #include "coop/net/client.hpp"
 #include "coop/protocol/codec.hpp"
+#ifdef LICHII_COOP
+#include "common/logging.h"
+#endif
 
 namespace CoopModData {
 namespace {
@@ -136,6 +139,17 @@ void Store::Left() {
     ++connection_;
 }
 
+Store::NotConnected Store::FrameNotConnected() {
+    if (number_ == 0) return NotConnected::nothing;
+    if (not_connected_on_ != connection_) {
+        not_connected_on_ = connection_;
+        return NotConnected::stale;
+    }
+    not_connected_on_.reset();
+    Left();
+    return NotConnected::dropped;
+}
+
 std::optional<proto::ModData> Store::Next(std::uint64_t now_ms) const {
     if (number_ == 0) return std::nullopt;
     if (last_send_ms_ && now_ms - *last_send_ms_ < proto::kModDataSendGapMs) return std::nullopt;
@@ -193,6 +207,7 @@ struct Glue {
     std::mutex mutex;
     Store store;
     std::map<std::uint8_t, std::string> names;  // everyone in the session, this game's own too
+    std::uint8_t host = 0;                      // the host's number, as of the last event
 };
 
 Glue& TheGlue() {
@@ -206,6 +221,7 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
     using coop::net::EventKind;
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
+    g.host = client.host_number();
     switch (event.kind) {
     case EventKind::welcomed:
     case EventKind::reconnected:
@@ -242,12 +258,20 @@ void Frame(coop::host::Session* session, std::uint64_t now_ms) {
     {
         std::lock_guard lock(g.mutex);
         if (session == nullptr) {
-            if (g.store.number() != 0) {
-                g.store.Left();  // (a stop without a disconnect event)
-                g.names.clear();
+            [[maybe_unused]] const unsigned number = g.store.number();
+            const auto was = g.store.FrameNotConnected();
+            if (was == Store::NotConnected::dropped) g.names.clear();  // (a stop without a disconnect event)
+#ifdef LICHII_COOP
+            if (was == Store::NotConnected::stale) {
+                LOG_INFO(Core, "coop: mod data: welcomed as P{} during a frame that began not connected: kept", number);
+            } else if (was == Store::NotConnected::dropped) {
+                LOG_INFO(Core, "coop: mod data: not connected any more and no disconnect came: P{} left, the others' "
+                               "values forgotten", number);
             }
+#endif
             return;
         }
+        g.store.FrameConnected();
         next = g.store.Next(now_ms);
         connection = g.store.connection();
     }
@@ -292,6 +316,12 @@ std::uint8_t MyNumber() {
     Glue& g = TheGlue();
     std::lock_guard lock(g.mutex);
     return g.store.number();
+}
+
+std::uint8_t HostNumber() {
+    Glue& g = TheGlue();
+    std::lock_guard lock(g.mutex);
+    return g.host;
 }
 
 std::vector<Change> TakeChanges() {

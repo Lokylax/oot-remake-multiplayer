@@ -427,7 +427,7 @@ void Copies::Clear() {
 
 std::vector<Copies::Want> Copies::Plan(const std::optional<std::string>& scene, const std::set<std::string>& pack,
                                        std::uint64_t now_ms, std::vector<Want>* gave_up,
-                                       const std::set<std::uint8_t>& pvp) {
+                                       const std::set<std::uint8_t>& pvp, const std::set<std::uint8_t>& unseen) {
     std::vector<Want> out;
     for (auto& [number, p] : players_) {
         if (p.bridge && p.bridge_until != UINT64_MAX && now_ms >= p.bridge_until) {
@@ -443,6 +443,9 @@ std::vector<Copies::Want> Copies::Plan(const std::optional<std::string>& scene, 
             p.given_up != p.form->epoch) {
             // (none: an old pack, or a kind this pack has no copy of: their Link copy stays)
             actor = CopyActorFor(p.form->kind, pvp.contains(number), pack);
+        }
+        if (actor == kSpiritActor && unseen.contains(number)) {
+            actor.reset();  // hide and seek: a seeker sees no fairy (their Link copy is hidden by side)
         }
         if (actor && p.died_gone && p.died_epoch == p.form->epoch) {
             actor.reset();  // fix-form-copy-reactions-0143: its copy died and went: their Link copy shows from now on
@@ -828,14 +831,21 @@ Place Beside(const Place& them, const Place& us, float radius) {
     return Place{them[0] + dx * radius, them[1], them[2] + dz * radius};
 }
 
-std::optional<std::string> ShownFrom::Note(std::uint8_t player, bool copy) {
+std::optional<std::string> ShownFrom::Note(std::uint8_t player, bool copy, const std::optional<Place>& at, float head) {
     const auto it = copy_.find(player);
     const bool before = it != copy_.end() && it->second;
     copy_[player] = copy;
     if (copy == before) {
         return std::nullopt;
     }
-    return "form copy: player " + std::to_string(player) + " shown place from " + (copy ? "copy" : "link");
+    std::string line = "form copy: player " + std::to_string(player) + " shown place from " + (copy ? "copy" : "link");
+    if (copy && at) {
+        char spot[96];
+        std::snprintf(spot, sizeof spot, ", tag spot (%.2f, %.2f, %.2f) head %.2f m", static_cast<double>((*at)[0]),
+                      static_cast<double>((*at)[1]), static_cast<double>((*at)[2]), static_cast<double>(head));
+        line += spot;
+    }
+    return line;
 }
 
 }  // namespace CoopFormCopies

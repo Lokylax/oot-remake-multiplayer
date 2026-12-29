@@ -9,7 +9,7 @@
 // (OnState, OffState) the room graph reads through its own timer (HoldGeneralTimerSwitch), delay or gates, with no
 // event and no saved flag. Dodongo's Cavern's moving ground and shortcut floor (Obj_StepSwitch_A_01 OnState through a
 // timer), its fire walls and shutters, the Forest Temple's lamp, air wall and torch, the GTG and Water Temple's
-// shutters and fountain: 12 plugs (CoopRoomObjects::SwitchPlugs, generated from the room graphs). g3-objects: 4 more
+// shutters: 10 plugs (CoopRoomObjects::SwitchPlugs, generated from the room graphs). g3-objects: 4 more
 // whose plug also raises an event asker (Jabu-Jabu room 1's shutters, the Deku Tree room D lifts, GTG room 5's chest,
 // Spirit room 19's mirror), held only once their guard flags are on in our game (Seen::armed): the result, no replay.
 //
@@ -30,6 +30,33 @@
 // lapse; when that player steps off, its hold of the others lapses within kRemoteHoldMs (they are quiet), its plug
 // reads 0 and it sends off.
 //
+// sync-holes p1 (design-sync-holes-sweep-0152 phase 1): the same lines carry the fire plugs (a torch's Burning, a spike
+// board's isBurning; CoopRoomObjects::FireLine), so two players who each light part of a room's torches open it in both
+// games. A torch line that raises an event asker (guard "own", CoopRoomObjects::kOwnGuard) is held only while one of our
+// own player's torches of the same event burns (Sharer::State::own): then our player took part and our asker asking
+// the event is its own completion, never a replay; a game whose player lit nothing holds nothing and gets the result
+// as before. Log: "sync: torch from P<n>: <name> Burning at <place> (held|not held)".
+//
+// sync-holes p6: a held torch also burns (coop_torch_flame.h; TakeFlames gives it the held fire lines). A fire that
+// began under a hold is never our player's: until the plug has read 0 once it is neither sent nor counted as a torch of
+// ours (State::lit_for_other), else two games would light each other's torch for ever.
+//
+// switch-look: a held switch also looks pressed (coop_switch_look.h; TakeLooks). A kind that then stays on by itself
+// (CoopSwitchLook::Latches) is lit_for_other too: its plug on is the other player's press, never sent as ours. A timed
+// or weight switch not held ("waiting for") is given too, as Look::look_only.
+//
+// sync-holes p2 (phase 2): and the Spirit Temple's big mirror (LightHit), which raises no asker: held like a timed
+// switch, so the beam it throws (Obj_SpiritTemple_RayShaft_A_06) is there in every game while one game's light falls on
+// it. Log: "sync: light from P<n>: ...".
+//
+// census-families-rest p10: and the four eyes of the Gerudo Training Ground's statue (IsOn_*), with the guard "own"
+// as a room's torches: two players who each hit some of them finish it in both games. The statue's AI writes each plug
+// every frame from its own eye state, so a hold that is let go reads 0 again. Log: "sync: eye from P<n>: ...".
+//
+// The switch stander (coop_lift_ride.h) sets OnState too while another player stands on our copy, mostly before their
+// SWITCH_STATE is here. That is not our player's press (Seen::others_weight): sent back, it held the plate down in the
+// presser's game for seconds after they stepped off, and a plate that stays on would have counted as ours.
+//
 // Solo: no other player in the scene, nothing is sent; no SWITCH_STATE received, nothing is held. Reads only.
 // LICHII_COOP_SWITCH_SHARE=0 turns it off; =probe sends and logs but never sets. No emulator code
 // (tests/lichii/switch_share_test.cpp).
@@ -47,6 +74,8 @@
 #include "coop/protocol/messages/world.hpp"
 #include "coop_puppet.h"
 #include "coop_room_objects.h"
+#include "coop_switch_look.h"
+#include "coop_torch_flame.h"
 
 namespace CoopSwitchShare {
 
@@ -74,12 +103,16 @@ struct Seen {
     // Issue 194: an asker of the line's events (SwitchPlug::asks) is in our room now; nullopt not read (no load guard,
     // or no asks). Seen once this visit and gone later: our asker was deleted (its event's flow), the load latch opens.
     std::optional<bool> asker_here;
+    // The plug is on only by another player's weight on our copy (CoopLiftRide::Rider::OthersOnly): no press of ours.
+    bool others_weight = false;
 };
 
-// A plug to set this frame (another player's switch is on, ours is not).
+// A plug to set this frame (another player's switch is on, ours is not). `value` 0: a line's opposite plug
+// (SwitchPlug::clears), kept off while the hold is on.
 struct Hold {
     std::uint64_t address = 0;
     std::uint32_t key = 0;
+    std::uint8_t value = 1;
     bool operator==(const Hold&) const = default;
 };
 
@@ -114,6 +147,13 @@ public:
     // Any thread: the re-pulses Tick queued since the last call (only while SetsPlugs(true): the share sets plugs).
     std::vector<Repulse> TakeRepulses();
     void SetsPlugs(bool on);
+    // Present thread, after Tick: the fire lines it holds, whatever their plug reads (sync-holes p6).
+    std::vector<CoopTorchFlame::Torch> TakeFlames();
+    // The same, for the fire lines another player's fire is on but ours is not held (timed-torch-seen): their flame is
+    // shown as a picture (coop_torch_look.h), so our asker is not raised.
+    std::vector<CoopTorchFlame::Torch> TakeTorchLooks();
+    // The same for the switches it holds, or only waits for, that can look pressed (coop_switch_look.h).
+    std::vector<CoopSwitchLook::Look> TakeLooks();
 
     void Clear();
 
@@ -121,6 +161,7 @@ private:
     struct Remote {
         bool on = false;
         std::uint64_t until_ms = 0;
+        std::string scene;  // the presser's running scene: one line serves a place's child and adult scenes
     };
     struct State {
         std::map<std::uint8_t, Remote> remote;  // by player
@@ -140,6 +181,8 @@ private:
         bool asker_seen = false;         // issue 194: our asker was in the room at a walk since that sight
         bool told_gone = false;          // issue 194: "our asker is gone" logged
         bool remote_was_on = false;      // issue 194: another player's press was on at the last walk (a new one rises)
+        bool lit_for_other = false;      // sync-holes p6: this fire began under a hold (header)
+        bool own = false;                // sync-holes p1: an own-guarded torch our own player lit (Tick: own_events)
         std::uint64_t seen_tick = 0;     // the last Tick that saw this line
         std::uint64_t held_since_ms = 0;  // for the log: how long we held it, how long our press lasted
         std::uint64_t pressed_since_ms = 0;
@@ -151,6 +194,9 @@ private:
     std::uint64_t tick_ = 0;
     std::map<const CoopRoomObjects::SwitchPlug*, State> states_;
     std::vector<Repulse> repulses_;
+    std::vector<CoopTorchFlame::Torch> flames_;
+    std::vector<CoopTorchFlame::Torch> torch_looks_;
+    std::vector<CoopSwitchLook::Look> looks_;
     bool sets_plugs_ = true;
 };
 

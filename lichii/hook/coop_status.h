@@ -32,6 +32,7 @@
 #include "coop/protocol/messages.hpp"  // StatusLook (P1)
 #include "coop_cond_proofs.h"           // design-rogue-item-upgrades-0144 P3: Burning by its proof
 #include "coop_colors.h"  // ModelOf
+#include "coop_fresh.h"
 #include "coop_puppet.h"  // CoopPuppet::Guest
 
 namespace CoopStatus {
@@ -755,7 +756,13 @@ private:
 // shown body in our game (a native twin or a Foe copy of their form: U4's cond=yes; a _Pvp donor and a pack puppet
 // have no Condition component, U4 cond=no in the 12-15 logs, so nothing is shown on them) wears it by the same
 // StatusLooks. Both boards stamp their own steady clock, so any thread may set and read them.
+// Tests: this time instead of the steady clock (0 = the clock). The game never sets it.
+inline std::atomic<std::uint64_t>& BoardClockForTest() {
+    static std::atomic<std::uint64_t> ms{0};
+    return ms;
+}
 inline std::uint64_t BoardNowMs() {
+    if (const std::uint64_t ms = BoardClockForTest().load(std::memory_order_relaxed); ms != 0) return ms;
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
@@ -763,22 +770,22 @@ inline std::uint64_t BoardNowMs() {
 // Our shown body's condition as the objects walk last read it (our Link, or our form's actor while formed).
 class OurStatusBoard {
 public:
-    static constexpr std::uint64_t kStaleMs = 1500;  // no walk saw our Link this long: none sent
+    static constexpr std::uint64_t kStaleMs = 1500;  // no walk saw our Link this long (and CoopFresh::kWalkPresents): none sent
     void Set(std::optional<coop::protocol::StatusLook> s) {
         std::lock_guard lock(mutex_);
         status_ = s;
-        at_ms_ = BoardNowMs();
+        at_.Set(BoardNowMs());
     }
     std::optional<coop::protocol::StatusLook> Get() const {
         std::lock_guard lock(mutex_);
-        if (at_ms_ == 0 || BoardNowMs() - at_ms_ > kStaleMs) return std::nullopt;
+        if (at_.Old(BoardNowMs(), kStaleMs)) return std::nullopt;
         return status_;
     }
 
 private:
     mutable std::mutex mutex_;
     std::optional<coop::protocol::StatusLook> status_;
-    std::uint64_t at_ms_ = 0;
+    CoopFresh::Stamp at_;
 };
 inline OurStatusBoard& TheOurStatus() {
     static OurStatusBoard b;

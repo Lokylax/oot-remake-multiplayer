@@ -2,7 +2,7 @@
 # Dot-source it (with longshot-find.ps1, coop-ini.ps1, kit-paths.ps1) and call Invoke-SquadalaV4Start, or the steps one by one (tests).
 #
 # The ONE mechanism (design section 2): Squadala is a version folder of its own, <Squadala home>\longshot-<tag>\ with
-# OUR Longshot.exe (v4.2.0 + hookshot/patches-v4), its own profile (<home>\profile, seeded once from the player's), and
+# OUR Longshot.exe (v4.3.1 + hookshot/patches-v4), its own profile (<home>\profile, seeded once from the player's), and
 # the co-op module in <version>\squadala\ (the bridge loads it there: patch-v4 0027). It builds with
 # LONGSHOT_CACHE = the player's own builder cache, so only our changed files are compiled again (p0: 147 s vs 664 s).
 # Nothing under a Longshot folder is written (section 4.1); the cache is only named to the builder, never touched.
@@ -12,7 +12,7 @@
 # kit carries (longshot4\Longshot.exe, -Longshot4Program) if it has one. From-source is CI's fallback for the full file
 # (N2), never a build on the player's PC.
 
-$script:SquadalaFreeBytes = 4GB   # program 0.16 + game ~1.5 + pack 1.7 GB (p1-longshot4.md:130), said before anything is written
+$script:SquadalaFreeBytes = 4GB   # program 0.30 (v4.3.1) + game ~1.5 + pack 1.7 GB (p1-longshot4.md:130), said before anything is written
 # The puppet pack made beside the build (phase I6): puppet-pack.ps1's Squadala functions (dot-sourced: functions only).
 $script:SquadalaPackScript = Join-Path $PSScriptRoot 'puppet-pack.ps1'
 if (Test-Path -LiteralPath $script:SquadalaPackScript) { . $script:SquadalaPackScript }
@@ -20,13 +20,13 @@ if (Test-Path -LiteralPath $script:SquadalaPackScript) { . $script:SquadalaPackS
 if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'upscalers-v4.ps1')) { . (Join-Path $PSScriptRoot 'upscalers-v4.ps1') }
 
 # The program the kit carries and what it is made from: $null when this kit has no v4 program (the 0.13 start then).
-#   { Exe; MadeFor ('v4.2.0', PIN-v4 tag); Bases (released SHA-256s of the Longshot it is made from, PIN-v4) }
+#   { Exe; MadeFor ('v4.3.1', PIN-v4 tag); Bases (released SHA-256s of the Longshot it is made from, PIN-v4) }
 # The release's list of Squadala's program (longshot-delta.ps1: Read-SquadalaBuilders, Install-SquadalaBuilder).
 $script:SquadalaDeltaScript = Join-Path $PSScriptRoot 'longshot-delta.ps1'
 if (Test-Path -LiteralPath $script:SquadalaDeltaScript) { . $script:SquadalaDeltaScript }
 
 # Where Squadala's program comes from: $null when this kit has none (the 0.13 start then).
-#   { Exe (the kit-carried longshot4\Longshot.exe, or $null); MadeFor ('v4.2.0'); Bases (released SHA-256s of the Longshot
+#   { Exe (the kit-carried longshot4\Longshot.exe, or $null); MadeFor ('v4.3.1'); Bases (released SHA-256s of the Longshot
 #     it is made from); Manifest, List, Zstd (scripts\squadala-builders.json read, its path, the kit's zstd.exe) or $null }
 # A kit with the list takes it first (its tag; its windows-x64 deltas' bases), the carried program then only as fallback.
 function Get-SquadalaProgramSource([string]$Kit) {
@@ -66,10 +66,18 @@ function Read-SquadalaInstallJson([string]$SqHome) { return (Read-LongshotJson (
 # install.json: what was found and made (design section 3). Written whole, beside, then moved over the old one.
 function Write-SquadalaInstallJson([string]$SqHome, [hashtable]$Values) {
     $path = Join-Path $SqHome 'install.json'
+    # (the lost-device mark, kit-paths.ps1 Set-KitV4DevLostSeen, stays: a hidden send may have written it since this record was read)
+    $seen = if (Get-Command Get-KitV4DevLostSeen -ErrorAction SilentlyContinue) { Get-KitV4DevLostSeen $SqHome } else { '' }
+    if ($seen -and [string]::CompareOrdinal([string]$Values.devlost_seen, $seen) -lt 0) { $Values.devlost_seen = $seen }
     $tmp = "$path.new"
     $json = ([pscustomobject]$Values | ConvertTo-Json -Depth 4)
     [System.IO.File]::WriteAllText($tmp, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    # (the hidden window of a game started just before, kit-paths.ps1 Start-KitPlayerReportWatch, may be reading the old one:
+    # tried again for 3 s, then the error as before)
+    for ($i = 0; ; $i++) {
+        try { Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop; break }
+        catch { if ($i -ge 30) { throw }; Start-Sleep -Milliseconds 100 }
+    }
 }
 
 function Get-SquadalaSha256([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -288,7 +296,9 @@ function Get-SquadalaFreedWords([long]$V3, [long]$Old) {
 #   throw with the offline words; nothing old is replaced before the new program is whole and checked.
 #   $Known / -Force as Install-SquadalaProgram: install.json's record of the list and the installed program unchanged ->
 #   nothing read or hashed; -Force (Repair) always compares the installed program's released bytes.
-function Install-SquadalaV4Program($Source, [string]$VersionDir, $Base = $null, $Known = $null, [switch]$Force) {
+#   $BeforeDir: the version folder install.json names (another one after an update to a newer Longshot): Squadala's
+#   program in it is a delta base too, so that update is not the whole file.
+function Install-SquadalaV4Program($Source, [string]$VersionDir, $Base = $null, $Known = $null, [switch]$Force, [string]$BeforeDir = '') {
     $script:SquadalaProgramChanged = $false
     if ($Source.Manifest) {
         $p = $Source.Manifest.platforms.'windows-x64'
@@ -304,9 +314,11 @@ function Install-SquadalaV4Program($Source, [string]$VersionDir, $Base = $null, 
         # (the delta needs the kit's zstd.exe and the player's released program; without them the same file whole)
         $zstd = [string]$Source.Zstd
         $useBase = [bool]($Base -and $Base.Exe -and $Base.Sha256 -and $zstd -and (Test-Path -LiteralPath $zstd -PathType Leaf))
+        $before = @()
+        if ($BeforeDir -and $BeforeDir.TrimEnd('\') -ine $VersionDir.TrimEnd('\')) { $before = @('', '.previous' | ForEach-Object { Join-Path $BeforeDir "$($p.program)$_" }) }
         try {
             $r = Install-SquadalaBuilder -Manifest $Source.Manifest -OutDir $VersionDir -Zstd $zstd -Platform 'windows-x64' `
-                -Base $(if ($useBase) { [string]$Base.Exe } else { '' }) -BaseSha256 $(if ($useBase) { [string]$Base.Sha256 } else { '' }) `
+                -Base $(if ($useBase) { [string]$Base.Exe } else { '' }) -BaseSha256 $(if ($useBase) { [string]$Base.Sha256 } else { '' }) -Before $before `
                 -Say { param($Line) Write-Host "  $Line" }
             $script:SquadalaProgramChanged = $r.Via -ne 'present'
             return [pscustomobject]@{ Sha256 = $want; Via = [string]$r.Via; From = $Source.List }
@@ -1428,6 +1440,10 @@ function Invoke-SquadalaRandoStep([string]$Kit, [string]$SqHome, [string]$Exe, [
         # (run inside Remove-KitRandoSeeds: $Exe, $ProfileDir and $Cache are this function's)
         $remove = { param([string]$Name) Remove-SquadalaModFolder $Exe $ProfileDir $Cache $Name }
         foreach ($l in @(Remove-KitRandoSeeds $SqHome $o.Release $o.Had $mods $remove)) { Write-Host "  $l" }
+    } elseif ($o.Ok -and $o.Had -and $o.ExtraHad -cne $o.Extra) {
+        # (the same OOTRR with other extra enemy files, tools\ootrr\extra-behaviors: the seeds are built with them again)
+        $remove = { param([string]$Name) Remove-SquadalaModFolder $Exe $ProfileDir $Cache $Name }
+        foreach ($l in @(Remove-KitRandoSeeds $SqHome $o.Release $o.Had $mods $remove -Enemies)) { Write-Host "  $l" }
     }
 }
 
@@ -1726,6 +1742,9 @@ function Test-SquadalaRoom([string]$SqHome, [string]$Cache, [bool]$Built = $fals
 # records of the game folder (Get-KitCrashPendingDir and its 'sent' sibling, any version) says the GPU device was lost: its 'reason:' line is
 # 'device lost', or an unclean record says 'log_tail_device_lost: yes'. Only those lines are read (the record is data). A
 # value of the player's own is kept. The Linux kit's problem_report.py devlost_recent is the same rule.
+# fix-devlost-w5700-over-share-r2-0152 (row 2147: a start without the map after four losses, their records gone): such a record
+# also leaves a mark in install.json (devlost_seen, kit-paths.ps1 Set-KitV4DevLostSeen; a sent one too, problem-send.ps1), and
+# the map is on while the mark is under 60 days old; the records of every seat's game folder count (Get-SquadalaSeatGameDirs).
 $script:SquadalaFaultMapRecords = 5
 function Test-SquadalaDevLostRecent([string[]]$GameDirs) {
     $found = @{}
@@ -1741,22 +1760,28 @@ function Test-SquadalaDevLostRecent([string[]]$GameDirs) {
     foreach ($f in $newest) {
         $lines = @()
         try { $lines = @(Get-Content -LiteralPath $f.FullName -TotalCount 200 -ErrorAction Stop) } catch { continue }
-        foreach ($line in $lines) {
-            if ($f.Name -like 'unclean-*') {
-                if ($line -match '^\s*log_tail_device_lost:\s*(\S+)') { if ($Matches[1] -ieq 'yes') { return $true }; break }
-            } elseif ($line -match '^\s*reason:\s*(.*?)\s*$') {
-                if ($Matches[1] -match '^(?i)device[ _]lost$') { return $true }; break
-            }
-        }
+        if (Test-KitDevLostRecordText $f.Name $lines) { return $true }
     }
     $false
 }
 # True when it set RX_VK_FAULT_MAP=1 (this process's environment: the game, and a local session's games, start from it)
-function Set-SquadalaFaultMap([string[]]$GameDirs) {
+function Set-SquadalaFaultMap([string[]]$GameDirs, [string]$SqHome = '') {
+    $lost = Test-SquadalaDevLostRecent $GameDirs
+    if ($lost -and $SqHome) { try { [void](Set-KitV4DevLostSeen $SqHome) } catch { } }
     if ($null -ne [Environment]::GetEnvironmentVariable('RX_VK_FAULT_MAP')) { return $false }
-    if (-not (Test-SquadalaDevLostRecent $GameDirs)) { return $false }
+    if (-not $lost -and -not ($SqHome -and (Test-KitV4DevLostSeen $SqHome))) { return $false }
     $env:RX_VK_FAULT_MAP = '1'
     $true
+}
+
+# The game folders whose records count: $First's (player 1's), then every one beside it (<version>\builds\<name>: local co-op's
+# games 2-4 have their own). Read off the disk, as the Linux kit does: asking the builder costs seconds a profile, at every start.
+function Get-SquadalaSeatGameDirs($Install, $First) {
+    $all = @(if ($First -and $First.GameDir) { $First.GameDir })
+    if ($Install -and $Install.Version) {
+        $all += @(Get-ChildItem -LiteralPath (Join-Path $Install.Version 'builds') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    @($all | Select-Object -Unique)
 }
 
 function Invoke-SquadalaV4Start([string]$Kit, $Source, [switch]$Repair, [switch]$AskLocal, [switch]$Restart, [switch]$ChooseGame) {
@@ -1776,7 +1801,7 @@ function Invoke-SquadalaV4Start([string]$Kit, $Source, [switch]$Repair, [switch]
     if ($v3) { Write-Host "Found your earlier Squadala kit's game ($v3Game): your saves and its game files are used." }
     $asked = ''
     if (-not $installs -and -not $v3 -and -not ($was -and $was.longshot_none)) {
-        $asked = Read-SquadalaLongshotFolder $Source.MadeFor.TrimStart('v')   # (the pin's tag, hookshot/PIN-v4: 4.2.0)
+        $asked = Read-SquadalaLongshotFolder $Source.MadeFor.TrimStart('v')   # (the pin's tag, hookshot/PIN-v4: 4.3.1)
         if ($asked) {
             $r = Get-SquadalaV3GameIn $asked
             if ($r) {
@@ -1829,7 +1854,7 @@ function Invoke-SquadalaV4Start([string]$Kit, $Source, [switch]$Repair, [switch]
     # (the list's install says its own lines: what it downloads and how big)
     if ($Source.Manifest) { Write-Host $head } else { Write-Host $head -NoNewline }
     try {
-        $prog = Install-SquadalaV4Program $Source $versionDir $base $(if ($was -and "$($was.version_dir)" -eq $versionDir) { $was } else { $null }) -Force:$Repair
+        $prog = Install-SquadalaV4Program $Source $versionDir $base $(if ($was -and "$($was.version_dir)" -eq $versionDir) { $was } else { $null }) -Force:$Repair -BeforeDir "$($was.version_dir)"
     } catch {
         if (-not $Source.Manifest) { Write-Host '' }
         Write-Host $_.Exception.Message -ForegroundColor Yellow
@@ -1911,7 +1936,7 @@ function Invoke-SquadalaV4Start([string]$Kit, $Source, [switch]$Repair, [switch]
     if ($retry.Action -eq 'retry') { $record.shader_retry = $retry.Key; Write-SquadalaInstallJson $sq $record }
     $env:OOT_COOP_KIT = $Kit
     # (after a lost GPU device, the renderer's fault-address map for this start: Test-SquadalaDevLostRecent)
-    [void](Set-SquadalaFaultMap @($(if ($l) { $l.GameDir } else { '' })))
+    try { [void](Set-SquadalaFaultMap @(Get-SquadalaSeatGameDirs $v4 $l) $sq) } catch { }   # (never stops the start)
     # (Original game: profile.json in step before the builder reads it for the build and its stamp; kit-paths.ps1)
     $orig = Sync-KitV4OriginalGame $profileDir (Join-Path $versionDir 'squadala')
     if ($orig) { Write-Host $orig }

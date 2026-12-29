@@ -205,11 +205,11 @@ TEST_CASE("shot reflect: only DAMAGE cause reflected on our own shot asks the ow
     CoopSpawn::Sync sync;
     std::vector<proto::Message> send;
     std::vector<CoopSpawn::Copy> copies;
-    // Our Octorok's rock: a shot of ours (our enemy fired it).
-    sync.SetShooters({{"Enemy_Octorok", {0.0f, 1.0f, 2.0f}, CoopEnemyShots::Owner::ours, 0x5000000}});
+    // Our Skull Kid's dart: a shot of ours (our enemy fired it; an Octorok's rock is every game's own Shooter's).
+    sync.SetShooters({{"Enemy_SkullKid", {0.0f, 1.0f, 2.0f}, CoopEnemyShots::Owner::ours, 0x5000000}});
     CoopSpawn::Seen shot;
     shot.address = kShot;
-    shot.name = "Octorok_Bullet";
+    shot.name = "SkullKid_Bullet";
     shot.position = {1.0f, 1.0f, 2.0f};
     shot.vtable = 0xbeef;
     const std::vector<CoopSpawn::Seen> seen{shot};
@@ -236,7 +236,7 @@ TEST_CASE("shot reflect: only DAMAGE cause reflected on our own shot asks the ow
     const auto asks = sync.TakeReflectAsks();
     REQUIRE(asks.size() == 1);
     CHECK(asks[0].address == kShot);
-    CHECK(asks[0].name == "Octorok_Bullet");
+    CHECK(asks[0].name == "SkullKid_Bullet");
     CHECK(asks[0].player == 2);
     CHECK(sync.TakeReflectAsks().empty());
 }
@@ -270,4 +270,35 @@ TEST_CASE("shot reflect: a copy our Link sent back goes to its owner as DAMAGE c
     CHECK(d->id == s.id);
     CHECK(d->amount == 0);
     CHECK(d->cause == static_cast<std::uint8_t>(proto::DamageCause::reflected));
+}
+
+TEST_CASE("shot reflect: design-boss-rally-0151 P-A: a rally ball is neither sent nor deleted by the spawn sync") {
+    // Each game's copy boss makes the owner's shot with its own Shooter (coop_boss_shooter_table.h): no projectile
+    // copy on the owner's path, and the copy's ball (the owner's shot made here) is never deleted.
+    namespace proto = coop::protocol;
+    for (const auto owner : {CoopEnemyShots::Owner::ours, CoopEnemyShots::Owner::theirs}) {
+        CAPTURE(static_cast<int>(owner));
+        CoopSpawn::Sync sync;
+        std::vector<proto::Message> send;
+        std::vector<CoopSpawn::Copy> copies;
+        sync.SetShooters({{"Enemy_DungeonBoss_PhantomGanon", {0.0f, 5.0f, 0.0f}, owner, 0x5000000}});
+        CoopSpawn::Seen ball;
+        ball.address = kShot;
+        ball.name = "DungeonBossPhantomGanon_Bullet_LightBall";
+        ball.position = {1.0f, 5.0f, 0.0f};
+        ball.vtable = 0xbeef;
+        const std::vector<CoopSpawn::Seen> seen{ball};
+        sync.Tick("Boss", 1, 1'000'000, {}, {}, send, copies);
+        bool doomed = false;
+        for (std::uint64_t i = 1; i <= CoopSpawn::Sync::kDoomWalks + 1; ++i) {
+            sync.Tick("Boss", 1, 1'000'000 + i * 33'000, seen, {}, send, copies);
+            for (const auto& d : sync.Doom()) {
+                doomed = doomed || d.address == kShot;
+            }
+        }
+        for (const auto& m : send) {
+            CHECK_FALSE(std::holds_alternative<proto::ObjectSpawn>(m));
+        }
+        CHECK_FALSE(doomed);
+    }
 }

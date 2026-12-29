@@ -36,7 +36,7 @@ export PATH="$tmp/bin:$PATH" HOME=$tmp/home XDG_DATA_HOME=$tmp/xdg KIT_NUP_ROOTS
 # test kits have none of their own, so no start asks the question or writes problem-send.json.
 export OOT_COOP_PROBLEM_ADDRESS_LOOKUP=off
 mkdir -p "$HOME" "$XDG_DATA_HOME"   # start.sh skips the menu entry when the XDG folder has no parent
-unset DISPLAY WAYLAND_DISPLAY
+unset DISPLAY WAYLAND_DISPLAY SQUADALA_LAUNCH_PREFIX
 log=$tmp/calls.log
 export FAKE_LOG=$log
 
@@ -60,6 +60,37 @@ check 'fix-519 coop-kit.txt: written in each v4 squadala home, a moved kit rewri
     [ "$(cat "$2/sq/longshot-4.0.0/squadala/coop-kit.txt")" = "$2/kitB" ] && [ -z "$(kit_v4_squadala_homes "$2/none")" ]' _ "$lib" "$tmp"
 check 'kit_offline: 1 offline, 0 online; behind a proxy (https_proxy, ALL_PROXY) online with no probe' bash -c '. "$1"
     kit_offline 1 && ! kit_offline 0 && ! https_proxy=http://127.0.0.1:9 kit_offline "" && ! ALL_PROXY=socks5://127.0.0.1:9 kit_offline ""' _ "$lib"
+
+# fix-linux-child-env-steam-0152 (row 2098): started from Steam, the helpers get no LD_PRELOAD / Steam runtime folders /
+# PYTHON*; the game (kit_game, kit_game_preload) gets Steam's LD_PRELOAD back; a start outside Steam is unchanged
+mkdir -p "$tmp/envstub"
+printf '#!/bin/sh\necho "pre=${LD_PRELOAD-none} lib=${LD_LIBRARY_PATH-none} pyh=${PYTHONHOME-none}"\n' >"$tmp/envstub/helper"
+chmod +x "$tmp/envstub/helper"
+check 'helper env: started from Steam, a helper sees no LD_PRELOAD, Steam runtime folders or PYTHON*' bash -c '
+    out=$(LD_PRELOAD=/nonexistent/x.so LD_LIBRARY_PATH=/s/.local/share/Steam/ubuntu12_32/steam-runtime/lib:/opt/mine:/v/Steam/steamrt64/lib \
+        PYTHONHOME=/nonexistent bash -c ". \"\$1\"; \"\$2\"" _ "$1" "$2/envstub/helper")
+    [ "$out" = "pre=none lib=/opt/mine pyh=none" ]' _ "$lib" "$tmp"
+check 'helper env: only Steam folders in LD_LIBRARY_PATH: none left for a helper' bash -c '
+    out=$(LD_PRELOAD=/nonexistent/x.so LD_LIBRARY_PATH=/s/.steam/root/lib:/usr/lib/pressure-vessel/x bash -c ". \"\$1\"; \"\$2\"" _ "$1" "$2/envstub/helper")
+    [ "$out" = "pre=none lib=none pyh=none" ]' _ "$lib" "$tmp"
+cat >"$tmp/envstub/game.sh" <<'EOF'
+# lib.sh, then the game three ways: kit_run_game's, local co-op's subshell exec, and a restart's new start sourcing lib.sh again
+. "$1"
+"$2"
+kit_game "$2"
+(kit_game_preload; exec "$2")
+bash -c '. "$1"; kit_game "$2"' _ "$1" "$2"
+EOF
+check 'helper env: the game gets Steam LD_PRELOAD back (kit_game, kit_game_preload), also after a restart sources lib.sh again' bash -c '
+    out=$(LD_PRELOAD=/nonexistent/x.so bash "$2/envstub/game.sh" "$1" "$2/envstub/helper" 2>/dev/null)
+    [ "$out" = "pre=none lib=none pyh=none
+pre=/nonexistent/x.so lib=none pyh=none
+pre=/nonexistent/x.so lib=none pyh=none
+pre=/nonexistent/x.so lib=none pyh=none" ]' _ "$lib" "$tmp"
+check 'helper env: a start outside Steam: LD_LIBRARY_PATH kept, no LD_PRELOAD for the game either' bash -c '
+    out=$(env -u LD_PRELOAD -u KIT_GAME_LD_PRELOAD LD_LIBRARY_PATH=/opt/a:/opt/b bash -c ". \"\$1\"; \"\$2\"; kit_game \"\$2\"" _ "$1" "$2/envstub/helper")
+    [ "$out" = "pre=none lib=/opt/a:/opt/b pyh=none
+pre=none lib=/opt/a:/opt/b pyh=none" ]' _ "$lib" "$tmp"
 
 check 'kit_steam_input_hint: Steam running, not started by Steam: the warning' bash -c '. "$1"
     out=$(env -u SteamGameId -u SteamAppId -u SteamClientLaunch -u SteamOverlayGameId bash -c ". \"\$1\"; kit_steam_input_hint true" _ "$1")
@@ -783,11 +814,13 @@ check 'Character Select tool: a failing tool (exit 1) -> not installed, its last
     bash -c '[ $CODE -eq 0 ] && [ ! -e "$2" ] && grep -q "Character Select was not installed: making its files from your game failed (2287 files could not be made" "$1" && grep -q "refused file by file" "$1"' _ "$tmp/build-t3.txt" "$CS"
 # A tool that hangs (writes nothing, a worker of its own): stopped at the idle limit with its process group, not installed,
 # the reason says it stopped answering, the start goes on.
+# (A worker that is ended but not yet collected, state Z, counts as gone: in a container whose first process collects nobody
+# it stays like that, and kill -0 still finds it.)
 rm -rf "$CS"; cs2_zip
 t0=$SECONDS
 FAKE_TOOL_HANG="$tmp/hang-child.pid" CHARSEL_TOOL_IDLE=3 OOT_COOP_OFFLINE=1 bash "$kit/scripts/build.sh" </dev/null >"$tmp/build-t3h.txt" 2>&1; export CODE=$?
 export TOOK=$((SECONDS - t0))
-check 'Character Select tool: a hanging tool -> stopped at the idle limit with its worker, not installed, the reason says so, the start goes on'     bash -c '[ $CODE -eq 0 ] && [ ! -e "$2" ] && [ $TOOK -lt 120 ] && [ -s "$3" ] && ! kill -0 "$(cat "$3")" 2>/dev/null &&
+check 'Character Select tool: a hanging tool -> stopped at the idle limit with its worker, not installed, the reason says so, the start goes on'     bash -c '[ $CODE -eq 0 ] && [ ! -e "$2" ] && [ $TOOK -lt 120 ] && [ -s "$3" ] && { ! kill -0 "$(cat "$3")" 2>/dev/null || grep -q "^State:[[:space:]]*Z" "/proc/$(cat "$3")/status" 2>/dev/null; } &&
         grep -q "Character Select was not installed: making its files from your game was stopped (it wrote nothing for 3 s): its tool stopped answering" "$1"' _ "$tmp/build-t3h.txt" "$CS" "$tmp/hang-child.pid"
 [ -s "$tmp/hang-child.pid" ] && kill "$(cat "$tmp/hang-child.pid")" 2>/dev/null || true
 # The RomFS there from the start (every start after the first): made while the mod goes in, full part with a yes (no --exclude).
@@ -1115,6 +1148,23 @@ if [[ $(uname -s) == Linux ]]; then
         eval "$(sed -n "/^kit_menu_entry() {/,/^}/p" "$1/scripts/start.sh")"; say() { :; }
         KIT_TOP=$2 kit_menu_entry /none && grep -qx "Name=Squadala" "$3" && grep -q "^Categories=Game;" "$3" && grep -qF "Exec=bash \"$2/start-squadala.sh\"" "$3"' \
         _ "$kit" "$kit" "$XDG_DATA_HOME/applications/oot-coop.desktop"
+    # SQUADALA_LAUNCH_PREFIX (flake.nix): all entries start through it, an entry without it is written again (once), and
+    # a start without it leaves the entry alone; without it from the first start: the lines as ever.
+    check 'start: kit_menu_entry with SQUADALA_LAUNCH_PREFIX (the Nix flake), and without' bash -c '
+        eval "$(sed -n "/^kit_menu_entry() {/,/^}/p" "$1/scripts/start.sh")"; say() { :; }
+        top=$2/top; export XDG_DATA_HOME=$2/share; a=$2/share/applications; mkdir -p "$top" "$2/share"
+        KIT_TOP=$top; : >"$top/start-squadala-local-coop.sh"
+        one="bash \"$top/start-squadala.sh\""; two="sh \"$top/start-squadala-local-coop.sh\""
+        entries() { grep -qxF "Exec=$1$one" "$a/oot-coop.desktop" && grep -qxF "Exec=$1$two" "$a/oot-coop-local.desktop" &&
+            grep -qxF "Exec=$1$one --report" "$a/oot-coop-report.desktop" && grep -qxF "Exec=$1$one --logs-window" "$a/oot-coop-report.desktop"; }
+        old() { touch -d 2000-01-01 "$a"/*.desktop; }
+        kept() { [ "$(stat -c %Y "$a"/*.desktop | sort -u)" = "$(date -d 2000-01-01 +%s)" ]; }
+        p="nix run \"github:x/y#squadala-env\" --"
+        kit_menu_entry /none; entries "" || exit 1
+        old; kit_menu_entry /none; kept || exit 2
+        SQUADALA_LAUNCH_PREFIX=$p kit_menu_entry /none; entries "$p " || exit 3
+        old; SQUADALA_LAUNCH_PREFIX=$p kit_menu_entry /none; kept || exit 4
+        kit_menu_entry /none; kept || exit 5' _ "$kit" "$tmp/prefix"
     check 'start: a desktop entry for this kit runs start-squadala.sh; another one is left alone' bash -c \
         'grep -qF "$2/start-squadala.sh" "$1/coop.desktop" && grep -qF "/elsewhere/start-oot-coop.sh" "$1/other.desktop"' _ "$HOME/Desktop" "$kit"
     check 'start: the Steam entry runs start-squadala.sh, its other bytes and another entry as they were' bash -c \
@@ -1214,6 +1264,11 @@ export OOT_COOP_UPDATE_API=$tmp/rel/releases.json
 check 'revert: the start check is quiet about beta3, the version left' [ -z "$(bash "$kit/scripts/update.sh" --status)" ]
 bash "$kit/scripts/update.sh" --launch </dev/null >"$tmp/launch2.txt" 2>&1
 check 'revert: auto_update = yes with no terminal stays (exit 0, still beta2)' bash -c '[ $2 -eq 0 ] && grep -q beta2 "$1/VERSION.txt" && grep -q Staying "$3"' _ "$kit" $? "$tmp/launch2.txt"
+# (auto_update = ask, no terminal: nobody was asked, so a player who went back stays: rca-old-version-installs-0152)
+sed -i 's/^auto_update = yes$/auto_update = ask/' "$D/coop-options.ini"
+bash "$kit/scripts/update.sh" --launch </dev/null >"$tmp/launch3.txt" 2>&1
+check 'revert: auto_update = ask with no terminal stays too (exit 0, still beta2)' bash -c '[ $2 -eq 0 ] && grep -q beta2 "$1/VERSION.txt" && grep -q Staying "$3"' _ "$kit" $? "$tmp/launch3.txt"
+sed -i 's/^auto_update = ask$/auto_update = yes/' "$D/coop-options.ini"
 bash "$kit/scripts/update.sh" --yes </dev/null >"$tmp/forward.txt" 2>&1
 check 'revert: update.sh goes forward to beta3 and forgets the stay' bash -c 'grep -q beta3 "$1/VERSION.txt" && [ ! -e "$1/stay-on-version.txt" ] && [ "$(cat "$1/data/longshot/hookshot_coop.so")" = "module v12" ]' _ "$kit"
 check 'revert: the last 2 versions are kept' [ "$(ls -1 "$kit/previous" | wc -l)" -eq 2 ]
@@ -1382,7 +1437,9 @@ fi
 rm -f "$D/game/longshot_log.txt" "$D"/game/longshot_log.[1-4].txt "$D/logs/game-output.log" "$kit"/coop-logs-*.zip
 
 # --- The real make_kit_linux.sh: its MANIFEST.txt lists only files that are in the kit (Linux only: ELF stand-ins) ---
-if [[ $(uname -s) == Linux ]]; then
+# (KIT_TEST_NO_MAKE_KIT=1 leaves them out: making a kit needs a compiler, git and a common Linux's files, which the Nix
+# environment that only starts a kit does not have; .github/workflows/nix-flake.yml)
+if [[ $(uname -s) == Linux && -z ${KIT_TEST_NO_MAKE_KIT-} ]]; then
     mk=$tmp/mk
     mkdir -p "$mk/build/_deps/enet-src" "$mk/build/_deps/fmt-src" "$mk/build/_deps/speexdsp-src"
     echo MIT >"$mk/build/_deps/enet-src/LICENSE"
@@ -1476,7 +1533,7 @@ if [[ $(uname -s) == Linux ]]; then
         fi
     done
 else
-    echo "skip make_kit_linux.sh cases (not Linux)"
+    echo "skip make_kit_linux.sh cases (not Linux, or KIT_TEST_NO_MAKE_KIT)"
 fi
 
 # --- The scripts parse ---------------------------------------------------------------------

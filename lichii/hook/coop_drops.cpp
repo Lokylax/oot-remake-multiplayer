@@ -128,7 +128,26 @@ void Sync::Receive(const proto::Message& message) {
     }
 }
 
-void Sync::Reset() {
+void Sync::Reset(bool keep_unloaded) {
+    // The next session's server clock starts at 0 again (as CoopBossScenes::Director::Reset).
+    last_now_ = 0;
+    rolls_.clear();  // stamped with the old clock
+    ForgetScene(keep_unloaded);
+}
+
+void Sync::ForgetScene(bool keep_unloaded) {
+    if (!keep_unloaded) {
+        ForgetUnloaded();
+    } else if (!scene_.empty()) {
+        unloaded_scene_ = scene_;
+        // The ones still lying here too: one that unloads while the line is down is that drop when it is listed again.
+        // (Not a copy the director still holds: it goes with the session.)
+        for (const auto& [id, d] : drops_) {
+            if (d.address != 0 && d.key == 0 && unloaded_.size() < kMaxUnloaded) {
+                unloaded_[d.address] = {id, d.name, d.position};
+            }
+        }
+    }
     scene_.clear();
     first_walk_ = true;
     old_.clear();
@@ -138,7 +157,6 @@ void Sync::Reset() {
     deleting_.clear();
     ghosts_.clear();
     gone_unknown_.clear();
-    unloaded_.clear();
     waiting_.clear();
     tell_at_ = 0;
     outbox_.clear();
@@ -149,6 +167,11 @@ void Sync::Reset() {
     placed_deleting_.clear();
     std::lock_guard lock(inbox_mutex_);
     inbox_.clear();
+}
+
+void Sync::ForgetUnloaded() {
+    unloaded_.clear();
+    unloaded_scene_.clear();
 }
 
 std::size_t Sync::Live() const {
@@ -446,11 +469,14 @@ void Sync::Learn(const proto::DropSpawn& spawn, std::uint64_t now_us,
         }
     };
     Sort(x, now_us, removes);  // (row 168: an unsourced roll of another kind, one of the two a supply kind)
+    // fix-drops-own-number-rejoin-0153: a drop we made, told by a game that kept it while we were away.
+    const bool returned = x.id.maker == self_;
     if (!IsSupply(x.name)) {
         // Our own sourced roll for the same source (two kills inside one round trip) goes: the server relayed theirs
-        // first.
+        // first. (Never for one of ours come back: a thing can leave several, all of its one roller.)
         for (auto& [id, other] : drops_) {
-            if (id != x.id && other.state == State::live && other.source == x.source && other.id.maker == self_) {
+            if (!returned && id != x.id && other.state == State::live && other.source == x.source &&
+                other.id.maker == self_) {
                 Lose(other, &x, State::lost, now_us, removes);
                 Note(Tag(other.id) + " " + other.name + ": the roller's drop for its source came first: ours goes");
             }
@@ -460,7 +486,8 @@ void Sync::Learn(const proto::DropSpawn& spawn, std::uint64_t now_us,
     }
     // A supply roll is its player's own (its stock): never made here. Our own roll for the same source of the same
     // kind, waiting, is that drop (one actor, its pickup shared); another kind stays ours alone.
-    x.personal = true;
+    // (One we rolled ourselves is our own player's: made here again.)
+    x.personal = !returned;
     const auto w = std::find_if(waiting_.begin(), waiting_.end(), [&](const Waiting& v) {
         return v.source == *x.source && v.name == x.name;
     });
@@ -580,7 +607,7 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
     now_us = std::max(now_us, last_now_);
     last_now_ = now_us;
     if (scene != scene_) {
-        Reset();
+        ForgetScene(scene == unloaded_scene_);  // back in a session in the scene we never left: still unloaded here
         scene_ = scene;
         tokens_ = kSendsPerSecond;
         tokens_at_ = now_us;
@@ -751,6 +778,18 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
             std::any_of(waiting_.begin(), waiting_.end(), [&](const Waiting& w) { return w.address == s.address; })) {
             continue;
         }
+        // A pickup made for our own player alone. One not known by its actor yet is looked at again next walk.
+        const auto local = std::find_if(local_pickups_.begin(), local_pickups_.end(), [&](const LocalPickup& p) {
+            return p.name == s.name && (p.address != 0 ? p.address == s.address
+                                                       : Distance(p.position, s.position) < kLocalPickupM);
+        });
+        if (local != local_pickups_.end()) {
+            if (local->address != 0) {
+                own_.insert(s.address);
+                Note("own " + s.name + " kept: made for our player alone");
+            }
+            continue;
+        }
         // A drop of ours that was unloaded here and is listed again: the same drop, not a new roll.
         if (const auto u = unloaded_.find(s.address); u != unloaded_.end()) {
             const Unloaded was = u->second;
@@ -764,7 +803,9 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                     continue;
                 }
                 unloaded_.erase(u);
-                if (it->second.state == State::away) {
+                // (drops-own-unloaded-0153: live with no actor: forgotten here, then told again by a game that shows it)
+                if (it->second.state == State::away ||
+                    (it->second.state == State::live && it->second.address == 0 && it->second.key == 0)) {
                     Drop& d = it->second;
                     d.state = State::live;
                     d.done_us = 0;
@@ -921,6 +962,7 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                        Distance(s.position, d.position) < kMatchM;
             });
             if (lying != seen.end()) {
+                unloaded_.erase(lying->address);  // it is back
                 Bind(d, lying->address);
                 d.position = lying->position;
                 old_.erase(lying->address);
@@ -928,7 +970,15 @@ void Sync::Tick(const std::string& scene, std::uint8_t self, std::uint64_t now_u
                 continue;
             }
             // Row 583: not asked while our Link is not in the world (a load): asked once it is.
-            if (now_us < d.got_us + d.wait_us || d.id.maker == self || !player) {
+            // fix-drops-own-number-rejoin-0153: one with our own number too: we made it, left and came back, and
+            // another game still shows it (Learn). One of ours never told so has its actor from the start.
+            if (now_us < d.got_us + d.wait_us || !player) {
+                continue;
+            }
+            // drops-own-unloaded-0153: its actor is only unloaded here and comes back (#40): no second one, unless
+            // our Link is near and it is not there.
+            if (Distance(*player, d.position) >= kNearM &&
+                std::any_of(unloaded_.begin(), unloaded_.end(), [&](const auto& u) { return u.second.id == id; })) {
                 continue;
             }
             d.key = next_key_++;
@@ -1099,6 +1149,19 @@ bool On() {
     return on;
 }
 
+std::mutex& LocalPickupsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+std::vector<LocalPickup>& LocalPickupsHeld() {
+    static std::vector<LocalPickup> held;
+    return held;
+}
+std::vector<LocalPickup> LocalPickups() {
+    std::lock_guard lock(LocalPickupsMutex());
+    return LocalPickupsHeld();
+}
+
 Remover& TheRemover() {
     static Remover remover;
     return remover;
@@ -1117,11 +1180,14 @@ public:
                const std::optional<std::string>& scene, u64 now_us) {
         if (session == nullptr || !scene || scene->empty() || now_us == 0 || !Ready(system)) {
             if (active_) {
-                sync_.Reset();
+                sync_.Reset(session == nullptr);  // the line only: the scene and its actors are still there
                 picked_.clear();
                 CoopSpawn::TheDirector().SetDrops(0, {});
                 TheRemover().Want(0, {});
                 active_ = false;
+            }
+            if (!scene || scene->empty()) {
+                sync_.ForgetUnloaded();  // a load: the scene's actors are gone
             }
             return;
         }
@@ -1164,6 +1230,7 @@ public:
         std::vector<coop::protocol::Message> send;
         std::vector<Create> creates;
         std::vector<Remove> removes;
+        sync_.SetLocalPickups(LocalPickups());
         sync_.AddRolls(TheMakers().TakeRolls(SteadyMs()));  // design-drop-owner-roll-0142 P1: our rolls' sources
         sync_.Tick(*scene, self, now_us, seen, player, made, send, creates, removes);
         if (sync_.Sourced() != sourced_logged_) {
@@ -1440,6 +1507,11 @@ void Frame(Core::System& system, coop::host::Session* session,
     }();
     (void)registered;
     TheGlue().Frame(system, session, scene, server_now_us);
+}
+
+void SetLocalPickups(std::vector<LocalPickup> pickups) {
+    std::lock_guard lock(LocalPickupsMutex());
+    LocalPickupsHeld() = std::move(pickups);
 }
 
 std::vector<Sync::Picked> TakePicked() {

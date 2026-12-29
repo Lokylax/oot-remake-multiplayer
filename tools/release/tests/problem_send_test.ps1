@@ -10,6 +10,7 @@ $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'kit\scripts'
 . (Join-Path $scripts 'kit-paths.ps1')   # (Get-KitCrashPendingDir; problem-send.ps1 loads it itself when run)
 . (Join-Path $scripts 'problem-report.ps1')
 . (Join-Path $scripts 'problem-send.ps1')
+$script:ProblemCardReader = { [pscustomobject]@{ Name = 'NVIDIA Test 9000'; DriverVersion = '32.0.15.6094' }; [pscustomobject]@{ Name = 'Test Radeon'; DriverVersion = '' } }   # (never this PC's own)
 $script:ProblemEventReader = { param([hashtable]$Filter) @() }   # (this PC's own System log is never read here: the gap test's stand-ins)
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
@@ -41,6 +42,9 @@ $kit = Join-Path $tmp 'kit'
 $game = Join-Path $tmp 'game'
 New-Item -ItemType Directory -Path (Join-Path $kit 'logs'), (Join-Path $kit 'scripts'), (Join-Path $game 'bug-reports\pending') -Force | Out-Null
 $env:OOT_COOP_PROBLEM_SEND_URL = ''
+# (a sent record of a lost device writes its mark in the Squadala home: a test's own, never this PC's)
+$hadSqHome = $env:SQUADALA_HOME
+$env:SQUADALA_HOME = Join-Path $tmp 'sq-home'
 function New-Log([string]$Name, [string]$RunId, [string[]]$Lines) {
     $path = Join-Path $game $Name
     [System.IO.File]::WriteAllText($path, ((@("[hos host] run_id: $RunId") + $Lines) -join "`r`n"), (New-Object System.Text.UTF8Encoding $false))
@@ -454,6 +458,20 @@ Check ($lj -match 'device lost: memory: late recordings 3 \(last at recording 70
 Remove-Item -LiteralPath $lateRec, $lateLog -Force
 # build-devlost-fault-map-0144 (patches-v4 0086): the renderer's fault map start line is among the GPU lines (its first)
 Check ($script:DevLostGpuFirst -contains 'vk: fault map:') 'fault map: its start line among the device-lost GPU lines'
+# fix-devlost-dlss-evaluate-0152 (row 2553): the last line of each DLSS kind is among them, and the GPU's own name line beside them
+$dssLog = Join-Path $pend 'dlss_log.txt'
+$dssRec = Join-Path $pend 'crash-20261226T001057Z.txt'
+[System.IO.File]::WriteAllText($dssRec, "when: 2026-12-26T00:10:54Z`r`nreason: device lost`r`nrun_id: 77777777777777777777777777777777`r`n")
+[System.IO.File]::WriteAllText($dssLog, ((@('[hos host] run_id: 77777777777777777777777777777777', '[hos host] vk: device 0: NVIDIA Test 9000, driver 0x1',
+    '[hos host] vk: async DLSS: on, a compute queue for it (RX_VK_ASYNC_DLSS=0: off)', '[hos host] vk: NVIDIA DLSS: feature 1 made (first): 1280x720',
+    '[hos host] vk: NVIDIA DLSS: feature 2 made (size): 1707x960', '[hos host] vk: DLSS Frame Gen (NGX): inputs 1707x960',
+    '[hos host] vk: async DLSS: DLSS on the graphics queue now: frame generation') + @(1..79 | ForEach-Object { "[hos host] vk: GPU line $_" }) +
+    '[hos host] vk: device lost: 2 checkpoints (9000 markers set)') -join "`r`n"))
+$dj = @((Get-ProblemDevLostLines $dssRec @($dssLog)).Gpu) -join "`n"
+Check ($dj -match 'graphics queue now: frame generation' -and $dj -match 'feature 2 made' -and $dj -match 'Frame Gen \(NGX\): inputs' -and $dj -match 'NVIDIA Test 9000' -and
+       $dj -notmatch 'a compute queue for it' -and $dj -notmatch 'feature 1 made') 'dlss: the last line of each DLSS kind among the device-lost GPU lines'
+Check ($script:DevLostGpuFirst.Count + $script:DevLostGpuLast.Count + 3 -le $script:DevLostGpuMax) 'dlss: every named line fits beside the GPU name lines'
+Remove-Item -LiteralPath $dssRec, $dssLog -Force
 $script:ProblemEventReader = { param([hashtable]$Filter) throw 'no such source' }
 Check (@((Get-ProblemDevLostLines (Join-Path $pend 'crash-20261212T100100Z.txt') @($gapLog)).Events).Count -eq 0) 'gap: no events readable: none, no error'
 $script:ProblemEventReader = { param([hashtable]$Filter) if ($Filter.Id -eq 4101) { [pscustomobject]@{ TimeCreated = [datetime]::new(2026, 12, 12, 9, 59, 0, [DateTimeKind]::Utc).ToLocalTime(); Id = 4101; ProviderName = 'Display' } } }
@@ -463,6 +481,98 @@ $g1 = "$(@($gf.Keys | Where-Object { $_ -like 'crash-record-*' } | ForEach-Objec
 Check ($g1 -match 'Windows display events \(4101, nvlddmkm\) in the 10 minutes before it: 1' -and $g1 -match '20261212T095900Z event 4101 Display') 'gap: the events go in the crash record'
 Check ($gZip -and (Test-ProblemSendZip $gZip 'Testuser' 'TESTPC-01') -eq '') 'gap: its zip passes the gate'
 $script:ProblemEventReader = { param([hashtable]$Filter) @() }
+
+# fix-devlost-no-log-context-0152 (rows 2169 2172): a run whose id is thousands of lines into a shared run log (Restart now) is
+# found, with its own lines only; no log of the run: the events, the cards and a line saying so, never another run's tail
+$ra = 'a1' * 16; $rb = 'b2' * 16; $rc = 'c3' * 16
+$shLines = @('[hos host] vulkan: GPU: First Run Card, driver 1') + @(1..500 | ForEach-Object { "[hos host] first run $_" }) +
+    @('[hos host] error: VK_ERROR_DEVICE_LOST first', "[hos host] run_id: $rb", '[hos host] vulkan: GPU: Second Run Card, driver 2') +
+    @(1..5 | ForEach-Object { "[hos host] second run $_" }) + @("[hos host] coop: the last crash was run_id: $rc", '[hos host] error: VK_ERROR_DEVICE_LOST second', "[hos host] run_id: $('d4' * 16)", '[hos host] third run', '[hos host] error: VK_ERROR_DEVICE_LOST third')
+$shLog = New-Log 'squadala-run.log' $ra $shLines
+$shRec = Join-Path $pend 'crash-20261212T120000Z.txt'
+[System.IO.File]::WriteAllText($shRec, "when: 2026-12-12T12:00:00Z`r`nreason: device lost`r`nrun_id: $rb`r`nlog: longshot_log.txt`r`n")
+$sh = Get-ProblemDevLostLines $shRec @($shLog)
+Check (@($sh.Tail).Count -eq 9 -and $sh.Tail[-1] -match 'LOST second' -and "$($sh.Tail)" -notmatch 'first run|third' -and "$($sh.Gpu)" -match 'Second Run Card' -and "$($sh.Gpu)" -notmatch 'First Run Card') 'no log: a run started again in the same log is found, its own lines only'
+$r1 = Get-ProblemCrashedRun $ra '' @($shLog)
+Check (@($r1.Lines).Count -ge 503 -and $r1.Lines[0] -match $ra -and "$($r1.Lines)" -notmatch 'second run') 'no log: the first run ends where the next one starts'
+$other = New-Log 'longshot_log.txt' $ra @('[hos host] other run line', '[hos host] error: VK_ERROR_DEVICE_LOST other')
+Check ($null -eq (Get-ProblemCrashedRun $rc 'longshot_log.txt' @($shLog, $other))) 'no log: another run with the named file is not taken (nor a line that quotes the id)'
+Check ($null -eq (Get-ProblemCrashedRun '' 'longshot_log.txt' @($other))) 'no log: a record without an id does not take a log that has one'
+Remove-Item -LiteralPath $shRec
+[System.IO.File]::WriteAllText((Join-Path $pend 'crash-20261212T121000Z.txt'), "when: 2026-12-12T10:00:00Z`r`nreason: device lost`r`nrun_id: $rc`r`nlog: longshot_log.txt`r`n")
+$script:ProblemEventReader = { param([hashtable]$Filter) if ($Filter.Id -eq 4101) { [pscustomobject]@{ TimeCreated = [datetime]::new(2026, 12, 12, 9, 59, 0, [DateTimeKind]::Utc).ToLocalTime(); Id = 4101; ProviderName = 'Display' } } }
+$nZip = Add-ProblemSendReport $kit 'kit: x' @($other) @($game) 'Testuser' 'TESTPC-01'
+$script:ProblemEventReader = { param([hashtable]$Filter) @() }
+$nf = if ($nZip) { Read-ZipText $nZip } else { @{} }
+$n1 = "$(@($nf.Keys | Where-Object { $_ -like 'crash-record-*' } | ForEach-Object { $nf[$_] }) -join "`n")"
+Check ($n1 -match "crashed run's log was not found \(looked in 1 log file\(s\)\)" -and $n1 -match '20261212T095900Z event 4101 Display' -and $n1 -notmatch 'other run line|LOST other') 'no log: the record says so, the display events still go, no other run lines'
+Check ($n1 -match "graphics cards: 2" -and $n1 -match 'NVIDIA Test 9000, driver 32\.0\.15 build 6094' -and $n1 -match 'Test Radeon, driver not known') 'no log: the cards and drivers still go'
+Check ($nZip -and (Test-ProblemSendZip $nZip 'Testuser' 'TESTPC-01') -eq '') 'no log: its zip passes the gate'
+& {   # -All: the running game's log and Longshot 4's own rotated logs, which the reports leave out
+    function Get-KitLogGameExes { @() }
+    function Get-KitV4Install { 'v4' }
+    function Get-KitV4Layouts { 'lay' }
+    function Get-KitV4LogFiles { [pscustomobject]@{ File = (Get-Item -LiteralPath $shLog); Sub = 'run' }; [pscustomobject]@{ File = (Get-Item -LiteralPath $other); Sub = 'game' } }
+    $few = @(Get-ProblemLogs $kit -Running $true); $all = @(Get-ProblemLogs $kit -All -Running $true)
+    Check ($few -notcontains $shLog -and $few -notcontains $other -and $all -contains $shLog -and $all -contains $other) 'no log: a crashed run is looked for in the running game''s and the game folder''s logs too'
+}
+# review-fix-devlost-no-log-context-0152: a name with an accent, joined long before the tail, is masked in it (the log is UTF-8)
+$zoe = 'Zo' + [char]0xE9 + 'Link'
+$rz = 'e5' * 16
+$zLog = New-Log 'squadala-run.log' $rz (@("[hos Main] coop: player 2 joined: $zoe") + @(1..80 | ForEach-Object { "[hos Main] line $_" }) + @("[hos Main] coop: waiting for $zoe now", '[hos host] error: VK_ERROR_DEVICE_LOST'))
+[System.IO.File]::WriteAllText((Join-Path $pend 'crash-20261212T122000Z.txt'), "when: 2026-12-12T12:20:00Z`r`nreason: device lost`r`nrun_id: $rz`r`nlog: longshot_log.txt`r`n")
+$zZip = Add-ProblemSendReport $kit 'kit: x' @($zLog) @($game) 'Testuser' 'TESTPC-01'
+$zf = if ($zZip) { Read-ZipText $zZip } else { @{} }
+$z1 = "$(@($zf.Keys | Where-Object { $_ -like 'crash-record-*' } | ForEach-Object { $zf[$_] }) -join "`n")"
+Check ($z1 -match 'coop: waiting for <name> now' -and $z1 -notmatch 'Link now') 'no log: a player name with an accent is masked in the run''s lines'
+$long = New-Log 'longshot_log.7.txt' $rz (@('[hos host] vulkan: GPU: Long Card') + @(1..300 | ForEach-Object { "[hos Main] line $_" }) + @('[hos host] error: VK_ERROR_DEVICE_LOST'))
+$h0, $t0max = $script:ProblemRunHead, $script:ProblemRunTail
+$script:ProblemRunHead = 10; $script:ProblemRunTail = 100
+$lr = Get-ProblemCrashedRun $rz '' @((Join-Path $game 'gone.txt'), $long)
+$script:ProblemRunHead, $script:ProblemRunTail = $h0, $t0max
+Check (@($lr.Lines).Count -eq 110 -and $lr.Lines[1] -match 'Long Card' -and $lr.Lines[-1] -match 'DEVICE_LOST') 'no log: of a huge run only its first and last lines are kept, a log that is gone is passed over'
+Remove-Item -LiteralPath $shLog, $other, $long -ErrorAction SilentlyContinue
+# fix-devlost-w5700-over-share-r2-0152 (row 2147): a sent record of a lost device leaves the mark the next start's fault map reads
+# (kit-paths.ps1 Test-KitV4DevLostSeen), whether or not the record is still there; another crash leaves none
+Check (-not (Test-Path -LiteralPath $env:SQUADALA_HOME)) 'mark: no Squadala home so far: the sends above made none'
+New-Item -ItemType Directory -Path $env:SQUADALA_HOME -Force | Out-Null
+$sqJson = Join-Path $env:SQUADALA_HOME 'install.json'
+$kitM = Join-Path $tmp 'kitM'
+New-Item -ItemType Directory -Path (Get-ProblemSendDir $kitM) -Force | Out-Null
+[void](Set-ProblemSendChoice $kitM $true)
+$sentM = { param($z, $u, $i, $id) @{ Result = 'sent'; Why = '' } }
+$n = 0
+foreach ($m in @(@('crash-20261220T100000Z.txt', 'reason: exception', $false), @('unclean-20261220T100000Z.txt', "reason: device lost`r`nlog_tail_device_lost: no", $false),
+                 @('crash-20261220T110000Z.txt', 'reason: device lost', $true), @('unclean-20261220T110000Z.txt', 'log_tail_device_lost: yes', $true))) {
+    $n++
+    [System.IO.File]::WriteAllText($sqJson, '{ "v": 1 }')
+    New-TestZip (Join-Path (Get-ProblemSendDir $kitM) "20261220-10000$n-$([guid]::NewGuid().ToString('N')).zip") @{ 'problem-report.txt' = "x`r`n"; 'crash-record-1.txt' = "$($m[0])`r`n$($m[1])`r`n" }
+    $r = @(Send-ProblemQueue $kitM 'https://reports.example.org/v1/problem-report' $sentM)
+    Check ($r.Count -eq 1 -and $r[0].Result -eq 'sent' -and (Test-KitV4DevLostSeen $env:SQUADALA_HOME) -eq $m[2] -and (Get-Content $sqJson -Raw | ConvertFrom-Json).v -eq 1) "mark: $($m[0]): $(if ($m[2]) { 'marked' } else { 'none' }) on send ($($r[0].Result) $($r[0].Why))"
+}
+# (patches-v4 0094 and the cap: a log with every line of both lists, among other GPU lines, keeps every one)
+$evLog = New-Log 'longshot_log.7.txt' '77777777777777777777777777777777' (@($script:DevLostGpuFirst | ForEach-Object { "[hos Presentation Thread] $_ x" }) +
+    @(1..30 | ForEach-Object { "[hos host] the driver says $_" }) + @('[hos Presentation Thread] error: VK_ERROR_DEVICE_LOST (VkResult -4)') +
+    @($script:DevLostGpuLast | ForEach-Object { "[hos Presentation Thread] $_ the last" }) + @('[hos Presentation Thread] vk: device lost: 2 checkpoints (9000 markers set)'))
+$evRec = Join-Path $pend 'crash-20261212T120100Z.txt'
+[System.IO.File]::WriteAllText($evRec, "when: 2026-12-12T12:00:00Z`r`nreason: device lost`r`nrun_id: 77777777777777777777777777777777`r`n")
+$evGpu = @((Get-ProblemDevLostLines $evRec @($evLog)).Gpu)
+$evMiss = @(@($script:DevLostGpuFirst) + @($script:DevLostGpuLast) | Where-Object { $p = $_; -not @($evGpu | Where-Object { $_.Contains($p) }).Count })
+Check ($evMiss.Count -eq 0 -and $evGpu.Count -le $script:DevLostGpuMax) "evidence: every device-lost line is kept (missing: $($evMiss -join ', '))"
+Check (@('vk: device lost: heaps:', 'vk: device lost: give-backs:', 'vk: device lost: sparse:' | Where-Object { $script:DevLostGpuLast -notcontains $_ }).Count -eq 0) 'evidence: the heaps, give-backs and sparse lines are among them'
+# (fix-devlost-w5700-record-r3-0153, row 2262: the mesh fallback's refused growth, with a later 'vk: fallback:' line, and its last cuts)
+$mfLog = New-Log 'longshot_log.41.txt' '77777777777777777777777777777777' (@('[hos host] vulkan: GPU: Test 5700',
+    '[hos GameMain] vk: fallback: the mesh records area grows from 32 MB to 64 MB for a recording thread',
+    '[hos GameMain] vk: mesh fallback cuts so far (600 frames): 1 mesh workgroups',
+    '[hos GameMain] vk: mesh fallback cuts so far (1200 frames): 2 mesh workgroups',
+    # (the renderer's own words: they name the cuts line, which must not take its place)
+    '[hos GameMain] vk: fallback: the mesh records area stays 64 MB, not 128 MB: 3197 MB of the GPU''s memory in use, 2877 MB allowed; what does not fit is cut, and counted (vk: mesh fallback cuts); asked again in 600 frames',
+    '[hos GameMain] vk: fallback: 0000000000000001''s descriptors built again after a dispatch') + @(1..70 | ForEach-Object { "[hos host] line $_" }) +
+    @('[hos Presentation Thread] error: VK_ERROR_DEVICE_LOST (VkResult -4)'))
+$mfGpu = (Get-ProblemDevLostLines $evRec @($mfLog)).Gpu -join "`n"
+Check ($mfGpu -match 'area stays 64 MB' -and $mfGpu -match 'built again' -and $mfGpu -match '1200 frames' -and $mfGpu -notmatch 'area grows|\(600 frames' -and $mfGpu -match 'Test 5700') "evidence: the mesh fallback's last records area, other and cuts lines ($mfGpu)"
+Remove-Item -LiteralPath $mfLog -Force
+Remove-Item -LiteralPath $evRec, $evLog -Force
 
 # tooling-devlost-send-0141: an unclean-*.txt record with 'log_tail_device_lost: yes' is sent like a crash record (once); any other is not
 [System.IO.File]::WriteAllText((Join-Path $pend 'unclean-20261122T120000Z.txt'), "reason: ended without a clean exit`r`nrun_id: 66666666666666666666666666666666`r`nlog_tail_device_lost: yes`r`n")
@@ -511,7 +621,25 @@ Check ($nj -notmatch 'Saria' -and $nj -match '<name> fell') 'the note: a player'
 Check ($nj -notmatch '192\.168' -and $nj -match '<lan-1>') 'the note: an IP address masked'
 Check ($nj -notmatch 'Testuser' -and $nj -notmatch 'TESTPC' -and $nj -match '<user>' -and $nj -match '<pc>') 'the note: user and PC names masked'
 Check ($nj -notmatch 'ABCDE' -and $nj -match '\(removed\)') 'the note: an invite code masked'
-Check ($nj -notmatch 'duckdns' -and $nj -match '\(a part with an address was left out\) The end') 'the note: a part with a host name left out, the rest kept'
+Check ($nj -notmatch 'duckdns' -and $nj -match 'My server is <address>! The end') 'the note: a host name masked, the words beside it kept'
+# (the same words and answers as test_problem_report_py.py test_address_words)
+foreach ($c in @(
+        @('TEST text a.b@example.com and the door shut', 'TEST text <address> and the door shut'),
+        @('Mail me: me@home, or see (www.example.org/x?y=1).', 'Mail me: <address>, or see <address>).'),
+        @('Join myhost:27510 then 203.0.113.9:27510 failed', 'Join <address> then <public-1>:27510 failed'),
+        @(([string][char]0x95E8 + 'example.com' + [char]0x5F00), ([string][char]0x95E8 + '<address>' + [char]0x5F00)),
+        @(('Sur b' + [char]0xFC + 'cher.example.com la porte'), 'Sur <address> la porte'),
+        @('See https://myhost.example.org/x?y=1 or http://nas/x now', 'See <address> or <address> now'),
+        @('At my_host.example.org, a/host.example.org and host.example.org- too', 'At <address>, <address> and <address> too'),
+        @('Shared on \\MYNAS\share\x and v203.0.113.9 twice', 'Shared on <address> and <address> twice'),
+        @(('Sur caf' + [char]0xE9 + '.example ou ' + [char]0xE9 + '.example.com la'), 'Sur <address> ou <address> la'),
+        @(('To a.b@' + [char]0x4F8B + ' or host' + [char]0x200B + '.example.org now'), ('To <address>' + [char]0x4F8B + ' or <address> now')),
+        @((-join [char[]](0xFF12, 0xFF10, 0xFF13, 0xFF0E, 0xFF10, 0xFF0E, 0xFF11, 0xFF11, 0xFF13, 0xFF0E, 0xFF19) + ' fell'), '<public-1> fell'),
+        @('It fell...then mods/foo.zip and/or v0.15.2 broke', 'It fell...then mods/foo.zip and/or v0.15.2 broke'),
+        @('Look in coop.ini and longshot_log.txt @ the door', 'Look in coop.ini and longshot_log.txt @ the door'))) {
+    $got = (@(Protect-ProblemNoteText $c[0] $null 'Testuser' 'TESTPC-01') -replace '^Note: ', '') -join ' '
+    Check ($got -ceq $c[1]) "the note: '$($c[1])' (got '$got')"
+}
 $long = @(Protect-ProblemNoteText (('word ' * 200) + 'TAIL') $null 'Testuser' 'TESTPC-01')
 Check ((($long -replace '^Note: ', '') -join ' ').Length -le 500 -and ($long -join ' ') -notmatch 'TAIL') 'the note: 500 characters at most'
 Check (@(Protect-ProblemNoteText "  `r`n`t  " $null).Count -eq 0) 'the note: only spaces is nothing'
@@ -583,7 +711,7 @@ foreach ($c in @(@('v0.14.1', $true), @('v0.14.1-rc2', $true), @('Squadala kit v
     Check ((Test-ProblemReleaseVersion $c[0]) -eq $c[1]) "version '$($c[0])' sends by itself: $($c[1])"
 }
 
-# crash-context: a crash seen before makes no report; the run's lines still go with its new record
+# crash-context: a crash seen before makes no report; the run's lines (its CRASH lines too, not counted) go with its new record
 $ctLines = @('[hos host] coop: native ui: scene load began', '[hos host] CRASH: exception 0xc0000005 (read 0x150) at longshot.exe+0x1a2b3c')
 $ct1 = New-Log 'longshot_log.ct1.txt' 'cccc0000cccc0000cccc0000cccc0000' $ctLines
 [void](Add-ProblemSendReport $kit 'kit: x' @($ct1) @($game) 'Testuser' 'TESTPC-01')
@@ -591,7 +719,7 @@ $ct2 = New-Log 'longshot_log.ct2.txt' 'dddd0000dddd0000dddd0000dddd0000' $ctLine
 [System.IO.File]::WriteAllText((Join-Path $game 'bug-reports\pending\crash-20261121T191000Z.txt'), "Exception`r`n")
 $ctZip = Add-ProblemSendReport $kit 'kit: x' @($ct2) @($game) 'Testuser' 'TESTPC-01'
 $ctText = if ($ctZip) { (Read-ZipText $ctZip)['problem-report.txt'] } else { '' }
-Check ($ctText -match '1 crash record' -and $ctText -match 'Before the crash' -and $ctText -match 'scene load began') 'a crash seen before: the record goes with the lines before it'
+Check ($ctText -match '0 new problem\(s\) from 1 session' -and $ctText -match '1x \[hos host\] CRASH: exception' -and $ctText -match 'Before the crash' -and $ctText -match 'scene load began') 'a crash seen before: the record goes with the lines before it'
 Check ((Test-ProblemSendZip $ctZip 'Testuser' 'TESTPC-01') -eq '') 'and that zip passes the gate'
 
 # kit-crash-next-start-hint-0143: the next start says the last crash in one line, once per record, from the record's text only
@@ -674,7 +802,11 @@ New-Item -ItemType Directory -Path (Join-Path $bg 'bug-reports\pending'), (Join-
 [System.IO.File]::WriteAllText((Join-Path $bg 'mods\bigskin\romfs\Model\Player_Adult.bfres.zs'), 'x')
 [System.IO.File]::WriteAllText((Join-Path $bg 'mods\gfx\romfs\System\GameGraphics\a.byml'), 'x')
 [System.IO.File]::WriteAllText((Join-Path $bg 'mods\coop-mods.list'), "coop-mods 1`noff gfx`n")
-$bootLog = New-Log 'longshot_log.40.txt' '40404040404040404040404040404040' @('[hos host] coop: merge: Size tables: the game reads the puppet pack''s for C:\Users\Testuser\x', '[hos host] CRASH: hos_fatal')
+$bootLog = New-Log 'longshot_log.40.txt' '40404040404040404040404040404040' @('[hos host] coop: merge: Size tables: the game reads the puppet pack''s for C:\Users\Testuser\x',
+    '[hos host] fs: mounted save: -> C:\Users\Testuser\s', '[hos host] mods: RSDB/ActorInfo.Product.111.rstbl.byml.zs <- C:\Users\Testuser\m\x (merged)',
+    '[hos host] mods: Model/Player_Adult.bfres.zs <- C:\Users\Testuser\m\y',
+    '[hos host] mods: resource size table: 2 tables of mods merged (9 entries), 3 entries raised for mod files (0 added files estimated), 0 for the members of 0 packs, served from modcache, 4 ms',
+    '[hos host] coop: merge: not run: no Python here has the zstandard package the merge needs', '[hos host] coop: native ui: boot', '[hos host] CRASH: hos_fatal')
 foreach ($case in @(@{ Up = 28; Name = 'crash-20261217T091621Z.txt' }, @{ Up = 900; Name = 'crash-20261217T101621Z.txt' })) {
     [System.IO.File]::WriteAllText((Join-Path $bg "bug-reports\pending\$($case.Name)"), "Longshot crash record 1`r`nrun_id: 40404040404040404040404040404040`r`nuptime_s: $($case.Up)`r`nreason: hos_fatal`r`nthread: sead::MainThread`r`nguest_backtrace: 0x80001000`r`n")
     $bz = Add-ProblemSendReport $kit 'kit: x' @($bootLog) @($bg) 'Testuser' 'TESTPC-01'
@@ -683,12 +815,19 @@ foreach ($case in @(@{ Up = 28; Name = 'crash-20261217T091621Z.txt' }, @{ Up = 9
         Check ($bt -match 'Mods at the start .*: 2\r' -and $bt -match 'bigskin: on, serves Model/Player_\*' -and $bt -match 'gfx: off, serves System/GameGraphics') 'boot crash: the Mods list with what each serves'
         Check ($bt -match 'Size tables lines of the crashed run: 1' -and $bt -match 'C:\\Users\\<user>' -and $bt -notmatch 'Testuser') 'boot crash: the size table lines, masked'
         Check ($bz -and (Test-ProblemSendZip $bz 'Testuser' 'TESTPC-01') -eq '') 'boot crash: the zip passes the gate'
+        # fix-boot-abort-rsdb-0152: Longshot 4's own size table lines, the RSDB it serves, the merge, the run's last lines
+        Check ($bt -match 'Host lines of the crashed run \(size table, RSDB, unread files, fs, start merge\): 3\r' -and $bt -match '  \[hos host\] mods: RSDB/ActorInfo\.Product\.111\.rstbl\.byml\.zs <- ' -and
+               $bt -match 'mods: resource size table: 2 tables of mods merged' -and $bt -match 'coop: merge: not run: no Python here') 'boot crash: the host''s size table, RSDB and merge lines'
+        Check ($bt -match "The crashed run's last 9 lines:" -and $bt -match '  \[hos host\] CRASH: hos_fatal') 'boot crash: the run''s last lines'
+        $short = @(Get-ProblemBootContext @(Get-Item -LiteralPath (Join-Path $bg "bug-reports\pending\$($case.Name)")) @($bootLog) @{} 'Testuser' 'TESTPC-01' (New-Object 'System.Collections.Generic.HashSet[string]') -NoTail) -join "`n"
+        Check ($short -match 'Host lines of the crashed run' -and $short -notmatch "The crashed run's last") 'boot crash: -NoTail leaves the last lines out'
     } else {
         Check ($bz -and $bt -notmatch 'Mods at the start') 'a play crash adds no Mods list'
     }
 }
 
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($null -ne $hadSqHome) { $env:SQUADALA_HOME = $hadSqHome } else { Remove-Item Env:\SQUADALA_HOME -ErrorAction SilentlyContinue }
 
 if ($failed) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all problem-send checks passed'

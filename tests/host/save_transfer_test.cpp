@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -932,6 +934,142 @@ TEST_CASE("save transfer: the slot sent is the one the host's game plays, not th
   CHECK_FALSE(used);
 }
 
+// design-progress-loss-0152 H9: the host loaded an older save of a play than its newest one.
+TEST_CASE("save transfer: a newer save of the same play is found for the host's notice, never another play's") {
+  TempDir dir("coop_tests_save_newer");
+  const fs::path game = dir.path / "5a3c";
+  const auto t = fs::file_time_type::clock::now() - std::chrono::hours(100);
+  const auto slot = [&](const char* name, std::chrono::seconds after) {
+    WriteFile(game / name / "progress.sav", {1});
+    fs::last_write_time(game / name / "progress.sav", t + after);
+  };
+  using std::chrono::minutes;
+  slot("slot_12", minutes(0));    // the manual save loaded
+  slot("slot_01", minutes(10));
+  slot("slot_02", minutes(25));   // the last autosave of that play
+  slot("slot_03", minutes(-5));
+  slot("slot_04", minutes(90));   // another play
+  slot("slot_05", minutes(95));   // no id: saved in solo play
+  const std::map<std::string, std::string> ids{
+      {"slot_12", "a"}, {"slot_01", "a"}, {"slot_02", "a"}, {"slot_03", "a"}, {"slot_04", "b"}, {"slot_06", "a"}};
+
+  const auto newer = save::newer_slot_of_play(game / "slot_12", ids);
+  REQUIRE(newer.has_value());
+  CHECK(newer->slot == game / "slot_02");
+  CHECK(newer->after == minutes(25));
+  CHECK(save::newer_save_line(*newer) ==
+        "A newer save of this game is in slot 2 (saved 25 minutes after this one). The group follows the one you "
+        "loaded.");
+  CHECK_FALSE(save::newer_slot_of_play(game / "slot_02", ids));   // the newest of its play
+  CHECK_FALSE(save::newer_slot_of_play(game / "slot_04", ids));   // the only one of its play
+  CHECK_FALSE(save::newer_slot_of_play(game / "slot_05", ids));   // no id: not known
+  CHECK_FALSE(save::newer_slot_of_play(game / "slot_06", ids));   // an id, no file
+  // Copies of one save with one time: none is newer.
+  slot("slot_01", minutes(0));
+  slot("slot_02", minutes(0));
+  CHECK_FALSE(save::newer_slot_of_play(game / "slot_12", ids));
+
+  const auto line = [&](std::chrono::seconds after) { return save::newer_save_line({game / "slot_12", after}); };
+  CHECK(line(std::chrono::seconds(20)).find("slot 12 (saved less than a minute after") != std::string::npos);
+  CHECK(line(minutes(1)).find("(saved 1 minute after") != std::string::npos);
+  CHECK(line(std::chrono::hours(3)).find("(saved 3 hours after") != std::string::npos);
+  CHECK(line(std::chrono::hours(72)).find("(saved 3 days after") != std::string::npos);
+}
+
+// design-progress-loss-0152 H10: the host plays a file and its slot is not known.
+TEST_CASE("save transfer: no guessed slot goes to a guest while the host's game can still save") {
+  using Send = save::Planner::Send;
+  const auto loaded = fs::file_time_type::clock::now();
+  const auto old = loaded - std::chrono::hours(1);
+  const auto saved = loaded + std::chrono::minutes(3);
+  SUBCASE("a plain ask waits for the first save and goes once") {
+    save::Planner p;
+    CHECK_FALSE(p.guess_held(old, loaded, 1'000));   // nobody asked
+    CHECK(p.on_ask(2, 1'000));
+    CHECK(p.guess_held(old, loaded, 1'000));
+    CHECK(p.due(old, 2'000, loaded).empty());
+    CHECK(p.due(old, save::Planner::kFreshSaveCapUs, loaded).empty());   // (1 ms before the limit)
+    CHECK_FALSE(p.idle());
+    CHECK(p.due(saved, 1'000 + save::Planner::kFreshSaveCapUs, loaded) == std::vector<Send>{{2, proto::SaveReason::join}});
+    CHECK(p.idle());
+  }
+  SUBCASE("no save in the limit: the newest on disk goes as a guess, before the guest gives up") {
+    // (audit-regressions-0152 finding 1: the guest's re-asks every 15 s never start the wait over)
+    static_assert(save::Planner::kFreshSaveCapUs < save::kGuestMaxAsks * save::kGuestReaskUs);
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000));
+    CHECK(p.on_ask(2, 1'000 + save::kGuestReaskUs));
+    CHECK(p.due(old, save::Planner::kFreshSaveCapUs, loaded).empty());
+    const std::vector<Send> guess{{2, proto::SaveReason::join, false, false, true}};
+    CHECK(p.due(old, 1'000 + save::Planner::kFreshSaveCapUs, loaded) == guess);
+    CHECK(p.idle());
+    // Another guest later has its own wait.
+    CHECK(p.on_ask(3, 100'000'000));
+    CHECK(p.due(old, 100'001'000, loaded).empty());
+  }
+  SUBCASE("an open round holds the guess for as long as it waits, then sends it, never as the game now") {
+    const auto asked = loaded + std::chrono::minutes(1);
+    const std::vector<Send> guess{{2, proto::SaveReason::join, false, false, true}};
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000, asked));
+    CHECK(p.due(old, save::Planner::kFreshSaveUs, loaded).empty());
+    CHECK(p.round_open());
+    CHECK(p.due(old, 1'000 + save::Planner::kFreshSaveUs, loaded) == guess);
+    CHECK(p.last_round_ended() == save::Planner::RoundEnd::limit);
+    save::Planner soon;   // (the game took the ask: up to the cap, and its save goes as the game now)
+    CHECK(soon.on_ask(2, 1'000, asked));
+    soon.extend_round();
+    CHECK(soon.due(old, save::Planner::kFreshSaveCapUs, loaded).empty());
+    CHECK(soon.due(saved, 1'000 + save::Planner::kFreshSaveCapUs, loaded) ==
+          std::vector<Send>{{2, proto::SaveReason::join, false, true}});
+    save::Planner off;   // (the game's autosave is off: waiting gives nothing)
+    CHECK(off.on_ask(2, 1'000, asked));
+    off.end_round_off();
+    CHECK(off.due(old, 2'000, loaded) == guess);
+    save::Planner cooled;   // (saved seconds before the load: recent, but not known to be the game played)
+    CHECK(cooled.on_ask(2, 1'000, asked));
+    cooled.end_round_cooldown(loaded + std::chrono::seconds(5));
+    CHECK(cooled.due(loaded - std::chrono::seconds(5), 2'000, loaded) == guess);
+  }
+  SUBCASE("the slot known (or the title): the save on disk at once, as before") {
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000));
+    CHECK_FALSE(p.guess_held(old, std::nullopt, 1'000));
+    CHECK(p.due(old, 2'000) == std::vector<Send>{{2, proto::SaveReason::join}});
+  }
+  SUBCASE("since when: the slot not known in play, and a slot known by its write waits for that write") {
+    using Played = save::PlayedSlot;
+    const auto later = loaded + std::chrono::seconds(30);
+    const auto since = [&](std::optional<fs::file_time_type> was, const Played& played, bool in_game = true,
+                           bool load = false, bool nothing = false) {
+      return save::slot_unknown_since(was, played, nothing, in_game, load, later);
+    };
+    Played played;
+    CHECK_FALSE(since(std::nullopt, played, false));   // the title
+    CHECK(since(std::nullopt, played) == later);
+    CHECK(since(loaded, played) == loaded);
+    CHECK(since(loaded, played, true, true) == later);   // another load
+    CHECK_FALSE(since(loaded, played, true, false, true));   // a new game, a run
+    // The rotated autosave slot is opened: its file still holds an older save, the asks keep waiting.
+    played.on_open("save/slot_03", true, 1);
+    CHECK(since(loaded, played) == loaded);
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000, loaded));
+    CHECK(p.due(old, 5'000'000, since(loaded, played)).empty());
+    CHECK(p.due(saved, 5'500'000, since(loaded, played)) ==
+          std::vector<Send>{{2, proto::SaveReason::join, false, true}});
+    CHECK_FALSE(since(std::nullopt, played));   // known by a write from the start: nothing waits
+    played.on_load_window(true, 1, "save/slot_03", true);
+    played.on_load_window(false, 2, "save/slot_12", false);
+    CHECK_FALSE(since(loaded, played));   // a load that was read: known
+  }
+  SUBCASE("a new game with nothing on disk still says so at once") {
+    save::Planner p;
+    CHECK(p.on_ask(2, 1'000));
+    CHECK(p.due(std::nullopt, 2'000, loaded) == std::vector<Send>{{2, proto::SaveReason::join, true}});
+  }
+}
+
 namespace {
 // Patch 0025's export as the module sees it: a count of opens and the last one. Marks (the game thread's load
 // window) and polls (once a frame) each read it at their own moment.
@@ -1550,6 +1688,23 @@ TEST_CASE("save transfer: a rejoin with the game on an earlier host's save goes 
   CHECK_FALSE(save::old_coop_first(true, false, false, true));  // a pick loading (suspended): after it
 }
 
+TEST_CASE("save transfer: a guest's title waits for the host's save however it was asked (A303)") {
+  save::AwaitedSave a;
+  a.pending = a.live = true;
+  CHECK(save::host_save_awaited(a));   // back on the title, asked again, nothing in yet
+  const auto with = [&](bool save::AwaitedSave::* field, bool v) {
+    save::AwaitedSave b = a;
+    b.*field = v;
+    return save::host_save_awaited(b);
+  };
+  CHECK_FALSE(with(&save::AwaitedSave::pending, false));    // solo, the host, or already switched
+  CHECK_FALSE(with(&save::AwaitedSave::live, false));       // the session is over
+  CHECK_FALSE(with(&save::AwaitedSave::suspended, true));   // the player's own pick loads
+  CHECK_FALSE(with(&save::AwaitedSave::in_game, true));
+  CHECK_FALSE(with(&save::AwaitedSave::save_in, true));
+  CHECK_FALSE(with(&save::AwaitedSave::no_save, true));
+}
+
 TEST_CASE("save transfer: a new host's save for the co-op folder already mounted leaves it first (Longshot 3.1)") {
   // rejoin-host-273-2: Longshot 3.1 stages the mounted folder in a work copy; a remount of the same folder copies
   // nothing again. So with the new save in, a guest on the co-op folder still goes to its own folder first, and the
@@ -1722,4 +1877,628 @@ TEST_CASE("save transfer: a guest's place record (design-join-load-place-0142 ph
   CHECK_FALSE(save::save_place_record(dir, "0123456789abcdef", empty));
   CHECK(save::load_place_record(dir, "0123456789abcdef") == std::optional<save::PlaceRecord>(r));  // kept as it was
   fs::remove_all(dir, ec);
+}
+
+// design-rehost-newer-save-0153 phase 1
+namespace {
+constexpr const char* kGroupGame = "0123456789abcdef";
+
+struct GroupFolders {
+  TempDir base{"coop_tests_group_saves"};
+  fs::path own = base.path / "0123", coop = base.path / "0123-coop", store = base.path / "gold-race" / "group-saves";
+  // The host's save written into the co-op folder and tagged, as the hook does.
+  void Written(std::uint32_t seed, const std::string& game = kGroupGame) {
+    save::drop_group_tag(coop);
+    REQUIRE(save::write_coop_save(coop, Slot(seed), own, save::OwnSource{}) == save::WriteResult::written);
+    save::GroupTag tag;
+    tag.game = game;
+    tag.base = save::crc32(save::pack(Slot(seed)));
+    REQUIRE(save::write_group_tag(coop, tag));
+  }
+  // Our game saves into a slot, `after` the host's file was written here.
+  void Saved(const char* name, std::uint32_t seed, std::chrono::minutes after) {
+    // (a few seconds' room: the tag has the time of the slot written last)
+    if (!at) at = fs::last_write_time(coop / "slot_00" / "progress.sav") + std::chrono::seconds(5);
+    fs::create_directories(coop / name);
+    for (const auto& f : Slot(seed).files) {
+      std::ofstream(coop / name / f.name, std::ios::binary | std::ios::trunc)
+          .write(reinterpret_cast<const char*>(f.bytes.data()), static_cast<std::streamsize>(f.bytes.size()));
+    }
+    fs::last_write_time(coop / name / "progress.sav", *at + after);
+  }
+  std::optional<fs::file_time_type> at;
+};
+using What = save::KeepResult::What;
+}  // namespace
+
+TEST_CASE("save transfer: the game dying between any two steps of a slot's write never loses the slot") {
+  const auto before = Slot(40), after = Slot(50), next = Slot(60);
+  const auto put = [](const fs::path& dir, const save::SaveSlot& s) {
+    for (const auto& f : s.files) WriteFile(dir / f.name, f.bytes);
+  };
+  // What the folder holds after each step: slot_00, slot_00.part, slot_00.old (none: not there).
+  struct Cut { const char* name; const save::SaveSlot *slot, *part, *old, *whole; bool half_part; };
+  const Cut cuts[] = {
+      {"half of the new one written", &before, &after, nullptr, &before, true},
+      {"the new one written", &before, &after, nullptr, &before, false},
+      {"the old one moved away", nullptr, &after, &before, &before, false},
+      {"and nothing of the new one left", nullptr, nullptr, &before, &before, false},
+      {"the new one in place", &after, nullptr, &before, &after, false},
+  };
+  for (const Cut& c : cuts) {
+    CAPTURE(c.name);
+    TempDir dir("coop_tests_save_cut");
+    const fs::path own = dir.path / "0400486024DEC000", store = dir.path / "store";
+    const fs::path coop = save::coop_dir_of(own), slot = coop / "slot_00";
+    const auto lay = [&] {
+      std::error_code ec;
+      fs::remove_all(coop, ec);
+      if (c.slot) put(slot, *c.slot);
+      if (c.part) put(coop / "slot_00.part", *c.part);
+      if (c.half_part) fs::remove(coop / "slot_00.part" / "caption.sav");
+      if (c.old) put(coop / "slot_00.old", *c.old);
+    };
+    // The next start or join looks for a newer save of our own first: the slot is there, whole.
+    lay();
+    save::keep_group_save(coop, store);
+    CHECK(save::newest_slot(coop) == std::optional<fs::path>(slot));
+    CHECK(save::read_slot(slot) == std::optional<save::SaveSlot>(*c.whole));
+    // A new write goes on from there and leaves nothing beside it.
+    lay();
+    CHECK(save::write_coop_save(coop, next, own, save::OwnSource{}) == save::WriteResult::written);
+    CHECK(ReadFile(slot / "progress.sav") == next.files[0].bytes);
+    CHECK_FALSE(fs::exists(coop / "slot_00.part"));
+    // A folder emptied for another host's save keeps nothing that could come back later.
+    lay();
+    CHECK(save::clear_coop_slots(coop) == 1);
+    CHECK_FALSE(fs::exists(coop / "slot_00.old"));
+    CHECK_FALSE(fs::exists(coop / "slot_00.part"));
+    CHECK_FALSE(save::newest_slot(coop).has_value());
+  }
+}
+
+#ifndef _WIN32
+TEST_CASE("save transfer: a slot that cannot be looked at is never removed for its older .old") {
+  TempDir dir("coop_tests_save_cut_unread");
+  const fs::path coop = save::coop_dir_of(dir.path / "0400486024DEC000"), slot = coop / "slot_00";
+  const auto older = Slot(40);
+  for (const auto& f : older.files) WriteFile(coop / "slot_00.old" / f.name, f.bytes);
+  WriteFile(slot / "caption.sav", older.files[0].bytes);
+  fs::create_symlink("progress.sav", slot / "progress.sav");   // (a link to itself: the look at it fails, also as root)
+  CHECK(save::restore_cut_slots(coop) == 0);
+  CHECK(fs::exists(slot / "caption.sav"));
+  CHECK(fs::exists(coop / "slot_00.old" / "progress.sav"));
+}
+#endif
+
+TEST_CASE("group saves: a slot only as .old is kept through a join whose host save never comes") {
+  // The host's save written, played on, then a write cut between its two renames: slot_02.old is the only copy.
+  const auto cut = [](GroupFolders& f) {
+    f.Written(1);
+    f.Saved("slot_02", 7, std::chrono::minutes(12));
+    fs::rename(f.coop / "slot_02", f.coop / "slot_02.old");
+  };
+  {
+    GroupFolders f;
+    cut(f);
+    const auto kept = save::keep_group_save(f.coop, f.store, true);   // the join's order (coop_save.cpp)
+    CHECK(kept.what == What::kept);
+    CHECK(save::clear_coop_slots(f.coop) > 0);
+    // (no write_coop_save: the host's save never came)
+    const auto in = save::kept_saves(f.store, kGroupGame);
+    REQUIRE(in.size() == 1);
+    CHECK(save::read_slot(in[0].dir) == std::optional<save::SaveSlot>(Slot(7)));
+  }
+#ifdef _WIN32
+  {
+    // It cannot be put back (a file in it held open): held, so the join takes nothing out, and no write goes over it.
+    GroupFolders f;
+    cut(f);
+    const fs::path file = f.coop / "slot_02.old" / "progress.sav";
+    std::FILE* open = nullptr;
+    REQUIRE(_wfopen_s(&open, file.c_str(), L"rb") == 0);
+    const auto kept = save::keep_group_save(f.coop, f.store, true);
+    CHECK(kept.what == What::failed);
+    CHECK(kept.held);
+    CHECK(kept.in_use);   // (the player reads that a file is in use, not that the disk is full)
+    // Asked again on the title: still held, as the tag stayed on the folder (coop_save.cpp, DecideInGame).
+    CHECK(save::keep_group_save(f.coop, f.store, true).held);
+    fs::create_directories(f.coop / "slot_02");   // (so the write reaches this slot)
+    CHECK(save::write_coop_save(f.coop, Slot(9), f.own, save::OwnSource{}) == save::WriteResult::failed);
+    std::fclose(open);
+    CHECK(save::read_slot(f.coop / "slot_02.old") == std::optional<save::SaveSlot>(Slot(7)));
+    CHECK(save::keep_group_save(f.coop, f.store, true).what == What::kept);   // let go: the next join keeps it
+  }
+#endif
+}
+
+TEST_CASE("group saves: a newer save not kept is told by its cause") {
+  for (const bool joining : {true, false}) {
+    const std::string full = save::not_kept_line(false, joining), in_use = save::not_kept_line(true, joining);
+    CHECK(full.find("disk space") != std::string::npos);
+    CHECK(in_use.find("is in use") != std::string::npos);
+    CHECK(in_use.find("disk") == std::string::npos);
+  }
+}
+
+TEST_CASE("group saves: the tag's text, and a damaged one is no tag") {
+  save::GroupTag tag;
+  tag.game = kGroupGame;
+  tag.base = 0x12ab;
+  tag.wrote = 0xffffffffu;
+  tag.written_ms = 1'766'000'000'123;
+  tag.seeds = "randomizer-1:00ff";
+  tag.saved_ms = 1'766'000'500'000;
+  const std::string text = save::group_tag_text(tag);
+  CHECK(save::parse_group_tag(text) == std::optional<save::GroupTag>(tag));
+  CHECK_FALSE(tag.led());
+  tag.led_ms = 1'766'000'400'000;
+  tag.gold_own = true;
+  CHECK(tag.led());
+  CHECK(save::parse_group_tag(save::group_tag_text(tag)) == std::optional<save::GroupTag>(tag));
+  tag.gold_mixed = true;
+  CHECK(save::parse_group_tag(save::group_tag_text(tag)) == std::optional<save::GroupTag>(tag));
+  tag.led_ms = tag.saved_ms;
+  CHECK_FALSE(tag.led());   // (nothing saved since)
+  for (std::size_t cut = 0; cut < text.size(); ++cut) CHECK_FALSE(save::parse_group_tag(text.substr(0, cut)));
+  CHECK_FALSE(save::parse_group_tag(text + "more"));
+  std::string bad = text;
+  bad.replace(bad.find(kGroupGame), 16, "../../../../evil");
+  CHECK_FALSE(save::parse_group_tag(bad));
+}
+
+TEST_CASE("group saves: a copy our game saved into is kept whole with its tag, an untouched one is not") {
+  GroupFolders f;
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::nothing);   // no folder at all
+  f.Written(1);
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::nothing);
+  CHECK_FALSE(fs::exists(f.store));
+  f.Saved("slot_03", 1, std::chrono::minutes(5));   // newer files, the same save (a folder copied or restored)
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::nothing);
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  f.Saved("slot_04", 8, std::chrono::minutes(9));
+  const auto kept = save::keep_group_save(f.coop, f.store);
+  REQUIRE(kept.what == What::kept);
+  CHECK_FALSE(kept.led);
+  CHECK(save::kept_save_line(kept) ==
+        "Your save of this game, saved 12 minutes after the host's, is kept on this PC.");
+  const auto in = save::kept_saves(f.store, kGroupGame);
+  REQUIRE(in.size() == 1);
+  CHECK(save::read_slot(in[0].dir) == std::optional<save::SaveSlot>(Slot(7)));   // the newest slot
+  CHECK(in[0].tag.base == save::crc32(save::pack(Slot(1))));
+  CHECK(fs::exists(f.coop / "slot_02"));   // (only read)
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::already);
+  CHECK(save::kept_saves(f.store, kGroupGame).size() == 1);
+  // A folder that is not a co-op one, or no store: nothing.
+  CHECK(save::keep_group_save(f.own, f.store).what == What::nothing);
+  CHECK(save::keep_group_save(f.coop, {}).what == What::nothing);
+  // The tag goes with the slots; slots with no tag are no game's.
+  CHECK(save::clear_coop_slots(f.coop) > 0);
+  CHECK_FALSE(save::load_group_tag(f.coop));
+  f.Saved("slot_00", 1, std::chrono::minutes(0));
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::nothing);
+}
+
+TEST_CASE("group saves: an ordinary copy never takes a led one's place, three led ones and one other are held (R2)") {
+  GroupFolders f;
+  const auto now_ms = [] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
+  const auto seeds_in = [&](bool led) {
+    std::vector<std::uint32_t> out;
+    for (const auto& k : save::kept_saves(f.store, kGroupGame)) {
+      if (k.tag.led() != led) continue;
+      for (std::uint32_t s = 1; s < 100; ++s) {
+        if (save::read_slot(k.dir) == std::optional<save::SaveSlot>(Slot(s))) out.push_back(s);
+      }
+    }
+    return out;
+  };
+  for (const std::uint32_t s : {10u, 11u, 12u, 13u}) {
+    f.Written(1);
+    CHECK(save::mark_group_led(f.coop, now_ms()));
+    CHECK_FALSE(save::mark_group_led(f.coop, now_ms() + 1'000'000));   // (from the first time on)
+    f.Saved("slot_00", s, std::chrono::minutes(s));
+    const auto kept = save::keep_group_save(f.coop, f.store);
+    CHECK(kept.what == What::kept);
+    CHECK(kept.led);
+  }
+  CHECK(seeds_in(true) == std::vector<std::uint32_t>{13, 12, 11});   // the oldest of four went
+  for (const std::uint32_t s : {30u, 31u}) {   // later by the clock, older in progress: the host's old save again
+    f.Written(1);
+    f.Saved("slot_00", s, std::chrono::minutes(s));
+    CHECK(save::keep_group_save(f.coop, f.store).what == What::kept);
+  }
+  CHECK(seeds_in(true) == std::vector<std::uint32_t>{13, 12, 11});
+  CHECK(seeds_in(false) == std::vector<std::uint32_t>{31});
+  // Led, but nothing saved since: an ordinary copy.
+  f.Written(1);
+  f.Saved("slot_00", 32, std::chrono::minutes(32));
+  CHECK(save::mark_group_led(f.coop, now_ms() + 86'400'000));
+  CHECK_FALSE(save::keep_group_save(f.coop, f.store).led);
+}
+
+TEST_CASE("group saves: eight games are held, the oldest goes, a damaged copy is left out and left there") {
+  GroupFolders f;
+  const auto id = [](int i) { return std::string("000000000000000") + static_cast<char>('0' + i); };
+  for (int i = 0; i < 9; ++i) {
+    f.Written(1, id(i));
+    f.Saved("slot_00", static_cast<std::uint32_t>(20 + i), std::chrono::minutes(10 + i));
+    REQUIRE(save::keep_group_save(f.coop, f.store).what == What::kept);
+  }
+  CHECK_FALSE(fs::exists(f.store / id(0)));
+  for (int i = 1; i < 9; ++i) CHECK(save::kept_saves(f.store, id(i)).size() == 1);
+  const auto damaged = save::kept_saves(f.store, id(8)).front().dir;
+  std::ofstream(damaged / std::string(save::kGroupTagFile), std::ios::trunc) << "coop-group-save 1\ngame ";
+  CHECK(save::kept_saves(f.store, id(8)).empty());
+  CHECK(fs::exists(damaged / "progress.sav"));
+  // The same save kept again puts it right; what a cut left half written is never listed.
+  fs::create_directories(f.store / id(8) / "01234567.part");
+  CHECK(save::keep_group_save(f.coop, f.store).what == What::kept);
+  CHECK(save::kept_saves(f.store, id(8)).size() == 1);
+  // A store that cannot be made: said, and the co-op folder is as it was.
+  std::ofstream(f.base.path / "a-file") << "x";
+  const auto failed = save::keep_group_save(f.coop, f.base.path / "a-file" / "group-saves");
+  CHECK(failed.what == What::failed);
+  CHECK_FALSE(failed.why.empty());
+  CHECK(save::load_group_tag(f.coop));
+}
+
+// design-rehost-newer-save-0153 phase 2: what the host is offered, and where a save it takes goes.
+TEST_CASE("group saves p2: the game's slot folders by quest") {
+  using Q = save::QuestSlot;
+  CHECK(save::quest_slot("slot_00") == std::optional<Q>(Q{false, 0}));
+  CHECK(save::quest_slot("slot_05") == std::optional<Q>(Q{false, 5}));
+  CHECK(save::quest_slot("slot_06") == std::optional<Q>(Q{true, 0}));
+  CHECK(save::quest_slot("slot_11") == std::optional<Q>(Q{true, 5}));
+  CHECK(save::quest_slot("slot_12") == std::optional<Q>(Q{false, 6}));
+  CHECK(save::quest_slot("slot_13") == std::optional<Q>(Q{true, 6}));
+  CHECK(save::quest_slot("slot_98") == std::optional<Q>(Q{false, 49}));
+  CHECK(save::quest_slot("slot_99") == std::optional<Q>(Q{true, 49}));
+  for (const char* bad : {"slot_1", "slot_0a", "slot_00.part", "option.sav", ""}) CHECK_FALSE(save::quest_slot(bad));
+  for (int n = 0; n < 100; ++n) {   // every folder is one place, both ways
+    const std::string name = (n < 10 ? "slot_0" : "slot_") + std::to_string(n);
+    const auto q = save::quest_slot(name);
+    REQUIRE(q);
+    CHECK(save::slot_folder(*q) == name);
+  }
+  CHECK(save::slot_folder({false, 50}).empty());
+  CHECK(save::slot_folder({true, -1}).empty());
+}
+
+TEST_CASE("group saves p2: a free slot is of the played save's quest, listed by the game, and not there") {
+  GroupFolders f;
+  for (int n = 0; n < 12; ++n) {
+    if (n != 8) fs::create_directories(f.own / ((n < 10 ? "slot_0" : "slot_") + std::to_string(n)));
+  }
+  const save::SlotPlaces mod{50, 50}, plain{6, 6};
+  CHECK(save::free_slot(f.own, f.own / "slot_02", mod) == std::optional(f.own / "slot_12"));
+  CHECK(save::free_slot(f.own, f.own / "slot_07", mod) == std::optional(f.own / "slot_08"));
+  CHECK_FALSE(save::free_slot(f.own, f.own / "slot_02", plain));   // (six places, all taken)
+  CHECK_FALSE(save::free_slot(f.own, f.own / "slot_02", {}));      // (the list not read)
+  CHECK_FALSE(save::free_slot(f.own, f.own / "elsewhere", mod));
+  fs::create_directories(f.own / "slot_12");
+  fs::create_directories(f.own / "slot_13");
+  CHECK(save::free_slot(f.own, f.own / "slot_02", mod) == std::optional(f.own / "slot_14"));
+}
+
+TEST_CASE("group saves p2: offered only when newer than the save loaded, of the same game and seed") {
+  GroupFolders f;
+  f.Written(1);
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  REQUIRE(save::keep_group_save(f.coop, f.store).what == What::kept);
+  const auto kept = save::kept_saves(f.store, kGroupGame);
+  REQUIRE(kept.size() == 1);
+  const std::int64_t at = kept[0].tag.saved_ms;
+  const std::string seeds = kept[0].tag.seeds;
+  const auto look = [&](std::int64_t base_ms, std::optional<std::uint32_t> crc = std::nullopt) {
+    return save::offers_here(f.store, kGroupGame, {f.own / "slot_00", base_ms, crc}, seeds);
+  };
+  auto o = look(at - 60'000);
+  REQUIRE(o.size() == 1);
+  CHECK(o[0].id() == kept[0].dir.filename().string());
+  CHECK_FALSE(o[0].continues);
+  CHECK(o[0].after == std::chrono::seconds(60));
+  CHECK_FALSE(save::offer_line_due(o[0]));
+  CHECK(save::offer_line_due(look(at - 600'000).at(0)));
+  CHECK(look(at - 59'000).empty());
+  CHECK(look(at + 600'000).empty());
+  // Played on from the very file loaded: whatever the clocks say.
+  o = look(at + 600'000, save::crc32(save::pack(Slot(1))));
+  REQUIRE(o.size() == 1);
+  CHECK(o[0].continues);
+  // Another game's, another seed's.
+  CHECK(save::offers_here(f.store, "fedcba9876543210", {f.own / "slot_00", 0, {}}, seeds).empty());
+  int left_out = 0;
+  CHECK(save::offers_here(f.store, kGroupGame, {f.own / "slot_00", 0, {}}, "other:00ff", &left_out).empty());
+  CHECK(left_out == 1);
+  // The texts fit where they are shown.
+  for (const auto& offer : {look(0).at(0), look(at - 600'000).at(0), o[0]}) {
+    CHECK(save::offer_help(offer).size() <= 160u);
+    CHECK(save::offer_line(offer).find("Take or Keep") != std::string::npos);
+  }
+  CHECK(save::tag_word("") == "-");
+  CHECK(save::tag_word("a b\nc") == "a_b_c");
+}
+
+TEST_CASE("group saves p2: a save that cannot be taken changes no slot") {
+  GroupFolders f;
+  f.Written(1);
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  REQUIRE(save::keep_group_save(f.coop, f.store).what == What::kept);
+  const auto copy = save::kept_saves(f.store, kGroupGame).at(0);
+  fs::create_directories(f.own / "slot_00");
+  int adopted = 0;
+  const auto adopt = [&](const std::string&) { return ++adopted > 0; };
+  using R = save::ImportResult::What;
+  // (these files are no saves this build can read: the player's own values are not known, so nothing is written)
+  CHECK(save::import_group_save(f.own, copy, {}, f.own / "slot_00", {50, 50}, adopt).what == R::failed);
+  CHECK(save::import_group_save(f.coop, copy, {}, f.coop / "slot_00", {50, 50}, adopt).what == R::failed);
+  CHECK(adopted == 0);
+  CHECK(std::distance(fs::directory_iterator(f.own), fs::directory_iterator()) == 1);
+  CHECK(fs::exists(copy.dir));
+}
+
+TEST_CASE("group saves p2: no room for a copy: the slot is moved, or everything stays") {
+  GroupFolders f;
+  f.Written(1);
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  SUBCASE("moved") {
+    struct NoRoom {
+      NoRoom() { save::fail_store_copies_for_test(true); }
+      ~NoRoom() { save::fail_store_copies_for_test(false); }
+    } no_room;
+    const auto at = save::slot_saved_ms(f.coop / "slot_02");
+    auto kept = save::keep_group_save(f.coop, f.store);
+    CHECK(kept.what == What::failed);   // (played from: only a copy will do)
+    CHECK(kept.held);
+    CHECK(fs::exists(f.coop / "slot_02"));
+    kept = save::keep_group_save(f.coop, f.store, true);
+    REQUIRE(kept.what == What::kept);
+    CHECK(kept.moved);
+    const auto in = save::kept_saves(f.store, kGroupGame);
+    REQUIRE(in.size() == 1);
+    CHECK(save::read_slot(in[0].dir) == std::optional<save::SaveSlot>(Slot(7)));
+    CHECK(in[0].tag.base == save::crc32(save::pack(Slot(1))));
+    REQUIRE(at);
+    CHECK(std::abs(in[0].tag.saved_ms - *at) < 1000);   // (its file's time; the two clocks are read at two moments)
+    CHECK_FALSE(fs::exists(f.coop / "slot_02"));
+    CHECK_FALSE(save::load_group_tag(f.coop));
+  }
+#ifdef __linux__
+  SUBCASE("a full disk that shows only when the file is closed: the tag is never cut") {
+    // (the temp file is /dev/full: every write to it fails, and a short text's only at the close)
+    const auto tmp = std::string(save::kGroupTagFile) + "." + std::to_string(getpid()) + ".tmp";
+    const auto before = save::load_group_tag(f.coop);
+    REQUIRE(before);
+    fs::create_symlink("/dev/full", f.coop / tmp);
+    CHECK_FALSE(save::mark_group_led(f.coop, 1));
+    CHECK(save::load_group_tag(f.coop) == before);
+  }
+#endif
+  SUBCASE("not even moved: held, nothing changed") {
+    fs::create_directories(f.store.parent_path());
+    { std::ofstream(f.store) << "x"; }   // (a file where the store's folder goes)
+    const auto kept = save::keep_group_save(f.coop, f.store, true);
+    CHECK(kept.what == What::failed);
+    CHECK(kept.held);
+    CHECK(save::read_slot(f.coop / "slot_02") == std::optional<save::SaveSlot>(Slot(7)));
+    CHECK(save::load_group_tag(f.coop));
+    CHECK_FALSE(fs::exists(f.coop / "slot_02" / std::string(save::kGroupTagFile)));
+  }
+}
+
+// design-rehost-newer-save-0153 phase 3: the offers of guests.
+namespace {
+using Got = save::OfferBook::Got;
+constexpr const char* kGame = "0123456789abcdef";
+constexpr std::uint64_t kGameNumber = 0x0123456789abcdefull;
+constexpr std::int64_t kNow = 1'000'000'000;
+std::vector<std::uint8_t> OfferedBytes(int n) { return save::pack(Slot(n)); }
+proto::SaveOffer OfferFrom(std::uint8_t player, std::uint32_t id, int n, std::uint32_t age_s) {
+  const auto bytes = OfferedBytes(n);
+  proto::SaveOffer o;
+  o.player_number = player;
+  o.offer_id = id;
+  o.game_id = kGameNumber;
+  o.age_s = age_s;
+  o.total_size = static_cast<std::uint32_t>(bytes.size());
+  o.crc32 = save::crc32(bytes);
+  o.base_crc32 = 1;
+  return o;
+}
+Got SendAll(save::OfferBook& book, std::uint8_t player, int n, std::uint32_t transfer, std::uint64_t now,
+            proto::SaveOfferAnswer& answer, bool damaged = false) {
+  Got last = Got::nothing;
+  for (auto& p : save::split(OfferedBytes(n), transfer, proto::SaveReason::offered, 1)) {
+    p.player_number = player;
+    if (damaged) p.data.front() ^= 1;
+    last = book.part(p, now, answer);
+  }
+  return last;
+}
+}  // namespace
+
+TEST_CASE("group saves p3: the host's book: one row per save, against the save the group follows") {
+  CHECK(save::game_number(kGame) == kGameNumber);
+  CHECK(save::game_number("") == 0);
+  CHECK(save::game_number("0123") == 0);
+  save::OfferBook book;
+  const fs::path store = "store";
+  const save::PlayedBase base{"own/slot_00", kNow - 7200'000, 5};   // (loaded: saved 2 hours ago)
+  const auto rows = [&](const save::PlayedBase& b, const char* game = kGame, std::int64_t hosting = kNow) {
+    return book.rows(store, game, b, "-", hosting);
+  };
+  CHECK(book.hear(OfferFrom(2, 1, 7, 3600), kNow));
+  CHECK(book.hear(OfferFrom(3, 1, 7, 3600), kNow));   // the same save, of another guest
+  CHECK(book.hear(OfferFrom(3, 2, 8, 1800), kNow));
+  CHECK_FALSE(book.hear(OfferFrom(2, 4, 7, 3600), kNow));   // (back in: its new number counts)
+  auto r = rows(base);
+  REQUIRE(r.size() == 2);
+  CHECK(r[0].from == std::vector<std::uint8_t>{3});   // the newest first
+  CHECK(r[0].after == std::chrono::minutes(90));
+  CHECK(r[1].from == std::vector<std::uint8_t>{2, 3});
+  CHECK(r[1].save.tag.saved_ms == kNow - 3600'000);
+  CHECK_FALSE(r[1].save.tag.led());
+  CHECK(save::offer_line(r[1], "Zelda and Saria").starts_with("Zelda and Saria have a newer save"));
+  CHECK(save::offer_line(r[0], "Saria").starts_with("Saria has a newer save"));
+  CHECK(rows({base.slot, kNow - 1800'000, 5}).empty());                       // not newer than what was loaded
+  CHECK(rows({base.slot, kNow, 1}).size() == 2);                              // played on from the very file loaded
+  CHECK(rows(base, "fedcba9876543210").empty());                              // another game
+  CHECK(rows(base, kGame, kNow - 2700'000).size() == 1);                      // saved while we hosted: no newer progress
+  // Saved in a session we hosted before with the same file played, up to a minute after its end: neither.
+  const auto after = [&](std::int64_t from, std::int64_t to) {
+    const save::HostedSpan span{kNow - from, kNow - to};
+    return book.rows(store, kGame, base, "-", kNow, std::span(&span, 1)).size();
+  };
+  CHECK(after(5400'000, 600'000) == 0);
+  CHECK(after(2400'000, 1830'000) == 1);
+  CHECK(after(2400'000, 1900'000) == 2);
+  CHECK(after(3000'000, 2400'000) == 2);
+  book.left(3);
+  REQUIRE(rows(base).size() == 1);
+  CHECK(rows(base)[0].from == std::vector<std::uint8_t>{2});
+
+  SUBCASE("Keep: the answer") {
+    const auto answers = book.keep(rows(base)[0]);
+    REQUIRE(answers.size() == 1);
+    CHECK(answers[0] == proto::SaveOfferAnswer{2, 4, proto::SaveAnswer::keep});
+    // (known on: the player may ask for it again, and take it then)
+    REQUIRE(rows(base).size() == 1);
+    CHECK(book.take(rows(base)[0], 10) == std::optional(proto::SaveOfferAnswer{2, 4, proto::SaveAnswer::take}));
+  }
+  SUBCASE("Take: whole, with its CRC") {
+    proto::SaveOfferAnswer answer;
+    CHECK(SendAll(book, 2, 7, 1, 0, answer) == Got::nothing);   // (not taken)
+    CHECK(book.take(rows(base)[0], 10) == std::optional(proto::SaveOfferAnswer{2, 4, proto::SaveAnswer::take}));
+    CHECK(SendAll(book, 3, 7, 1, 20, answer) == Got::nothing);   // another player's
+    CHECK(SendAll(book, 2, 8, 1, 20, answer) == Got::nothing);   // another save
+    CHECK(SendAll(book, 2, 7, 1, 20, answer) == Got::whole);
+    CHECK(book.bytes() == OfferedBytes(7));
+    CHECK_FALSE(book.getting());
+    CHECK(rows(base).empty());
+  }
+  SUBCASE("damaged: asked for once more, then it is over") {
+    proto::SaveOfferAnswer answer;
+    REQUIRE(book.take(rows(base)[0], 10));
+    CHECK(SendAll(book, 2, 7, 1, 20, answer, true) == Got::again);
+    CHECK(answer == proto::SaveOfferAnswer{2, 4, proto::SaveAnswer::take});
+    CHECK(SendAll(book, 2, 7, 2, 30, answer, true) == Got::failed);
+    CHECK_FALSE(book.getting());
+    CHECK(rows(base).empty());
+  }
+  SUBCASE("nothing comes: once more after 15 s, then it is over") {
+    proto::SaveOfferAnswer answer;
+    REQUIRE(book.take(rows(base)[0], 0));
+    CHECK(book.wait(14'999'999, answer) == Got::nothing);
+    CHECK(book.wait(15'000'000, answer) == Got::again);
+    CHECK(book.wait(15'000'001, answer) == Got::nothing);
+    CHECK(book.wait(30'000'000, answer) == Got::failed);
+  }
+  SUBCASE("its player leaves while it comes") {
+    REQUIRE(book.take(rows(base)[0], 0));
+    CHECK(book.left(2) == Got::failed);
+    CHECK_FALSE(book.getting());
+    CHECK(book.left(2) == Got::nothing);
+  }
+}
+
+TEST_CASE("group saves p4: a Keep is remembered on disk, the newest 64") {
+  GroupFolders f;
+  CHECK(save::load_kept_older(f.store).empty());
+  CHECK(save::load_kept_older({}).empty());
+  CHECK_FALSE(save::save_kept_older({}, std::vector<std::string>{"0000000a"}));
+  std::vector<std::string> ids{"0000000a", "12ab34cd"};
+  REQUIRE(save::save_kept_older(f.store, ids));
+  CHECK(save::load_kept_older(f.store) == ids);
+  CHECK(save::kept_saves(f.store, kGroupGame).empty());   // (no copy, no game)
+  const fs::path at = f.store / std::string(save::kKeptOlderFile);
+  std::ofstream(at, std::ios::binary) << "coop-kept-older 1\r\n0000000a\r\nnot one\n12AB34CD\n12ab34cd";
+  CHECK(save::load_kept_older(f.store) == ids);
+  std::ofstream(at, std::ios::binary) << "something else\n0000000a\n";
+  CHECK(save::load_kept_older(f.store).empty());
+  ids.clear();
+  for (int i = 0; i < 70; ++i) ids.push_back("000000" + std::to_string(10 + i));
+  REQUIRE(save::save_kept_older(f.store, ids));
+  CHECK(save::load_kept_older(f.store) == std::vector<std::string>(ids.begin() + 6, ids.end()));
+  REQUIRE(save::save_kept_older(f.store, {}));
+  CHECK(save::load_kept_older(f.store).empty());
+}
+
+TEST_CASE("group saves p4: a copy with Gold Skulltulas Not shared is offered, and says so") {
+  GroupFolders f;
+  f.Written(1);
+  auto tag = *save::load_group_tag(f.coop);
+  tag.gold_own = true;
+  REQUIRE(save::put_group_tag(f.coop, tag));
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  const auto r = save::keep_group_save(f.coop, f.store);
+  REQUIRE(r.what == What::kept);
+  CHECK(r.save.tag.gold_own);
+  const auto kept = save::kept_saves(f.store, kGroupGame).at(0);
+  CHECK(r.save.dir == kept.dir);
+  CHECK(save::offers_here(f.store, kGroupGame, {f.own / "slot_00", 0, {}}, kept.tag.seeds).size() == 1);
+  REQUIRE(save::saves_to_offer(f.store, kGroupGame, kept.tag.seeds).size() == 1);
+  auto offer = save::make_offer(kept, 3, kept.tag.saved_ms);
+  REQUIRE(offer);
+  CHECK(offer->gold_own);
+  offer->player_number = 2;
+  save::OfferBook book;
+  REQUIRE(book.hear(*offer, kept.tag.saved_ms));
+  const auto rows = book.rows(f.store, kGroupGame, {f.own / "slot_00", 0, {}}, "-", kept.tag.saved_ms + 1);
+  REQUIRE(rows.size() == 1);
+  CHECK(rows[0].save.tag.gold_own);
+}
+
+TEST_CASE("group saves p3: a guest offers its newest led copy and its newest other one, and it goes whole into the store") {
+  GroupFolders f;
+  f.Written(1);
+  f.Saved("slot_02", 7, std::chrono::minutes(12));
+  REQUIRE(save::keep_group_save(f.coop, f.store).what == What::kept);
+  const auto kept = save::kept_saves(f.store, kGroupGame).at(0);
+  const std::string seeds = kept.tag.seeds;
+  REQUIRE(save::saves_to_offer(f.store, kGroupGame, seeds).size() == 1);
+  CHECK(save::saves_to_offer(f.store, kGroupGame, "other:00ff").empty());
+  CHECK(save::saves_to_offer(f.store, "fedcba9876543210", seeds).empty());
+  const auto offer = save::make_offer(kept, 3, kept.tag.saved_ms + 90'500);
+  REQUIRE(offer);
+  CHECK(offer->offer_id == 3);
+  CHECK(offer->age_s == 90);
+  CHECK(offer->base_crc32 == kept.tag.base);
+  CHECK(offer->led == kept.tag.led());
+  CHECK(save::make_offer(kept, 3, kept.tag.saved_ms - 5000)->age_s == 0);   // (a clock set back)
+  const auto bytes = save::packed_kept(kept);
+  CHECK(offer->crc32 == save::crc32(bytes));
+  CHECK(offer->total_size == bytes.size());
+
+  // On the host's PC.
+  save::OfferBook book;
+  auto heard = *offer;
+  heard.player_number = 2;
+  heard.led = true;
+  const std::int64_t now = kept.tag.saved_ms + 90'500;
+  REQUIRE(book.hear(heard, now));
+  const fs::path theirs = f.store.parent_path() / "host-store";
+  const auto rows = book.rows(theirs, kGroupGame, {f.own / "slot_00", 0, {}}, seeds, now);
+  REQUIRE(rows.size() == 1);
+  std::string why;
+  CHECK_FALSE(save::store_offered(rows[0], OfferedBytes(8), why));   // not the one offered
+  CHECK_FALSE(why.empty());
+  CHECK_FALSE(save::store_offered(rows[0], std::vector<std::uint8_t>(20, 1), why));
+  CHECK(save::kept_saves(theirs, kGroupGame).empty());
+  REQUIRE(save::store_offered(rows[0], bytes, why));
+  const auto there = save::kept_saves(theirs, kGroupGame);
+  REQUIRE(there.size() == 1);
+  CHECK(there[0].tag == rows[0].save.tag);
+  CHECK(there[0].tag.led());
+  CHECK(save::packed_kept(there[0]) == bytes);
+  auto again = rows[0];   // the same save there already: it stays, with its tag
+  again.save.tag.led_ms.reset();
+  REQUIRE(save::store_offered(again, bytes, why));
+  CHECK(save::kept_saves(theirs, kGroupGame).at(0).tag == rows[0].save.tag);
+  // Its files changed on disk: nothing is offered or sent.
+  fs::remove(kept.dir / "caption.sav");
+  CHECK(save::packed_kept(kept).empty());
+  CHECK_FALSE(save::make_offer(kept, 4, now).has_value());
 }

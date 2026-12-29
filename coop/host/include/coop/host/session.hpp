@@ -128,6 +128,8 @@ struct FrameReport {
   bool save_load_kept = false;
   // design-flag-heal-0142: the flag digest's lines for the log ("coop: flags: heal: ..."), this frame.
   std::vector<std::string> heal_lines;
+  // design-progress-loss-0152: "progress: ..." (FlagWatcher::take_progress_lines), this frame.
+  std::vector<std::string> progress_lines;
 };
 
 class Session {
@@ -217,7 +219,8 @@ class Session {
   }
 
   // Row 544: the longest hold of the network lock over kSlowHoldMs since the last call (a with_client caller's
-  // file:line, or "service: <event>" for a handler the network thread ran under it), or none. Any thread.
+  // file:line, or "service: <event>" for a handler the network thread ran under it, a message with its type's name),
+  // or none. Any thread.
   static constexpr std::uint32_t kSlowHoldMs = 500;
   struct SlowHold {
     std::uint32_t ms = 0;
@@ -286,7 +289,12 @@ class Session {
   // FlagWatcher::share_pickup_named (a named Bool, the pickup rule).
   bool share_pickup_named(FlagKey key) { return watcher_ && watcher_->share_pickup_named(key); }
   // Emulator thread only: FlagWatcher::share_containers (row 218, heart containers add up).
-  bool share_containers(FlagKey key) { return watcher_ && watcher_->share_containers(key); }
+  bool share_containers(FlagKey key) {
+    if (!watcher_ || !watcher_->share_containers(key)) return false;
+    std::lock_guard lock(net_mutex_);
+    client_.set_max_count(key);
+    return true;
+  }
   // Emulator thread only: FlagWatcher::group_int (row 218: the group's maximum life as we know it).
   std::optional<std::int32_t> group_int(FlagKey key) const {
     return watcher_ ? watcher_->group_int(key) : std::nullopt;
@@ -323,6 +331,12 @@ class Session {
   // Emulator thread only: FlagWatcher::take_own_count_drops.
   std::vector<FlagKey> take_own_count_drops() {
     return watcher_ ? watcher_->take_own_count_drops() : std::vector<FlagKey>{};
+  }
+  // Emulator thread only: FlagWatcher::give_back. False when flags are not shared.
+  bool give_back(FlagKey count) {
+    if (!watcher_) return false;
+    watcher_->give_back(count);
+    return true;
   }
   // Emulator thread only: FlagWatcher::guard_count (issue 89, the Gold
   // Skulltula tokens). False when flags are not shared.
@@ -413,6 +427,7 @@ class Session {
   // From frame() to the network thread.
   struct FlagChanges {
     std::vector<protocol::FlagEntry> flags;
+    bool as_host = false;  // our game's role as it made them: the client may be the host by the time it gets them
   };
   struct FlagTable {
     std::vector<protocol::FlagEntry> flags;
@@ -438,6 +453,7 @@ class Session {
   bool reset_sampler_ = false;
   bool scene_readable_ = true;  // set_scene_readable
   bool title_up_ = false;       // set_title_up
+  bool title_told_ = false;     // fix-owner-deku-blocks-resync-0152: the server was told we are in no scene (the title)
   bool reset_owed_ = false;     // row 669: our FLAG_RESET was refused; the reconnect's table goes as FLAG_RESET
   PlayerReader::DrawnState drawn_state_{};  // frame(GameMemory&)'s readers share it
 

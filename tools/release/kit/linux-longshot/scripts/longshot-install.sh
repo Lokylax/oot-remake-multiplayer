@@ -32,17 +32,18 @@ squadala_zstd() {
     command -v zstd 2>/dev/null
 }
 
-# squadala_fetch_builder LIST OUTDIR [BASE BASE_SHA256]: OUTDIR/<program> as the list's full file: left when it is that
+# squadala_fetch_builder LIST OUTDIR [BASE BASE_SHA256 [BEFOREDIR]]: OUTDIR/<program> as the list's full file: left when it is that
 # already, else made from the player's program BASE with the delta (BASE is only read), else the whole file downloaded.
 # Row bs-14: the program Squadala put in OUTDIR before (and <program>.previous) is tried first, by its SHA-256 in the
 # list's deltas (the last 2 released Squadala programs, base squadala-<version>); a missing or failed one goes on to
-# BASE's delta, then the whole file (today's path).
+# BASE's delta, then the whole file (today's path). BEFOREDIR: the version folder of an older Longshot, whose Squadala
+# program is tried too (an update to a newer Longshot has a new OUTDIR), unless BASE has the smaller delta.
 # The program before is kept as <program>.previous until a game is built with the new one. Sets SQUADALA_VIA (present,
 # delta, full), SQUADALA_SHA and SQUADALA_PROGRAM. Fails (said) when not even the full file could be had; nothing old
 # is replaced before the new program is whole and checked.
 squadala_fetch_builder() {
-    local m out=$2 base=${3-} base_sha=${4-} program url full_name full_sha full_size d dname dsha dsize dbase
-    local stage made why= said= zstd arg i own osha
+    local m out=$2 base=${3-} base_sha=${4-} before=${5-} program url full_name full_sha full_size d dname dsha dsize dbase
+    local stage made why= said= zstd arg i own osha bsize=
     local -a decode=()
     m=$(json_flat "$1") || { say "$1 cannot be read."; return 1; }
     program=$(json_flat_get "$m" platforms/linux-x64/program)
@@ -67,8 +68,14 @@ squadala_fetch_builder() {
         [[ -n $arg ]] && decode+=("$arg")
     done
     zstd=$(squadala_zstd) || zstd=
+    [[ ${before%/} != "${out%/}" ]] || before=
+    # (the size of BASE's delta, when BASE is there as released: only asked with BEFOREDIR)
+    if [[ -n $before && -n $zstd && -n $base_sha && -f $base ]]; then
+        bsize=$(json_flat_get "$m" "platforms/linux-x64/deltas/$base_sha/size")
+        [[ $bsize =~ ^[0-9]+$ && $(sha256_of "$base") == "$base_sha" ]] || bsize=
+    fi
     # (bs-14) the program Squadala installed before, then the one a game was last built with: the smallest delta
-    for own in "$SQUADALA_PROGRAM" "$SQUADALA_PROGRAM.previous"; do
+    for own in "$SQUADALA_PROGRAM" "$SQUADALA_PROGRAM.previous" ${before:+"$before/$program" "$before/$program.previous"}; do
         [[ -z $SQUADALA_VIA && -n $zstd && -f $own ]] || continue
         osha=$(sha256_of "$own") || continue
         d=platforms/linux-x64/deltas/$osha
@@ -77,6 +84,7 @@ squadala_fetch_builder() {
         dsha=$(json_flat_get "$m" "$d/sha256")
         dsize=$(json_flat_get "$m" "$d/size")
         dbase=$(json_flat_get "$m" "$d/base")
+        [[ -n $bsize && $own == "$before"/* && $dsize =~ ^[0-9]+$ ]] && ((bsize < dsize)) && continue
         if [[ $dbase == squadala-* ]]; then dbase="your Squadala ${dbase#squadala-}"; else dbase="your Longshot $dbase"; fi
         say "Downloading the Squadala builder: $(squadala_size "$dsize") (made from $dbase; the whole file would be $(squadala_size "$full_size"))."
         why=
@@ -370,8 +378,10 @@ squadala_set_profile_game() {
 
 # squadala_write_install HOME KEY VALUE...: install.json, what was found and made; written beside, then moved over.
 squadala_write_install() {
-    local to=$1/install.json sep=
+    local to=$1/install.json sep= seen
     shift
+    # (the lost-device mark, problem_report.py mark_devlost_seen, is kept: no caller names it)
+    seen=$(json_str "$to" devlost_seen) && [[ $seen ]] && set -- "$@" devlost_seen "$seen"
     {
         printf '{'
         while (($# >= 2)); do
@@ -642,6 +652,10 @@ squadala_builder_python() {
         fi
     else lk=''; fi
     squadala_builder_python_get "$@" || rc=$?
+    # (row 2133: there is not enough, it must run here too; one unpacked by an earlier kit as well)
+    if ((rc == 0)) && ! squadala_python_fit "$SQUADALA_BUILDER_PY"; then
+        SQUADALA_BUILDER_PY='' SQUADALA_BUILDER_PY_WHY=$SQUADALA_FIT_WHY rc=1
+    fi
     [[ -z $lk ]] || exec {lk}>&-
     return $rc
 }
@@ -676,10 +690,13 @@ squadala_builder_python_get() {
     chmod +x "$dl/$name"
     rm -rf "$new" "$old"
     mkdir -p "$new" || { SQUADALA_BUILDER_PY_WHY="$new could not be made"; return 1; }
-    # (--appimage-extract is the AppImage runtime's own unpacker: no FUSE, no root)
-    if ! (cd "$new" && "$dl/$name" --appimage-extract >/dev/null 2>&1 </dev/null) || [[ ! -x $new/squashfs-root/usr/python/bin/python3 ]]; then
+    if ! squadala_appimage_unpack "$dl/$name" "$new"; then
         rm -rf "$new"
-        SQUADALA_BUILDER_PY_WHY="$name could not be unpacked, or has no usr/python (is the disk full?)"; return 1
+        SQUADALA_BUILDER_PY_WHY="its AppImage could not be unpacked: $SQUADALA_UNPACK_WHY"; return 1
+    fi
+    if [[ ! -x $new/squashfs-root/usr/python/bin/python3 ]]; then
+        rm -rf "$new"
+        SQUADALA_BUILDER_PY_WHY="$name was unpacked but has no usr/python/bin/python3"; return 1
     fi
     printf '%s' "$want" >"$new/squashfs-root/.stamp"
     # (the new folder REPLACES python/: the old one kept aside until the new one is in, as Get-SquadalaPackPython)
@@ -718,6 +735,7 @@ squadala_pack_python() {
         bpy=''
         squadala_builder_python "$kit" && bpy=$SQUADALA_BUILDER_PY
         if [[ -z $bpy ]] || ! squadala_py_zstd "$bpy"; then
+            [[ -z $bpy ]] || SQUADALA_BUILDER_PY_WHY="its zstandard does not load: $(squadala_last_line "$("$bpy" -I -c 'import zstandard' 2>&1 </dev/null)")"
             if [[ -n $pc ]]; then
                 SQUADALA_PACK_PY_WHY="$pc has no zstandard package and Longshot's builder Python could not be had${SQUADALA_BUILDER_PY_WHY:+ ($SQUADALA_BUILDER_PY_WHY)}"
             else
@@ -732,17 +750,34 @@ squadala_pack_python() {
     fi
     return 0
 }
+squadala_charsel_dirs() {   # MODS: the folders (relative) a Character Select characters.json is looked for in, as the pack
+    # tool's character_select_folders: each folder in MODS, then each mod folder deeper down (romfs or exefs in it, up to
+    # four deep, none of its folders starting with '-', '_' or '.', not under contents/: merge_tables.py find_mods).
+    # Row 2095: his release zip extracted into mods puts the mod at <zip folder>/mods/OoT Character Select.
+    ( cd "$1" 2>/dev/null || exit 0
+      for d in */; do if [[ -d $d ]]; then printf '%s\n' "${d%/}"; fi; done | LC_ALL=C sort || true
+      { find . -mindepth 3 -maxdepth 5 -name characters.json -not -path '*/[-_.]*' -not -path './contents/*' 2>/dev/null || true; } |
+          while IFS= read -r f; do
+              f=${f#./}; f=${f%/characters.json}
+              if [[ -d $f/romfs || -d $f/exefs ]]; then printf '%s\n' "$f"; fi
+          done | LC_ALL=C sort || true )
+}
 squadala_pack_stamp() {   # KIT PROFILE: one line that changes when the pack must be made again
-    local tool=$1/data/tools/puppet_pack cs_json cs_name models stamp
+    local tool=$1/data/tools/puppet_pack cs_json cs_name models stamp tab
     stamp="pack:4 menus:1 tool:$(cd "$tool" && LC_ALL=C sha256sum -- *.py $(compgen -G "*.json") | sha256sum | cut -d' ' -f1)"
-    for cs_json in "$2"/mods/*/characters.json; do   # (the Character Select mod, as build.sh: its characters and NPC models)
-        [[ -f $cs_json && -d ${cs_json%/*}/romfs/Model ]] || continue
-        cs_name=${cs_json#"$2"/mods/}; cs_name=${cs_name%/characters.json}
-        [[ $cs_name == [-_.]* ]] && continue
-        models=$(cd "${cs_json%/*}/romfs/Model" && LC_ALL=C ls -1 | { grep -E '^Player_(Child|Adult)_C[0-9]{3}\.Player_(Child|Adult)\.bfres\.zs$' || true; } | sha256sum | cut -d' ' -f1)
-        stamp+=" characters:$(sha256_of "$cs_json") models:$models"
+    # (the Character Select mod, as build.sh: its folder, characters and NPC models, and the Characters tab the pack is
+    # made for. With only his default part (no NPC models) the tab alone changed and the pack was never made again: it
+    # kept co-op's own tab beside his, both adding his saved values (Windows row 530 Get-PuppetPackHint; rows 2095-2097))
+    while IFS= read -r cs_name; do
+        cs_json=$2/mods/$cs_name/characters.json
+        [[ -f $cs_json && $cs_name != [-_.]* ]] || continue
+        grep -q '"OoT Character Select"' "$cs_json" 2>/dev/null || continue
+        models=$(cd "${cs_json%/*}/romfs/Model" 2>/dev/null && LC_ALL=C ls -1 | { grep -E '^Player_(Child|Adult)_C[0-9]{3}\.Player_(Child|Adult)\.bfres\.zs$' || true; } | sha256sum | cut -d' ' -f1) || models=none
+        tab=own   # (his code patch in his exefs: his Characters tab, build.py charsel_native_wanted)
+        if ls -1 "${cs_json%/*}/exefs" 2>/dev/null | grep -qiE '\.(ips|pchtxt)$'; then tab=his; fi
+        stamp+=" charsel:$cs_name characters:$(sha256_of "$cs_json") models:$models tab:$tab"
         break
-    done
+    done < <(squadala_charsel_dirs "$2/mods")
     printf '%s' "$stamp"
 }
 # squadala_pack_gap PY MOD: the first file the pack's manifest names that is gone (a make cut off half way, a hand-copied
@@ -767,6 +802,10 @@ if "green" in (m.get("tunics") or {}):
 gone = [f for f in want if f and not os.path.isfile(os.path.join(d, f))]
 if gone:
     print(gone[0])
+# (design-trial-hud-icons-0152 phase 2: every pack the tool makes now says "hud_icons", 0 when it made none; a manifest
+# without the key is from an older tool, so the Trial HUD shows names only. The key only, never its files: no loop)
+elif "hud_icons" not in m:
+    print("the Trial HUD icons (coop_puppet.json \"hud_icons\")")
 ' "$2" 2>/dev/null </dev/null || true
 }
 # design-pack-parts-0144 phase 4: squadala_pack_held NOTE: 0 while a make started beside the game at an earlier start runs
@@ -890,7 +929,7 @@ squadala_pack_make() {
         say "  puppet pack: $gap is missing from it, so it is made again."
     fi
     squadala_pack_python "$kit" || {
-        say "  No puppet pack this time ($SQUADALA_PACK_PY_WHY): the title has no Multiplayer row (press - on the title, View on a Steam Deck, for the Multiplayer tab) and the other players show as names only. Install it (your distro's python3-zstandard package: a pip install --user one is not seen, the pack runs its Python isolated), or start again to retry."
+        say "  No puppet pack this time ($SQUADALA_PACK_PY_WHY): the title has no Multiplayer row (press - on the title, View on a Steam Deck, for the Multiplayer tab) and the other players show as names only. Install it (your distro's python3-zstandard package; on NixOS python3.withPackages (p: [ p.zstandard ]) in environment.systemPackages: a pip install --user one is not seen, the pack runs its Python isolated), or start again to retry."
         SQUADALA_PACK_WHY="$SQUADALA_PACK_PY_WHY (the pack tool needs zstandard)"
         return 0
     }
@@ -1133,23 +1172,35 @@ squadala_remove_mod() {
 # seed file here is kept and marked (row 474). Runs before the build, while the game is closed.
 # squadala_rando_step KIT HOME PROGRAM PROFILE CACHE
 squadala_rando_step() {
-    local kit=$1 sq=$2 program=$3 profile=$4 cache=$5 rel had d name control why
+    local kit=$1 sq=$2 program=$3 profile=$4 cache=$5 rel had d name control why enemies='' for_what
     [[ -f $kit/data/longshot/OOTRR.txt ]] || return 0
     kit_ootrr_install "$kit/data/longshot/OOTRR.txt" "$sq" "$sq/downloads" "${OOT_COOP_OFFLINE-}" "${OOT_COOP_FETCH_LOCAL-}" || return 0
     rel=$KIT_OOTRR_REL had=${KIT_OOTRR_HAD%% *}
-    [[ -n $had && $had != "$rel" ]] || return 0
+    [[ -n $had ]] || return 0
+    for_what="OOTRR $rel"
+    if [[ $had == "$rel" ]]; then
+        # (the same OOTRR with other extra enemy files, tools/ootrr/extra-behaviors: the seeds are built with them again)
+        [[ -n $KIT_OOTRR_EXTRA ]] || return 0
+        enemies=1 for_what='the new extra enemy files'
+    fi
     control=$profile/mods/oot-remake-randomizer
     for d in "$profile"/mods/randomizer-*/; do
         [[ -f ${d}coop-seed.txt && -f ${d}coop-rando.txt ]] || continue   # (put in by hand: the player's, kept)
         name=$(basename "$d")
+        [[ -n $enemies && -f ${d}coop-seed-kept.txt ]] && continue   # (kept before: stays as it is)
         if [[ ! -f $control/$name.ootrr ]]; then
             : >"${d}coop-seed-kept.txt" || true
+            if [[ -n $enemies ]]; then
+                say "  randomizer: seed $name kept (made with other extra enemy files, and this PC has no seed file to make it again): it may not match the other players' any more; type its seed $(head -n 1 "${d}coop-seed.txt" | tr -d '\r') in Mods > Randomizer."
+                continue
+            fi
             say "  randomizer: seed $name kept (made with OOTRR $had, and this PC has no seed file to make it again with $rel): it may not match the other players' any more; ask the host for the seed made with the new OOTRR, or type its seed $(head -n 1 "${d}coop-seed.txt" | tr -d '\r') in Mods > Randomizer."
             continue
         fi
         why=$(squadala_remove_mod "$program" "$profile" "$cache" "$name")
         rm -f "$control/$name.ootrr" "$control/$name.spoiler.txt"
-        if [[ -n $why ]]; then say "  randomizer: seed $name could not be removed for OOTRR $rel ($why)"
+        if [[ -n $why ]]; then say "  randomizer: seed $name could not be removed for $for_what ($why)"
+        elif [[ -n $enemies ]]; then say "  randomizer: seed $name removed for $for_what: the game makes it again at its next start (the same world)"
         else say "  randomizer: seed $name removed for OOTRR $rel: the game makes it again at its next start (another world: start a new save)"; fi
     done
 }
@@ -1244,7 +1295,7 @@ squadala_install() {
     was_release=$(squadala_install_get kit_version) || was_release=
     was_module=$(squadala_install_get module_sha256) || was_module=
     was_sha=$(squadala_install_get program_sha256) || was_sha=
-    squadala_fetch_builder "$list" "$version_dir" "$base_exe" "$base_sha" || return 1
+    squadala_fetch_builder "$list" "$version_dir" "$base_exe" "$base_sha" "$(squadala_install_get version_dir)" || return 1
     if [[ -n $was_sha && $was_sha != "$SQUADALA_SHA" ]]; then
         say "Updating Squadala (${was_release:-an older version} -> ${kit_release:-a test build}): its game program changed, so the changed parts of the game are built again (about 3 minutes). Your saves are kept."
     elif [[ -n $was_sha && ($was_module != "$module_sha" || $was_release != "$kit_release") ]]; then

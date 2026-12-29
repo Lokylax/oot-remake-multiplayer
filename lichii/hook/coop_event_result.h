@@ -9,13 +9,19 @@
 // - class live: every room result of the asker reaches our room through a shared flag the room graph reads live, so
 //   the other player's flags landing IS the result. Such an event's played flag is not held at all
 //   (coop_dungeon.h HeldIn; it replaces the hand-made list of test 6: the Deku basement water and torches).
+// - leftovers (17 lines, "inert" in the table's comments): the asker has no trigger wired and no output read, so the game
+//   never asks its event; the line stays with no outputs. Its room's own graph carries what the event was made for, by
+//   shared flags or the switch share (docs/dungeon.md "Leftover askers").
 // - class asker: a result hangs on our asker's own outputs (EventBool, EventBoolEX1/EX2, EventFinish: what the event
 //   flow's EventTriggerSetEventBool sets): an actor input, an unshared flag, or a flag the room reads only at its load
 //   (UpdateOnce: the Deku ladder's RoomC_Cleared). Our asker's outputs are set with the game's own set-bool
 //   (ExecuteLogicSetBool, coop_logic_set.h; the eye switch path's shape, coop_eye_switch.h), one output at a time in
 //   table order, each until it reads back 1 for kApplyFrames frames. Then the event's held flags land (Hold below).
-//   Asker not found, or an output that never stays 1 within kTryMs: the flags stay held until we leave the dungeon or
-//   load (the safe floor of issue 129), one log line.
+//   Asker not found, or an output that never stays 1 within kTryMs: tried again kRetryGapMs later, kSetTries tries in
+//   all (fix-owner-deku-blocks-resync-0152: one miss used to hold the flags, and the follow keepers of the event's
+//   block, for the whole visit: the Deku basement block stayed unmoved for the partner); after the last, the flags stay
+//   held until we leave the dungeon or load (the safe floor of issue 129), one log line. A save load (the title, Game
+//   Over's Try Again) is a new visit (Setter::Leave): the room loads again.
 // - performer plays (row 165): an event flow's EventPlayAS on a room actor whose Logic_Delete reads the event's played
 //   state (Dodongo's broken stair, the Forest Temple's box puzzle boxes, Ganon's Castle's lift rock). The room swaps
 //   that actor for its end actor only when it loads with the event played, so the other player's played flag changes
@@ -28,14 +34,21 @@
 //   only at load because the graph node between the played flag and the performer is fixed after the room's first
 //   frames: OperateORFixInputTrue (main+0x31eec20) keeps a state at node+0x60 (0 open, 1 seen, 2 fixed) and, fixed,
 //   never writes its outputs again (Dodongo's stair: #3 = ORFix(NOT played), pillar Logic_Delete <- #3.False, down
-//   stair Logic_Create <- #3.False); HoldGameDataGetBoolSimple holds the same way (the Forest Temple boxes' and Ganon's
-//   Castle lift rock's Logic_Delete <- #N.Bool; run hs-dc-break: its live flag deleted nothing). That fixed output is
+//   stair Logic_Create <- #3.False); HoldGameDataGetBoolSimple has no such latch (main+0x831a80 looks the flag up each time it
+//   runs), but the live flag alone still deleted nothing (the Forest Temple boxes' and Ganon's Castle lift rock's
+//   Logic_Delete <- #N.Bool; run hs-dc-break). That fixed output is
 //   one byte: the node writes it through one pointer and every reader's input plug points at it (their value address);
 //   the game's placement check (vtable main+0x4c5b0c8 slots 4/5, main+0x3acceb0/0x3accf40) reads Logic_Create and
 //   Logic_Delete through it each time it asks (main+0x3ace170). So once the AS is done (slot 0 no longer shows it, or
 //   kSwapAfterMs), we write 1 into the byte our performer's Logic_Delete input points at: the game deletes the
 //   performer and makes its end actor itself, live, as its load would (the room's own graph, no replay, no spawn).
 //   Refused when that address is not a node's (no address, a change-marked plug, or in the game's static image).
+// - flag swaps (census-families-rest p14): the same write for a swap keyed by a shared flag, not an event: a gate with
+//   UpdateOnce reads the flag at the room's load only, and the object that set it moved by its own AI in the game of the
+//   player who set it. One in the romfs: the Shadow Temple's falling floor (room 26, node 25 = AND once(FloorFalled):
+//   the upper floor's Logic_Delete and the lower one's Logic_Create). Before, the partner kept the upper floor until a
+//   reload. With our flag on and our upper floor still at its placement, its gate's byte is set 1, once a visit; not
+//   while our Link is over it (it falls under him by its own AI).
 // - result guards: a shared flag that deletes a class-asker asker (Logic_Delete, read live). The other player's game
 //   sets it during or at the end of its event; landing first, it would delete our asker before our result is set (the
 //   Deku ladder never fell). It waits in its scene until our result is set this visit or our game played the event.
@@ -90,6 +103,30 @@ inline constexpr std::size_t kPlayNameCell = 0x40;
 // Play requests per performer at most (the AS did not show in its slot 0 after the first).
 inline constexpr int kMaxPlayCalls = 2;
 
+// One object its room swaps for another only at its load, by a shared flag (p14).
+struct FlagSwap {
+    std::string_view flag;
+    std::string_view scene;
+    std::string_view actor;      // the one the flag deletes
+    std::array<float, 3> at;     // its placement
+    std::array<float, 2> half;   // its half size in the world (x, z) with a step of margin: our Link over it waits
+};
+std::span<const FlagSwap> FlagSwaps();
+// Whether `link` stands on, or is in the air just over, the object of `s` at its placement.
+bool OverSwap(const FlagSwap& s, const std::array<float, 3>& link);
+// fix-block-waits-room-event-0152: a shared flag that an asker's own result sets and that deletes the asker's whole
+// module (PrefabAllDelete, not the asker's own Logic_Delete: no result guard holds it). The other player's flag lands
+// first and our asker is gone before our set: on, our room has that result already, and the event counts as set.
+struct Gone {
+    std::string_view flag;
+    std::string_view scene;
+    std::string_view event;
+};
+std::span<const Gone> Gones();
+
+// How often an object of a landed flag is looked for (its room may not be loaded yet, or it is gone already).
+inline constexpr std::uint64_t kSwapLookMs = 1000;
+
 struct Guard {
     std::string_view flag;
     std::string_view scene;
@@ -103,6 +140,28 @@ std::vector<const Result*> AskerLines(std::string_view event, std::string_view s
                                       const std::optional<std::array<float, 3>>& link = std::nullopt);
 // Whether every asker of `event` is class live (and it has at least one line): its played flag is not held.
 bool IsLive(std::string_view event);
+// fix-forest-0013-sets-0014-played-0153: an event whose `HavePlayedEvent.<event>` flag ANOTHER event's asker also
+// sets in a room graph (a TriggerGameDataSetBoolTrue on that asker's output). Another game's 1 of that flag is then no
+// proof that the event ran there, and our game's 1 no proof that it ran here: the Forest Temple's painting scene
+// Dm_ForestTemple_0013 sets Dm_ForestTemple_0014's (room 16 graph 90d8: asker f1e7 EventFinish -> OR 39 -> node 29),
+// where it means "the box puzzle is set up" (the boxes, the puzzle manager and the picture read it), and the Ice
+// Cavern's blue fire scene sets the room 6 silver rupee unlock's (room 07 graph 73b1: asker af08 EventBool -> node
+// 7), where it makes the blue fire. Read as "played", the first game through the other scene solved the puzzle, or
+// opened the room, for everybody near it. For these the event's mark, everywhere this module or the hook asks
+// "played?" or holds "its played flag", is `flag`: what the event's OWN asker's EventFinish sets (the same graphs:
+// asker 3be8 -> node 18, asker ebe8 -> node 1). The HavePlayedEvent flag itself is a plain room flag: never held,
+// and never an event's name for the live decider. Listed by eye_switches.py --played-writers.
+struct PlayedMarker {
+    std::string_view event;
+    std::string_view scene;
+    std::string_view flag;    // the event's played mark
+    std::string_view writer;  // the other event whose asker sets HavePlayedEvent.<event>
+};
+std::span<const PlayedMarker> PlayedMarkers();
+const PlayedMarker* MarkerOf(std::string_view event);
+// The flag that says `event` was played: its marker's, else "HavePlayedEvent.<event>"; and its hash.
+std::string PlayedFlag(std::string_view event);
+std::uint32_t PlayedHash(std::string_view event);
 // Row 336: a class-asker event that is class asker ONLY for a shutter's lock (eye_switches.py lock_only; class live in
 // 0.12.0). Its set has a bounded fallback: given up (not set, or not set within kLockFallbackMs of another player's
 // played flag waiting here), its played flag and result guards land as a class-live event's did, never worse.
@@ -257,6 +316,56 @@ std::set<std::uint64_t> KillsToRedo(std::string_view scene, const std::set<std::
 // The room event whose kill actor in `scene` is `hash` (pure); none: no kill line names it.
 std::optional<std::string_view> KillEventOf(std::string_view scene, std::uint64_t hash);
 
+// fix-owner-dodongo-lizalfos-chest-0152 (log only; owner play 2026-12-21: the Dodongo's Cavern Lizalfos room cleared in
+// the host's game, and the guests got no chest and a shut door). Under option A a guest's door and chest come only from
+// its own room's clear, whose trigger reads the Dead of each of its own kill actors (IsEnemyClear: every game runs it).
+// What our walk shows of each kill actor of an enemy clear in `scene` that our game has not played (pure): `seen(hash)`
+// gives nothing when it is not in our walk, true when alive, false when dead (life 0 here). coop_objects
+// (KeepTriggerKills) says each change once a visit, so the next log names the step our clear stops at: the enemy never
+// in our walk (no line at all), alive on after its owner's death, or gone from our walk with no death seen here.
+enum class ClearFoe : std::uint8_t { absent, alive, dead };
+struct ClearFoeSeen {
+    std::string_view event;
+    std::uint64_t hash = 0;
+    ClearFoe state = ClearFoe::absent;
+};
+std::vector<ClearFoeSeen> EnemyClearFoes(std::string_view scene,
+                                         const std::function<std::optional<bool>(std::uint64_t)>& seen,
+                                         const std::function<bool(const std::string&)>& played);
+// The line for one kill actor's state `now` after `before` (none: not said yet this visit) (pure). Nothing when no line
+// is worth it: still absent, or gone after its death here (its Dead was counted).
+std::optional<std::string> ClearFoeLine(const ClearFoeSeen& now, std::optional<ClearFoe> before);
+
+// fix-lockroom-clear-0152 (3.5, dauro's rule: when every enemy in a lock room is dead, the room clear replays for
+// everyone). The enemy clears of `foes` (EnemyClearFoes) every kill actor of which died here: dead in our walk now, or
+// gone from it after it was dead there (`died_here`: placement hashes seen dead this visit, not alive again since). One
+// that left our walk alive (unloaded) did not die here (pure). The object sync publishes them each walk (SetAllDead); the hook passes them to Setter::GivenUp.
+std::set<std::string> ClearsAllDead(const std::vector<ClearFoeSeen>& foes, const std::set<std::uint64_t>& died_here);
+void SetAllDead(const std::string& scene, std::set<std::string> events);
+std::set<std::string> AllDead(const std::string& scene);
+// fix-lizalfos-room-clear-guest-0152: what the walk knows besides about the deaths of another player's enemies (a copy
+// here) of an enemy clear. `standing`: the ones dead for the group whose body still stands in our walk. `copies`: the
+// clears (every trigger of which is a kill) with such a death: their clear may never come from the game that made it.
+struct StandingDead {
+    std::string event;
+    std::uint64_t hash = 0;
+    std::uint64_t actor = 0;
+    std::string name;
+    std::array<float, 3> at{};
+};
+struct DeadCopies {
+    std::vector<StandingDead> standing;
+    std::set<std::string> copies;
+};
+void SetDeadCopies(const std::string& scene, DeadCopies dead);
+DeadCopies DeadCopiesOf(const std::string& scene);
+// Whether every trigger of `event` is a kill (pure): all of them dead is all the room waits for.
+bool OnlyKills(std::string_view event);
+// How long every enemy of a held enemy clear must stay dead in our walk, with no clear of our room's own and our Link
+// in no event, before our asker's result is set (our own clear, when its kills landed, starts well within it: the
+// death, then its camera).
+inline constexpr std::uint64_t kClearReplayMs = 5000;
+
 // Row 160 (b) (run 20261120-132403): a kept kill's copy (another game killed it, the kill waits here for the event)
 // played its owner's death and then stood at full life, and our Link could hit it again. While its kill is kept its
 // Life holds our key in the game's own no-reaction invincibility (main+0x8d75e0, as our downed Link's: nothing is
@@ -291,6 +400,21 @@ private:
 // 0 and the largest of each linked group. coop_world (WorldSync::SetTriggerKeepers) keeps another game's move, rest
 // place and fall of a keeper until it is no keeper any more (the event played here, or a scene change).
 std::set<std::uint64_t> FollowKeepers(std::string_view scene, const std::function<bool(const std::string&)>& played);
+// fix-deku-blocks-0152 (3.1): the step switch each follow keeper of `scene` may rest on, by keeper, from the event's
+// switch line (coop_eye_switch.h). A keeper not here (a hammer switch, a pillar, a switch with no line) is held whole.
+std::map<std::uint64_t, std::array<float, 3>> FollowSpots(std::string_view scene);
+
+// fix-lizalfos-room-clear-guest-0152 (player log 12-23, the second Lizalfos room: the owner's killing hit was refused by
+// the copy, its life was given to its own Life step, and the body stood dead for over 8 s: its Dead never rose, so our
+// room never asked its clear). kClearReplayMs after the last death a dead copy's body still standing gets its own Dead
+// output set (the plug the room's trigger reads), so our room asks and plays its own clear: camera, chest, doors. Only
+// when that did not start it within kCountedMs is our asker's result set.
+inline constexpr std::uint64_t kCountedMs = 3000;
+inline constexpr float kStandingDeadM = 5.0f;  // the actor is looked for again this near its place in the last walk
+// The same log's room and the Forest Temple's room 4: EventFinish raises the clear flag, which deletes our asker, and a
+// lock whose asker went some frames after its EventBool stayed shut. In the event's own flow seconds lie between them,
+// so a lock room's EventFinish waits this long while its other outputs are kept at 1.
+inline constexpr std::uint64_t kFinishHoldMs = 2000;
 
 // Frames an output must read back 1 (after our set, or already) to count as set; and how long one event is tried.
 inline constexpr int kApplyFrames = 3;
@@ -302,6 +426,10 @@ inline constexpr std::uint64_t kSwapWaitMs = 4000;
 // set, or nullptr when it is. `main` is the game's image base.
 const char* SwapByteNot(const CoopLogicProbe::Plug& plug, std::uint64_t main);
 inline constexpr std::uint64_t kTryMs = 3000;
+// fix-owner-deku-blocks-resync-0152: a set that ended unset (our asker not found yet, an output that did not stay 1) is
+// tried again this long after, kSetTries tries in all, before its flags stay held for the visit.
+inline constexpr int kSetTries = 3;
+inline constexpr std::uint64_t kRetryGapMs = 5000;
 
 // The svc caller: one event's result at a time.
 class Setter {
@@ -323,13 +451,32 @@ public:
     // The hook thread, once a frame: a new scene is a new visit (nothing set yet); a wanted event of another scene, or
     // one `played(event)` says our game has played, is dropped.
     void Visit(const std::string& scene, const std::function<bool(const std::string&)>& played = nullptr);
+    // The hook thread, once a frame after Visit: the flag swaps (FlagSwaps) of this visit's scene whose flag is `on` in
+    // our game are wanted, each once a visit; and which events' askers are gone by their own result (Gones).
+    // `link`: our Link's place (none: not known, every flag swap waits).
+    void Flags(const std::function<bool(std::string_view)>& on, const std::optional<std::array<float, 3>>& link);
+    // fix-owner-deku-blocks-resync-0152: our game is on the title or loads a save: the visit ends (the room loads again,
+    // nothing of ours is set in it); the next Visit starts a new one, also in the same scene.
+    void Leave();
     // The events whose result was set this visit.
     std::set<std::string> Applied();
     // Row 336 (pure but for the clock): the lock-only events (IsLockOnly) of this visit whose set is given up: ended
     // without a set, or `held` (their played flag waits here: another player played them) for kLockFallbackMs from the
     // first frame seen held without a set. Each is noted once ("its flags land as a class-live event's").
-    // An enemy clear (IsEnemyClear) waits kClearFallbackMs instead, its clock started again while `in_event`.
-    std::set<std::string> GivenUp(const std::vector<std::string>& held, std::uint64_t now_ms, bool in_event = false);
+    // An enemy clear (IsEnemyClear) waits kClearFallbackMs instead, its clock stopped while `in_event` (not started
+    // again: every short talk or item scene of our Link's gave a shut room 30 s more).
+    // fix-lockroom-clear-0152: an enemy clear is not given up at once then: our asker's result is set (the room clear
+    // replays here: door, chest), kClearReplayMs after every one of its enemies is dead in our walk (`all_dead`,
+    // AllDead) or at the kClearFallbackMs fallback; only a set that ends without landing gives it up (its flags land).
+    // fix-lizalfos-room-clear-guest-0152: `copies` (DeadCopiesOf): a dead copy still standing then is counted first
+    // (kCountedMs); and a clear with a copy's death that no player's played flag came for (its owner left or dropped)
+    // replays kClearFallbackMs after the last death.
+    std::set<std::string> GivenUp(const std::vector<std::string>& held, std::uint64_t now_ms, bool in_event = false,
+                                  const std::set<std::string>& all_dead = {},
+                                  std::optional<std::array<float, 3>> link = std::nullopt,
+                                  const DeadCopies& copies = {});
+    // The events waiting to be set or being set now (Want, Repulse, GivenUp's clear replays), front first.
+    std::vector<std::string> Wanted();
     // The calc thread (CoopSvc caller contract).
     std::optional<CoopPuppet::Call> Step(CoopPuppet::Guest& guest, bool after_call, std::uint64_t result,
                                          std::uint64_t main, std::uint64_t now_ms);
@@ -353,6 +500,10 @@ private:
         bool repulse = false;        // issue 194: a re-pulse of a result set this visit (Repulse)
         bool zeroed = false;         // repulse: this output read 0 for kApplyFrames (its falling edge is in)
         int zero_sets = 0;           // repulse: our set-bools of 0 on this output
+        int tries = 0;               // fix-owner-deku-blocks-resync-0152: tries that ended unset (kSetTries)
+        std::uint64_t retry_at_ms = 0;  // the next try waits until then (0: none waiting)
+        std::uint64_t finish_from_ms = 0;  // a lock room's EventFinish waits since then (kFinishHoldMs; 0: not yet)
+        bool left = false;           // Leave: ends with the old visit, counted nowhere
     };
     // Row 335: one performer to swap for its end actor once its AS is done.
     struct Swap {
@@ -363,11 +514,22 @@ private:
         std::uint64_t actor = 0;
         std::uint64_t since_ms = 0;    // its AS showed (or our plays gave up)
         std::uint64_t written_ms = 0;  // our 1 went in (0: not yet)
+        const FlagSwap* line = nullptr;  // p14: a flag swap (event = the flag; actor 0 until our object is found)
+        std::uint64_t look_ms = 0;       // p14: not looked for before
     };
     std::optional<CoopPuppet::Call> PlayStep(CoopPuppet::Guest& guest, Try& t, std::uint64_t main,
                                              std::uint64_t now_ms);
     void SwapStep(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t now_ms);
     std::optional<CoopPuppet::Call> Frame(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t now_ms);
+    // One dead copy to count (its Dead output set, kClearReplayMs after its room's last death).
+    struct Count {
+        StandingDead foe;
+        std::uint64_t until_ms = 0;  // 0: not begun
+        int ones = 0;
+        int sets = 0;
+    };
+    std::optional<CoopPuppet::Call> CountStep(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t now_ms);
+    void ForgetCounts();
     void End(const std::string& why, bool applied);
     static bool EventRunning(CoopPuppet::Guest& guest, std::uint64_t main);
 
@@ -375,12 +537,26 @@ private:
     std::mutex mutex_;
     std::deque<Try> wanted_;  // front: the one being set
     std::vector<Swap> swaps_;  // row 335: this visit's performers waiting for their swap
+    std::set<std::string_view> flag_swaps_;       // p14: this visit's flags whose swap was wanted
+    std::map<std::string, std::string_view> gone_;  // this scene's events whose Gones flag is on, and that flag
+    std::optional<std::array<float, 3>> link_;    // p14: our Link's place (Flags)
     std::vector<std::string> notes_;
     std::string scene_;
     std::set<std::string> applied_;  // this visit
     std::set<std::string> ended_;    // this visit: tried and not set (asked again on the next visit)
     std::map<std::string, std::uint64_t> held_since_;  // this visit: a lock-only event first seen held (row 336)
     std::set<std::string> given_up_;                   // this visit: lock-only events given up (row 336)
+    // fix-owner-dodongo-lizalfos-chest-0152: an enemy clear first seen held (never started again), and the ones whose
+    // fallback our Link's event held back past kClearFallbackMs (said once each).
+    std::map<std::string, std::uint64_t> clear_held_first_;
+    std::set<std::string> clear_postponed_said_;
+    // fix-lockroom-clear-0152: enemy clears whose result was asked this visit (GivenUp), and since when every enemy of
+    // one has been dead in our walk.
+    std::set<std::string> clear_replayed_;
+    std::map<std::string, std::uint64_t> all_dead_since_;
+    std::deque<Count> counts_;                         // fix-lizalfos-room-clear-guest-0152: front: being set
+    std::map<std::string, std::uint64_t> counted_at_;  // this visit: the clears whose standing dead were counted
+    std::uint64_t given_last_ms_ = 0;                  // GivenUp's last call (its clock stops in our Link's event)
     std::uint64_t block_ = 0;
     enum class Next { none, malloc, execute, play };
     Next next_ = Next::none;

@@ -38,6 +38,7 @@
 #include "coop/protocol/messages/modes.hpp"
 #include "coop/protocol/scene_place.hpp"
 #include "coop_hit_taken.h"  // CopyHitWatch: StepLook, MovesSince
+#include "coop_projectiles.h"  // MadePaths: a made object's item, an arrow's own type
 #include "coop_pvp.h"
 
 namespace CoopPvpNative {
@@ -415,25 +416,46 @@ public:
     static constexpr std::size_t kObjects = 64;  // the oldest are dropped past this (16 players, 4 shots each)
     static constexpr std::size_t kPlaces = 64;   // per object: a 2 s flight at 30 samples a second
 
-    // `cause`: the made object's item (CoopProjectiles::CauseOf of its actor), for KeyOfStrike; 0 not known.
-    void Spawn(const proto::ObjectId& id, const Vec3& at, std::uint64_t now_us, std::uint8_t cause = 0) {
-        if (Place(id, at, std::nullopt, now_us) && cause != 0) {
-            for (auto& o : objects_) {
-                if (o.id == id) o.cause = cause;
-            }
+    void Spawn(const proto::ObjectId& id, const Vec3& at, std::uint64_t now_us) { Place(id, at, std::nullopt, now_us); }
+    // Its OBJECT_SPAWN: its path's start, its item, and an arrow's own type (issue 566: ice, fire, light). A sample that
+    // came before it is newer: its type stays.
+    void See(const proto::ObjectSpawn& spawn, std::uint64_t now_us) {
+        if (!spawn.state.position) return;
+        Spawn(spawn.id, *spawn.state.position, now_us);
+        if (Object* o = Get(spawn.id)) {
+            if (const auto* info = CoopProjectiles::Find(spawn.actor)) o->kind = info->kind;
+            if (!o->arrow_type) o->arrow_type = spawn.state.arrow_type;
         }
     }
-    // The cause its OBJECT_SPAWN named, while it is kept; nothing when not known.
+    // Its OBJECT_SAMPLE: its next place, and an arrow's type now (another arrow picked while it is nocked).
+    void See(const proto::ObjectSample& sample, std::uint64_t now_us) {
+        const std::uint64_t sent_us = sample.state.time.server_time_us;
+        if (const Object* o = Get(sample.id); o != nullptr && proto::late_stamp(sent_us, o->sent_us)) return;
+        Sample(sample.id, sample.state.position, sample.state.velocity, now_us, sent_us);
+        if (Object* o = Get(sample.id); o != nullptr && sample.state.arrow_type) o->arrow_type = sample.state.arrow_type;
+    }
+    // The item of a made object (its DamageCause, an arrow's with its element), while it is kept; nothing when not known.
     std::optional<std::uint8_t> Cause(const proto::ObjectId& id, std::uint8_t maker, std::uint64_t now_us) const {
-        if (maker == 0 || id.maker != maker) return std::nullopt;
-        for (const auto& o : objects_) {
-            if (o.id == id && o.cause != 0 && now_us >= o.last_us && now_us - o.last_us <= kKeepUs) return o.cause;
-        }
-        return std::nullopt;
+        const Object* o = Kept(id, maker, now_us);
+        if (o == nullptr || !o->kind) return std::nullopt;
+        return static_cast<std::uint8_t>(CoopProjectiles::CauseOf(*o->kind, o->arrow_type));
     }
+    // An arrow's own type as its shooter's game last sent it (the log's line); nothing: not sent, or no arrow.
+    std::optional<std::uint8_t> ArrowType(const proto::ObjectId& id, std::uint8_t maker, std::uint64_t now_us) const {
+        const Object* o = Kept(id, maker, now_us);
+        return o != nullptr ? o->arrow_type : std::nullopt;
+    }
+    // design-sync-smoothness-0152 P2: `sent_us` is the sample's own stamp (server time; 0: none). OBJECT_SAMPLE comes
+    // order-free: one older than the newest taken for the object came late and is not its newest place.
     void Sample(const proto::ObjectId& id, const std::optional<Vec3>& at, const std::optional<Vec3>& velocity,
-                std::uint64_t now_us) {
-        if (at) Place(id, *at, velocity, now_us);
+                std::uint64_t now_us, std::uint64_t sent_us = 0) {
+        if (!at) return;
+        const auto it = std::find_if(objects_.begin(), objects_.end(), [&](const Object& o) { return o.id == id; });
+        if (it != objects_.end() && proto::late_stamp(sent_us, it->sent_us)) return;
+        if (Place(id, *at, velocity, now_us) && sent_us != 0) {
+            const auto placed = std::find_if(objects_.begin(), objects_.end(), [&](const Object& o) { return o.id == id; });
+            if (placed != objects_.end()) placed->sent_us = sent_us;
+        }
     }
     void Remove(const proto::ObjectId& id, const Vec3& at, std::uint64_t now_us) {
         if (Place(id, at, std::nullopt, now_us)) {
@@ -478,8 +500,23 @@ private:
         std::optional<Vec3> velocity;
         std::uint64_t last_us = 0;
         bool gone = false;
-        std::uint8_t cause = 0;
+        std::optional<CoopProjectiles::Kind> kind;  // its OBJECT_SPAWN's actor; none: not a projectile, or not told
+        std::optional<std::uint8_t> arrow_type;     // issue 566: the newest told (ObjectComponent 49)
+        std::uint64_t sent_us = 0;  // design-sync-smoothness-0152 P2: the newest sample's stamp taken (Sample)
     };
+    Object* Get(const proto::ObjectId& id) {
+        for (auto& o : objects_) {
+            if (o.id == id) return &o;
+        }
+        return nullptr;
+    }
+    const Object* Kept(const proto::ObjectId& id, std::uint8_t maker, std::uint64_t now_us) const {
+        if (maker == 0 || id.maker != maker) return nullptr;
+        for (const auto& o : objects_) {
+            if (o.id == id && now_us >= o.last_us && now_us - o.last_us <= kKeepUs) return &o;
+        }
+        return nullptr;
+    }
     static float Distance3(const Vec3& a, const Vec3& b) {
         const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
         return std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -500,7 +537,7 @@ private:
         auto it = std::find_if(objects_.begin(), objects_.end(), [&](const Object& o) { return o.id == id; });
         if (it == objects_.end()) {
             if (objects_.size() >= kObjects) objects_.erase(objects_.begin());
-            objects_.push_back(Object{id, {}, std::nullopt, now_us, false, 0});
+            objects_.push_back(Object{id, {}, std::nullopt, now_us, false, std::nullopt, std::nullopt, 0});
             it = std::prev(objects_.end());
         }
         if (it->gone) return true;  // its end is its last place
@@ -904,7 +941,8 @@ inline PathBCount CountPathB(const Tables& t, std::uint32_t weapon, const proto:
 // shows the life replay sets the game's own (5.5).
 class Mercy {
 public:
-    bool Refuses(std::uint64_t now_us) const { return last_ && now_us < *last_ + CoopPvp::kMercyUs; }
+    // (InSharedMercy: a time ahead of now is an ended session's, whose clock was higher. It refuses nothing.)
+    bool Refuses(std::uint64_t now_us) const { return last_ && CoopPvp::InSharedMercy(*last_, now_us); }
     void Taken(std::uint64_t now_us) { last_ = now_us; }
     // The other path (today's PVP_HIT) hurt us at `at_us` (CoopPvp::LastHurt, the same server clock): its mercy
     // holds here too (row 309); an older time changes nothing.
@@ -936,11 +974,7 @@ inline constexpr std::uint32_t kBladeSlot = 0;          // EquipmentUser slot 0:
 inline constexpr std::uint64_t kBladeAgainMs = 250;     // a sword's layer asked again this often (the equip sets 7)
 inline constexpr std::uint64_t kCreditUs = 2'000'000;   // a native hit waits this long for its strike
 inline constexpr std::uint64_t kNetPaidUs = 1'000'000;  // after a strike path B took: that player's sword refused
-inline constexpr float kNativeFromM = 1.0f;             // a hit's attacker place this near a copy's body is its
 inline constexpr std::size_t kCreditsPerPlayer = 16;
-// The game puts a new layer on a sensor at its next physics step after main+0x8d52f0 returned (main+0x8d53c0 only
-// marks it pending, flag 0x1000): two frames at 30 fps cover it.
-inline constexpr std::uint64_t kLayerLandMs = 67;
 
 // When player n's copy's sword may hit our Link in our game.
 struct GateInput {
@@ -956,50 +990,32 @@ inline bool GateOpen(const GateInput& in) {
 // The layer player n's copy's sword gets: the enemy's while the gate is open, else what the game gives a Player.
 inline std::uint32_t BladeLayer(bool open) { return open ? kLayerEnemyAttack : kLayerPlayerAttack; }
 
-// One `_Pvp` body of another player in our game, as the calc thread read it (its actor, the actor in its slot 0,
-// its place). A player has up to two (the shown one and the parked twin or donor).
+// One `_Pvp` body of another player in our game, as the calc thread read it (its actor, the actor in its slot 0). A
+// player has up to two (the shown one and the parked twin or donor).
 struct NativeBody {
     std::uint8_t number = 0;
     std::uint64_t actor = 0;
     std::uint64_t sword = 0;
-    Vec3 at{};
 };
 
-// Whose a new hit on our Link is: `exact` when the hit's attacker (CoopHitReplay::ResolveAttacker of the record's
-// handle) is a body or its sword; else the nearest body within kNativeFromM of the record's attacker place.
-struct NativeMatch {
-    std::uint8_t number = 0;
-    bool exact = false;
-};
-inline NativeMatch NativeHitFrom(const std::vector<NativeBody>& bodies, std::uint64_t attacker, const Vec3& from) {
-    if (attacker != 0) {
-        for (const NativeBody& b : bodies) {
-            if (b.number != 0 && (attacker == b.actor || attacker == b.sword)) return {b.number, true};
-        }
-    }
-    NativeMatch best;
-    if (!Finite(from)) return best;
-    float best_m = kNativeFromM;
+// Whose copy a new hit on our Link is: the player whose body or sword the game names as the hit's attacker
+// (CoopHitReplay::ResolveAttacker of the record's handle), else 0. Never told by the attacker's place
+// (fix-larva-hit-as-pvp-0152): a Gohma larva that bit our Link within 1 m of P2's copy was credited to P2, and so was
+// the emptied record the step after any hit (no attacker, RecordHasAttack).
+inline std::uint8_t NativeHitFrom(const std::vector<NativeBody>& bodies, std::uint64_t attacker) {
+    if (attacker == 0) return 0;
     for (const NativeBody& b : bodies) {
-        if (b.number == 0 || !Finite(b.at)) continue;
-        const float m = Distance(from, b.at);
-        if (m <= best_m) {
-            best_m = m;
-            best = {b.number, false};
-        }
+        if (b.number != 0 && (attacker == b.actor || attacker == b.sword)) return b.number;
     }
-    return best;
+    return 0;
 }
 
-// What our Link's Life step does with a new hit (`sum` the frame's damage the game is about to take):
-// - nobody's: untouched;
+// What our Link's Life step does with a new hit (`sum` the frame's damage the game is about to take; `number` from
+// NativeHitFrom):
+// - nobody's (an enemy's, a bomb's, a shot's, the emptied record): untouched, whatever the gates;
 // - a copy's hit while its gate is open: taken as the game counted it, and noted as credit;
-// - a copy's hit while its gate is closed but its sword can still be on the enemy layer (`hot_bits`, BladeGate::Hot:
-//   the layer we last asked is 8, or our 7 has not landed yet): refused, sum 0 (the game still plays the reaction,
-//   takes nothing). Matched by its sword or body (the actor the game takes from the record's attacker handle,
-//   CoopHitReplay::ResolveAttacker; the raw +0x240 word is a handle, never the actor), or by place alone;
-// - a place match of a player whose sword is surely on 7 (gate closed, nothing pending): an enemy's hit beside its
-//   copy, untouched. An exact word match while closed is refused all the same.
+// - a copy's hit while its gate is closed (its sword can still be on the enemy layer until our 7 has landed):
+//   refused, sum 0 (the game still plays the reaction, takes nothing).
 // - fix-pvp-gate-closed-hits-0142: a hit that would be refused while that player has a path-B take still OWED
 //   (`owed` > 0, OwedTakes: its strike came first, its replay not taken yet) and the game counted it (sum > 0)
 //   CARRIES that take: the game's own hit deals the strike's amount with its own reaction, once. The caller takes the
@@ -1010,18 +1026,14 @@ struct NativeStepCall {
     bool refused = false;
     bool carried = false;
 };
-inline NativeStepCall NativeStep(const NativeMatch& m, std::int32_t sum, std::uint32_t open_bits,
-                                 std::uint32_t hot_bits, std::int32_t owed = 0) {
+inline NativeStepCall NativeStep(std::uint8_t number, std::int32_t sum, std::uint32_t open_bits,
+                                 std::int32_t owed = 0) {
     // A negative sum is a heal or a raise (pvp-feel's one heal path, CoopActorEvents::HealInStep, writes it as life
     // after us): never a copy's touch, never ours to change.
-    if (m.number == 0 || m.number > proto::kMaxPlayers || sum < 0) return {sum, false, false};
-    const std::uint32_t bit = 1u << m.number;
-    if ((open_bits & bit) != 0) return {sum, true, false};
-    if (m.exact || (hot_bits & bit) != 0) {
-        if (owed > 0 && sum > 0) return {owed, false, false, true};
-        return {0, false, true};
-    }
-    return {sum, false, false};
+    if (number == 0 || number > proto::kMaxPlayers || sum < 0) return {sum, false, false};
+    if ((open_bits & (1u << number)) != 0) return {sum, true, false};
+    if (owed > 0 && sum > 0) return {owed, false, false, true};
+    return {0, false, true};
 }
 
 // fix-pvp-gate-closed-hits-0142: per player, the sword take path B decided last (DecidePathB took it, the replay is
@@ -1160,19 +1172,6 @@ public:
     }
     void Called(const Blade& b, std::uint64_t now_ms) {
         asked_[{b.sword, b.set}] = Asked{b.number, b.layer, now_ms};
-    }
-    // Bit n: one of player n's live swords may still be on the enemy layer: the layer we last asked for it is 8, or
-    // our ask for 7 has not had kLayerLandMs to land. A sword never asked has the game's own 7.
-    std::uint32_t Hot(const std::vector<Blade>& live, std::uint64_t now_ms) const {
-        std::uint32_t hot = 0;
-        for (const Blade& b : live) {
-            const auto it = asked_.find({b.sword, b.set});
-            if (b.number == 0 || b.number > proto::kMaxPlayers || it == asked_.end()) continue;
-            const Asked& a = it->second;
-            const bool landing = now_ms >= a.at_ms && now_ms - a.at_ms < kLayerLandMs;
-            if (a.layer == kLayerEnemyAttack || landing) hot |= 1u << b.number;
-        }
-        return hot;
     }
     // The layer last asked for that sword, if any.
     std::optional<std::uint32_t> LastAsked(std::uint64_t sword, std::uint64_t set) const {
@@ -2128,15 +2127,24 @@ struct CopyHit {
     std::uint8_t cause = 0;   // a shot's or blast's item (OwnShots::Shot::cause), for the 242 ledger's kind
     std::uint32_t attack = 0;  // the record's +0x2c4: the attack's own id, one per swing (0: not known)
     bool withheld = false;     // build-pvp-shield-block-p1: its Life step showed no flinch (CopyStepHit::withheld)
+    bool uncounted = false;    // our game counted 0; `amount` is the shot's own item's (NameOurShot)
 };
 
 // fix-pvp-shot-taken-for-sword-0144: a hit our Link is named for whose record says an arrow, a seed or the boomerang
 // struck (the walk: CoopRogueItems::ShotCauseOfWord, StunKindOf) takes our newest such shot's made object and cause, so
 // it goes as a shot, not as a sword strike (StrikeSource). True: named. Left as it was, a sword strike: a stun (the nut
-// and the hook have their own rule), no such shot known (the codec's rule: a shot names its object), and a hit our game
-// counted 0 for (a shot's 0 is a stun and takes nothing, a sword's 0 takes the weapon's count: CountPathB).
+// and the hook have their own rule) and no such shot known (the codec's rule: a shot names its object).
+// Issue 566: a hit our game counted 0 for is named too (every arrow on a Villain's form's copy was: the record still says
+// arrow). A shot's 0 takes nothing on the victim (CountPathB), so it goes with its item's own amount (CoopPvp::AmountOf,
+// the PVP_HIT path's). An item that takes no life (a nut) is left as it was.
 inline bool NameOurShot(CopyHit& hit, const std::optional<proto::ObjectId>& made, std::uint8_t cause) {
-    if (!hit.from.our_link || hit.from.stun || hit.from.made || hit.amount <= 0 || !made) return false;
+    if (!hit.from.our_link || hit.from.stun || hit.from.made || !made) return false;
+    if (hit.amount <= 0) {
+        const std::int32_t own = CoopPvp::AmountOf(static_cast<proto::DamageCause>(cause));
+        if (own <= 0) return false;
+        hit.amount = own;
+        hit.uncounted = true;
+    }
     hit.from.made = made;
     hit.cause = cause;
     return true;
@@ -2214,7 +2222,7 @@ public:
             return false;
         }
         std::uint32_t& last = last_[hit.victim];
-        if (hit.amount <= 0 && hit.attack == last) {
+        if ((hit.amount <= 0 || hit.uncounted) && hit.attack == last) {
             return true;
         }
         last = hit.attack;

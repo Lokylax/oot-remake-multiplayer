@@ -19,7 +19,7 @@ namespace CoopHvMode {
 void SetChoice(const coop::protocol::HvSettings& s);
 coop::protocol::HvSettings Choice();
 // The connection events (CoopModShare, the network thread), as CoopPauseWorldMode's.
-void OnWelcomed(bool hosting);
+void OnWelcomed(bool hosting, bool rejoined = false);  // rejoined: the same session again after a drop
 void OnHosting();
 void OnHostSettings(const std::vector<coop::protocol::ModSetting>& settings);
 void OnLeft();
@@ -32,6 +32,9 @@ coop::protocol::HvSettings Wanted();
 // The settings in force for this session: Wanted() with on only once started (the defaults, mode off, outside one or
 // until told). Any thread.
 coop::protocol::HvSettings InForce();
+// A side can be picked (SIDE_PICK, SIDE_SET): the mode staged or started. The host's Start needs a Hero and a Villain,
+// so the picks come before it. Any thread.
+bool SidesOpen();
 // The entries a host sends (coop::protocol::hv_wire_entries): its wish, on = staged.
 std::vector<coop::protocol::ModSetting> AsSettings();
 // A host's entry that is ours (mod id "coop", key heroes_villains or hv_*): a mod cannot give it.

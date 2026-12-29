@@ -106,8 +106,8 @@ player sends tens of bytes a frame, which is what 16 players need.
   own way), their look donor takes them all, and the donor stood in only for an action or within 2 m of our Link
   (`Planner::kLiftNearM`, the lift ring). While a player's body poses come (`CoopPose::Comes`) their donor is the
   body shown at any distance; the real Player stays kept, parked, and is the body shown only while it holds (an
-  object, a bomb, a player) or when no pose comes. A Character Select character is unchanged (its puppet takes no
-  pose).
+  object, a bomb, a player) or when no pose comes. A Character Select character follows the same rules while its
+  player's poses are of the body shown (`CoopPose::Fits`, docs/puppet.md "Pose copy"); else its real Player is shown.
 - **Per-session fallback** (logged once, `coop: native player:`): a create that never came, a
   missing component, the game taking it for its own player, an actor class without the known
   setter, or 90 frames in a row put back on its player's place -> every copy is the usual puppet
@@ -349,6 +349,19 @@ textures in the same handle.
   player is the plain copy until their LookKey changes; the other players' real Players go on (not `NativeFailed`,
   which ends them all). Eyes, hair parameters and the grip: the real Player is already one of the wardrobe's and
   the gear parameters' targets (`DressTargets` lists every live slot).
+- Room for the donor in the game's effect heap (`lichii/hook/coop_elink_heap.h`, `Director::ELinkRoomWait`): a body is
+  never made into a heap without room for it. The body that shows a player needs one room, a hidden one two. A donor
+  that stands in for a real Player without its look is the body shown (`LastRoom`), so it needs one, unless another
+  player's own body still has to appear. While the donor waits for room the 15 s above do not run
+  (`LookView::room_wait`); the slot looks again once a second. A shown body that waits (the player's own, or the donor
+  that stands in for it) gets the room of the donor of a player who is not shown here; that player's real Player goes
+  with it (`Director::LookRoomStep`).
+- A player's own body is made before their donor, after a scene load too: the donor goes first only when the own body
+  has been missing for 30 s (`Slot::missing_since_ms`) and does not itself wait for room.
+- A refusal for a wait is tried again in the same scene when there is room, after 5 s, then 10 s, up to 4 minutes
+  (`LookRetry`; from the start on our next scene load). Not while the player is carried or our cutscene runs,
+  nor while the PC is nearly out of memory or in a scene where the game dropped a create for want of memory. Before,
+  one refused donor left the player the plain copy until the next scene load, and bosses pick real Players only.
 - Until the first copy (a frame or a few after the real Player is made) it shows your look.
 
 **Animations (native-look-0121 3/n).** The real Player is given only the move stick (above), so it shows by itself

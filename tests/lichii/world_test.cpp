@@ -19,9 +19,12 @@
 #include "coop/host/game_items.hpp"
 #include "coop/protocol/codec.hpp"
 #include "coop_dungeon.h"
+#include "coop_frame_clock.h"
+#include "coop_shown_queue.h"
 #include "coop_gold_mode.h"
 #include "coop_objects_sync.h"
 #include "coop_pickups.h"
+#include "coop_shop_sale.h"
 #include "coop_world.h"
 
 namespace proto = coop::protocol;
@@ -78,18 +81,28 @@ TEST_CASE("world: the breakables are shared, other world objects are not") {
                              "Obj_InsideGanonCastle_SpiderWeb_A_01", "Obj_Goron_BrokenRock_A_01",
                              // grass actors with no Obj_Plant_Grass_ name
                              "Land_kokiri_Plant_A_02_DropFixed_03", "Land_Kokiri_Plant_G_01",
-                             "Land_Kokiri_Zenmai_A_02", "Obj_Plant_DestructibleGrass_Base"}) {
+                             "Land_Kokiri_Zenmai_A_02", "Obj_Plant_DestructibleGrass_Base",
+                             "Obj_Gerudo_PalmFruit_A_01"}) {
         CAPTURE(name);
         CHECK(CoopWorld::IsBreakable(name));
         CHECK(CoopObjects::IsShared(name));
     }
     for (const char* name : {"Obj_TBox_A_04", "Obj_Kakariko_Door_A_01", "Obj_StepSwitch_A_01",
                              "Obj_Kakariko_CookingPot_A_01", "Obj_GoronCity_LargePot_A_01",
+                             // the escape's falling tower and the last field's scenery: each game's own
+                             "Obj_CrumblingGanonCastle_CrumblingRubble_A_01", "Obj_GanonCastle_Rubble_A_01",
+                             // the last field's rubble: who gets there later still finds its hearts and arrows
+                             "Obj_GanonCastle_BrokenRubble_A_01", "Obj_GanonCastle_BrokenRubble_A_05",
                              "Land_Graveyard_Plants_A_10", "Land_kokiri_Plant_A_01", "Item_Bomb", "Player_Child",
+                             "Obj_Gerudo_PalmTree_A_01",
                              "Obj_Pot"}) {
         CAPTURE(name);
         CHECK_FALSE(CoopWorld::IsBreakable(name));
     }
+    // audit-minigames-coop-0152: a horseback archery round's pots are each player's own (a kept break would take
+    // them from another rider's round).
+    CHECK_FALSE(CoopWorld::IsBreakable("Obj_Gerudo_HorsebackArcheryPot_A_01"));
+    CHECK_FALSE(CoopObjects::IsShared("Obj_Gerudo_HorsebackArcheryPot_A_01"));
     CHECK(CoopObjects::IsShared("Enemy_Stalchild"));
 }
 
@@ -487,9 +500,100 @@ TEST_CASE("grass: another game's cut is made through the game's call, and not se
     // the game queues the cut we asked for: it is not sent back
     GameCuts(g, 0, written);
     CHECK(grass.Look(g.Reader(), kMain, "HyruleField_Child", 3100).empty());
-    // our own cut at the same place later is sent
+    // nor when the queue shows it again; long after, the same words are a cut of ours
     GameCuts(g, 1, written);
-    CHECK(grass.Look(g.Reader(), kMain, "HyruleField_Child", 3200).size() == 1);
+    CHECK(grass.Look(g.Reader(), kMain, "HyruleField_Child", 3200).empty());
+    GameCuts(g, 2, written);
+    CHECK(grass.Look(g.Reader(), kMain, "HyruleField_Child", 70'000).size() == 1);
+}
+
+// design-sync-all-0152 S6
+TEST_CASE("grass: another game's cut waits for its swing to be drawn, a kept one does not") {
+    FakeGame g;
+    Setup(g);
+    CoopWorld::GrassSync grass;
+    (void)grass.Look(g.Reader(), kMain, "HyruleField_Child", 1000);
+    (void)grass.Look(g.Reader(), kMain, "HyruleField_Child", 3000);
+    CoopShownQueue::SetOn(true);
+    CoopShowDelay::Set(2, 200'000);
+    const std::uint64_t steady = CoopFrameClock::SteadyUs();
+    CoopShownQueue::SetClock(steady, steady);  // server time is our steady time
+    proto::GrassCut theirs = Sword();
+    theirs.player_number = 2;
+    theirs.time_us = steady;
+    grass.Receive(theirs);
+    const std::uint64_t ms = steady / 1000;
+    CHECK_FALSE(grass.Step(g, false, 0, ms + 150));
+    theirs.time_us = 0;
+    theirs.position[0] += 1.0f;
+    grass.Receive(theirs);  // the server's kept one: at once, past the one that waits
+    REQUIRE(grass.Step(g, false, 0, ms + 150));
+    REQUIRE(grass.Step(g, true, 0x2100009000, ms + 150));
+    CHECK_FALSE(grass.Step(g, true, 1, ms + 150));
+    CHECK(grass.Made() == 1);
+    REQUIRE(grass.Step(g, false, 0, ms + 201));
+    CHECK(grass.Made() == 2);
+    CoopShownQueue::SetClock(0, 0);
+    CoopShowDelay::Set(2, 0);
+    CoopShownQueue::SetOn(false);
+}
+
+// fix-grass-far-refused-0152: the game takes a slot back the same frame and gives it out again, so in one walk two
+// queue entries name one slot. The second read of another game's cut went out as ours, from wherever it was cut.
+TEST_CASE("grass: a replay of another game's cuts through reused slots sends none of them back") {
+    FakeGame g;
+    Setup(g);
+    CoopWorld::GrassSync grass;
+    (void)grass.Look(g.Reader(), kMain, "HyruleField_Child", 1000);
+    (void)grass.Look(g.Reader(), kMain, "HyruleField_Child", 3000);
+    for (int i = 0; i < 64; ++i) {
+        proto::GrassCut c = Sword();
+        c.position[0] += 200.0f + static_cast<float>(i);
+        grass.Receive(c);
+    }
+    const std::uint64_t block = 0x2100009000;
+    (void)grass.Step(g, false, 0, 3010);  // malloc
+    auto call = grass.Step(g, true, block, 3010);
+    std::size_t sent = 0;
+    std::uint64_t now = 3010;
+    for (int frame = 0; frame < 10; ++frame) {
+        for (std::uint64_t slot = 0; call; ++slot) {
+            CoopWorld::GrassSync::Slot made{};
+            REQUIRE(g.Read(block, made.data(), made.size()));
+            GameCuts(g, slot, made);  // slots 0 to 7 again each frame
+            call = grass.Step(g, true, 1, now);
+        }
+        now += 16;
+        if (frame % 2 == 1) {  // a walk every other frame: 16 entries, 8 slots
+            sent += grass.Look(g.Reader(), kMain, "HyruleField_Child", now).size();
+        }
+        call = grass.Step(g, false, 0, now);
+    }
+    CHECK(grass.Made() == 64);
+    CHECK(sent == 0);
+}
+
+TEST_CASE("world: a change the server would refuse as far from our Link is not sent") {
+    const proto::Vec3 link{100.0f, 0.0f, 0.0f};
+    proto::GrassCut cut = Sword();
+    cut.position = {170.0f, 0.0f, 0.0f};
+    CHECK(CoopWorld::ServerTakes(cut, link));
+    CHECK_FALSE(CoopWorld::ServerTakes(cut, std::nullopt));  // no Link of ours: not our cut
+    cut.position[0] = 176.0f;
+    CHECK_FALSE(CoopWorld::ServerTakes(cut, link));
+    proto::WorldMove move;
+    move.position = {176.0f, 0.0f, 0.0f};
+    CHECK_FALSE(CoopWorld::ServerTakes(move, link));
+    proto::WorldBreak broken;
+    broken.position = {179.0f, 0.0f, 0.0f};
+    CHECK(CoopWorld::ServerTakes(broken, link));
+    CHECK(CoopWorld::ServerTakes(broken, std::nullopt));
+    broken.position[0] = 181.0f;
+    CHECK_FALSE(CoopWorld::ServerTakes(broken, link));
+    proto::WorldPlace place;
+    place.position = {181.0f, 0.0f, 0.0f};
+    CHECK_FALSE(CoopWorld::ServerTakes(place, link));
+    CHECK(CoopWorld::ServerTakes(proto::SignCut{}, link));
 }
 
 TEST_CASE("grass: at most eight cuts a frame, the rest the next frame") {
@@ -1106,6 +1210,37 @@ TEST_CASE("doors: a door Bool for a lock with a record already, not loaded, or o
     }
 }
 
+TEST_CASE("doors: Ganondorf's chain lock is each player's own, the other boss locks are the group's") {
+    // Obj_DoorChainLock_A_02 13270606936311844433: his door lets a player in by the chain's own event only.
+    constexpr std::uint64_t kOwn = 13270606936311844433ull;
+    constexpr std::uint64_t kOwnRush = 7934496846596328412ull;  // the same door in the boss rush
+    constexpr std::uint64_t kGroup = 2416674380212775721ull;  // the Dream World's boss door
+    const auto at = [](std::uint64_t lock) {
+        return std::vector<Seen>{Thing(0x100, lock, std::nullopt, "Obj_DoorChainLock_A_02")};
+    };
+    for (const std::uint64_t lock : {kOwn, kOwnRush, kGroup}) {
+        CAPTURE(lock);
+        const bool shared = lock == kGroup;
+        // Opened here: only the group's goes out.
+        WorldSync opener;
+        TempleWalk(opener, 1000, at(lock));
+        TempleWalk(opener, 5000, at(lock));
+        std::size_t sent = 0;
+        for (std::uint64_t t = 5100; t < 8000; t += 100) sent += TempleWalk(opener, t, {}).send.size();
+        CHECK(sent == (shared ? 1u : 0u));
+        // Opened elsewhere (an older game still sends it): no record here for ours.
+        WorldSync other;
+        TempleWalk(other, 1000, at(lock));
+        other.Receive(BreakOf(lock, proto::world_break::kept, kTemple));
+        TempleWalk(other, 1100, at(lock));
+        CHECK(other.Broken(lock) == shared);
+        WorldSync by_bool;
+        TempleWalk(by_bool, 1000, at(lock));
+        by_bool.DoorOpenedElsewhere(lock, 1, 1100 * kMs);
+        CHECK(by_bool.Broken(lock) == shared);
+    }
+}
+
 TEST_CASE("doors: a boss lock opened elsewhere is never lent a small key") {
     // Obj_DoorChainLock_A_02 2416674380212775721, the Dream World boss door 0xddd94d9d (lock_doors.py): it opens on the
     // boss key and spends no small key, so a lent one was only taken back again.
@@ -1275,6 +1410,31 @@ TEST_CASE("world: a grass tuft cut by another player is deleted when life 0 leav
     Walk(w, 5300 * kMs, {Thing(0x100, 0x11, 0, kTuft)});
     CHECK(w.Removes().empty());
     Walk(w, 5500 * kMs, {Thing(0x100, 0x11, 0, kTuft)});
+    CHECK(w.Removes() == std::vector<std::uint64_t>{0x100});
+}
+
+TEST_CASE("world: a thing ending by its own end is not broken, deleted or moved a second time (issue 177)") {
+    WorldSync w;
+    const char* ice = "Obj_RedIce_A_01";
+    const char* floor = "Obj_InsideTheDekuTree_FallingFloor_A_01";
+    const auto walk = [&](std::uint64_t ms, float y) {
+        return Walk(w, ms * kMs, {Thing(0x100, 0x11, std::nullopt, ice),
+                                  Thing(0x200, 0x12, std::nullopt, floor, {2.0f, y, 3.0f})});
+    };
+    walk(1000, 2.0f);
+    walk(5000, 2.0f);
+    w.SetEnding({0x100, 0x200});
+    w.Receive(BreakOf(0x11));
+    std::size_t sent = 0;
+    for (std::uint64_t t = 5100; t < 7000; t += 100) {  // it falls here, by its own AI
+        const auto out = walk(t, 2.0f - static_cast<float>(t - 5000) * 0.01f);
+        sent += Sent<proto::WorldMove>(out).size() + Sent<proto::WorldPlace>(out).size();
+        CHECK(w.Removes().empty());  // red ice has no life: deleted 0.4 s after the break before
+    }
+    CHECK(sent == 0);
+    // Not ended by itself after all: the break is made as before.
+    w.SetEnding({});
+    for (std::uint64_t t = 7000; t < 7700; t += 100) walk(t, -18.0f);
     CHECK(w.Removes() == std::vector<std::uint64_t>{0x100});
 }
 
@@ -2342,6 +2502,157 @@ TEST_CASE("world: hammer pillars fall for everyone and are never moved or delete
     CHECK(c.Removes().empty());
 }
 
+// sync-holes-sweep-0152 p5: the falling icicles are fallers. A break (a hit, or the shatter that ends a fall over our
+// Link) is sent once; the fall itself is never a move. Another game's break writes life 0 here, never a delete.
+TEST_CASE("world: sync-holes p5: an icicle's break is shared, its fall never") {
+    const char* const kIcicle = "Obj_FallingIcicle_A_01";
+    for (const char* name : {kIcicle, "Obj_FallingIcicle_A_02"}) {
+        CAPTURE(name);
+        CHECK(CoopWorld::IsFaller(name));
+        CHECK(CoopWorld::IsWorldObject(name));  // the walk hands it to WorldSync
+        CHECK_FALSE(CoopWorld::IsBreakable(name));  // no copy, no owner samples, no DAMAGE
+        CHECK_FALSE(CoopObjects::IsShared(name));
+        CHECK_FALSE(CoopWorld::IsMovable(name));
+        CHECK_FALSE(CoopWorld::IsShifter(name));
+    }
+    CHECK_FALSE(CoopWorld::IsFaller("Land_IceCave_Icicles_B_01"));  // scenery
+
+    // Ours, hit while hanging: one break, no move.
+    WorldSync a;
+    Walk(a, 1000 * kMs, {Thing(0x100, 0x11, 4, kIcicle)});
+    REQUIRE(Sent<proto::WorldBreak>(Walk(a, 1100 * kMs, {Thing(0x100, 0x11, 0, kIcicle)})).size() == 1);
+
+    // Ours, it fell over our Link and shattered there (gone from the walk 0.5 m over him): the fall sends nothing,
+    // its end is the break, once.
+    WorldSync f;
+    std::size_t breaks = 0;
+    for (std::uint64_t t = 1000; t <= 1400; t += 100) {
+        const float y = 6.0f - static_cast<float>(t - 1000) / 100.0f;  // 6 m -> 2 m
+        const auto out = Walk(f, t * kMs, {Thing(0x200, 0x22, 4, kIcicle, proto::Vec3{1.0f, y, 4.0f})});
+        CHECK(Sent<proto::WorldMove>(out).empty());
+        CHECK(Sent<proto::WorldPlace>(out).empty());
+        breaks += Sent<proto::WorldBreak>(out).size();
+    }
+    for (std::uint64_t t = 1500; t < 6000; t += 100) {
+        const auto out = Walk(f, t * kMs, {});
+        CHECK(Sent<proto::WorldMove>(out).empty());
+        breaks += Sent<proto::WorldBreak>(out).size();
+    }
+    CHECK(breaks == 1);
+    CHECK(f.Removes().empty());
+
+    // Another player's: life 0 written (its own break plays), again each second while it hangs, never deleted.
+    WorldSync b;
+    Walk(b, 1000 * kMs, {Thing(0x100, 0x11, 4, kIcicle)});
+    Walk(b, 5000 * kMs, {Thing(0x100, 0x11, 4, kIcicle)});
+    b.Receive(BreakOf(0x11));
+    auto out = Walk(b, 5100 * kMs, {Thing(0x100, 0x11, 4, kIcicle)});
+    REQUIRE(out.lives.size() == 1);
+    CHECK(out.lives[0].address == 0x100);
+    CHECK(out.lives[0].life == 0);
+    CHECK(out.send.empty());
+    CHECK(Walk(b, 6200 * kMs, {Thing(0x100, 0x11, 4, kIcicle)}).lives.size() == 1);  // again
+    for (std::uint64_t t = 6300; t < 9000; t += 100) {
+        out = Walk(b, t * kMs, {Thing(0x100, 0x11, 0, kIcicle)});  // broken
+        CHECK(out.lives.empty());
+        CHECK(Sent<proto::WorldMove>(out).empty());
+    }
+    CHECK(b.Removes().empty());
+}
+
+// census-families-rest-0152 p12: a palm fruit is a breakable (one break, one roll) that is never moved: it hangs from
+// its palm's bone in every game, and its sway and fall are each game's own.
+TEST_CASE("world: census p12: a palm fruit's break is shared once, its fall never") {
+    const char* const kFruit = "Obj_Gerudo_PalmFruit_A_01";
+    CHECK(CoopWorld::IsHungFruit(kFruit));
+    CHECK_FALSE(CoopWorld::IsHungFruit("Obj_Gerudo_PalmTree_A_01"));
+    CHECK(CoopWorld::IsWorldObject(kFruit));
+    CHECK_FALSE(CoopWorld::IsFaller(kFruit));
+    CHECK_FALSE(CoopWorld::IsMovable(kFruit));
+
+    // Shot while it hangs: one break.
+    WorldSync a;
+    Walk(a, 1000 * kMs, {Thing(0x100, 0x11, 1, kFruit)});
+    REQUIRE(Sent<proto::WorldBreak>(Walk(a, 1100 * kMs, {Thing(0x100, 0x11, 0, kFruit)})).size() == 1);
+
+    // Our Link hit the palm: the fruit falls 4 m and goes where it lands. The fall sends nothing, its end is one break.
+    // A pot that moved so near our Link would be sent as moved.
+    WorldSync f;
+    std::size_t breaks = 0;
+    for (std::uint64_t t = 1000; t <= 1400; t += 100) {
+        const float y = 6.0f - static_cast<float>(t - 1000) / 100.0f;
+        const auto out = Walk(f, t * kMs, {Thing(0x200, 0x22, 1, kFruit, proto::Vec3{1.0f, y, 4.0f})});
+        CHECK(Sent<proto::WorldMove>(out).empty());
+        CHECK(Sent<proto::WorldPlace>(out).empty());
+        CHECK_FALSE(f.MovesHere(0x200));
+        breaks += Sent<proto::WorldBreak>(out).size();
+    }
+    for (std::uint64_t t = 1500; t < 6000; t += 100) {
+        const auto out = Walk(f, t * kMs, {});
+        CHECK(Sent<proto::WorldMove>(out).empty());
+        breaks += Sent<proto::WorldBreak>(out).size();
+    }
+    CHECK(breaks == 1);
+
+    // Another player's: life 0 written once, nothing sent back, nothing deleted when it breaks.
+    WorldSync b;
+    Walk(b, 1000 * kMs, {Thing(0x100, 0x11, 1, kFruit)});
+    Walk(b, 5000 * kMs, {Thing(0x100, 0x11, 1, kFruit)});
+    CHECK_FALSE(b.BreakWritten(0x100));
+    b.Receive(BreakOf(0x11));
+    auto out = Walk(b, 5100 * kMs, {Thing(0x100, 0x11, 1, kFruit)});
+    REQUIRE(out.lives.size() == 1);
+    CHECK(out.lives[0].address == 0x100);
+    CHECK(out.lives[0].life == 0);
+    CHECK(out.send.empty());
+    CHECK(b.BreakWritten(0x100));
+    out = Walk(b, 5200 * kMs, {Thing(0x100, 0x11, 0, kFruit)});
+    CHECK(out.lives.empty());
+    CHECK(out.send.empty());
+    CHECK(b.Removes().empty());
+
+    // A player who comes later: gone from the palm at once, no break and no drop of its own.
+    WorldSync c;
+    c.Receive(BreakOf(0x11));
+    out = Walk(c, 1000 * kMs, {Thing(0x100, 0x11, 1, kFruit)});
+    CHECK(out.lives.empty());
+    const auto gone = c.Removes();
+    CHECK(std::find(gone.begin(), gone.end(), 0x100) != gone.end());
+}
+
+// census-families-rest-0152 p12 review: a thrower's moves and its break in one walk of ours still name it the mover (its
+// game rolls the drop, not ours); a break in place, or one after the thing was put down, does not.
+TEST_CASE("world: census p12: a throw whose moves come with its break is still its mover's") {
+    const auto moved = [](bool moves, std::uint8_t mover, bool place) {
+        WorldSync w;
+        Walk(w, 1000 * kMs, {Thing(0x100, 0x11, 1, "Obj_Pot_A_01")});
+        Walk(w, 5000 * kMs, {Thing(0x100, 0x11, 1, "Obj_Pot_A_01")});
+        if (moves) {
+            w.Receive(MoveOf(0x11, 5010 * kMs, 1.2f, mover));
+            w.Receive(MoveOf(0x11, 5060 * kMs, 1.5f, mover));
+        }
+        if (place) {
+            proto::WorldPlace p;
+            p.scene = kScene;
+            p.hash = 0x11;
+            p.player_number = mover;
+            p.position = {1.5f, 2.0f, 3.0f};
+            w.Receive(p);
+        }
+        auto b = BreakOf(0x11);
+        b.player_number = 1;
+        w.Receive(b);
+        const auto out = Walk(w, 5100 * kMs, {Thing(0x100, 0x11, 1, "Obj_Pot_A_01")});
+        CHECK(out.lives.size() == 1);
+        CHECK(w.BreakWritten(0x100));
+        return w.MovedByOther(0x100, 5100 * kMs);
+    };
+    CHECK(moved(true, 1, false));
+    CHECK_FALSE(moved(false, 1, false));  // broken in place
+    CHECK_FALSE(moved(true, 2, false));   // someone else's old moves
+    CHECK_FALSE(moved(true, 1, true));    // put down first
+}
+
 // ------------------------------------------------- breakables-2
 
 namespace {
@@ -2848,6 +3159,75 @@ TEST_CASE("world: a key that goes 1 with no break at all still takes the Skulltu
     CHECK_FALSE(Removed(w, 0x400));
 }
 
+TEST_CASE("world: a randomizer seed's Gold Skulltula drop is its token (audit-rando-coop-locations-0152)") {
+    // OOTRR shuffle_skulltulas: the Skulltula drops "<pickup>_GS" (or a hanging "_GH") in place of its
+    // token; only its pick-up saves the Skulltula. Before, only
+    // "Obj_Token_Gold" was a token here, so another game's copy of a seed item stayed and was taken twice.
+    CHECK(CoopWorld::IsGoldToken("Obj_Rupee_Red_GS"));
+    CHECK(CoopWorld::IsGoldToken("Obj_Hookshot_GS"));
+    CHECK(CoopWorld::IsGoldToken("Obj_Heart_Piece_GH"));
+    CHECK_FALSE(CoopWorld::IsGoldToken("Obj_Token_Gold_Fall"));  // a pot's token, no Skulltula's
+    CHECK(CoopWorld::IsSeedGoldDrop("Obj_Token_Gold_GS"));
+    CHECK_FALSE(CoopWorld::IsSeedGoldDrop("Obj_Token_Gold"));
+    CHECK_FALSE(CoopWorld::IsGoldToken("Obj_GS"));
+    CHECK_FALSE(CoopWorld::IsGoldToken("Enemy_Skulltula_Gold_GS"));
+    CHECK_FALSE(CoopWorld::IsGoldToken("Obj_Rupee_Red"));
+    CHECK_FALSE(CoopWorld::IsGoldToken("Obj_Heart_Piece"));
+
+    const char* const kDrop = "Obj_Hookshot_GS";
+    const proto::Vec3 at{1.0f, 2.5f, 3.0f};
+    {   // A takes it: its taking goes out once, under the Skulltula's token id.
+        WorldSync a;
+        GraveWalk(a, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        const auto first = GraveWalk(a, 1100 * kMs, {Thing(0x200, 0, std::nullopt, kDrop, at)});
+        bool said = false;
+        for (const auto& n : first.notes) {
+            said = said || n.find("randomizer: Obj_Hookshot_GS is a Gold Skulltula's seed item") != std::string::npos;
+        }
+        CHECK(said);
+        std::vector<proto::WorldBreak> sent;
+        for (std::uint64_t t = 1200; t <= 2700; t += 100) {
+            for (const auto& b : Sent<proto::WorldBreak>(GraveWalk(a, t * kMs, {}))) {
+                sent.push_back(b);
+            }
+        }
+        REQUIRE(sent.size() == 1);
+        CHECK(sent[0].hash == CoopWorld::TokenId(kGoldHash));
+    }
+    {   // One we deleted ourselves with nothing saved (coop_gs_item.h, the NET): not taken, nothing sent, and the
+        // Skulltula's next item stays (design-rando-ammo-no-room-0152).
+        WorldSync a;
+        GraveWalk(a, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        GraveWalk(a, 1100 * kMs, {Thing(0x200, 0, std::nullopt, kDrop, at)});
+        a.NotTaken(0x200);
+        a.NotTaken(0x999);  // (not known: nothing)
+        for (std::uint64_t t = 1200; t <= 2700; t += 100) {
+            CHECK(Sent<proto::WorldBreak>(GraveWalk(a, t * kMs, {})).empty());
+        }
+        GraveWalk(a, 20000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        GraveWalk(a, 20100 * kMs, {Thing(0x300, 0, std::nullopt, kDrop, at)});
+        CHECK_FALSE(Removed(a, 0x300));
+    }
+    {   // B's own copy (its Skulltula's shared death made one there too) goes on A's break.
+        WorldSync b;
+        GraveWalk(b, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        GraveWalk(b, 1100 * kMs, {Thing(0x200, 0, std::nullopt, kDrop, at)});
+        proto::WorldBreak taken = BreakOf(CoopWorld::TokenId(kGoldHash), 0, kGrave);
+        taken.position = at;
+        b.Receive(taken);
+        GraveWalk(b, 1200 * kMs, {Thing(0x200, 0, std::nullopt, kDrop, at)});
+        CHECK(Removed(b, 0x200));
+    }
+    {   // The key alone (no break seen: a pick-up within one walk) takes B's copy away too.
+        WorldSync b;
+        GraveWalk(b, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        GraveWalk(b, 1100 * kMs, {Thing(0x100, kGoldHash, 0, kGold, kGoldAt), Thing(0x200, 0, std::nullopt, kDrop, at)});
+        b.TakenKey(kGoldHash);
+        GraveWalk(b, 1200 * kMs, {Thing(0x200, 0, std::nullopt, kDrop, at)});
+        CHECK(Removed(b, 0x200));
+    }
+}
+
 TEST_CASE("world: a new session forgets what the last save took (review of #257)") {
     // A player reconnects and loads a different save: the taken sets of the
     // session before must not delete the Gold Skulltulas that save never took
@@ -2930,6 +3310,40 @@ TEST_CASE("world: both players take the same token at once: one token goes back"
     for (std::uint64_t t = 1500; t <= 3000; t += 100) {
         CHECK(Sent<proto::WorldBreak>(GraveWalk(a, t * kMs, {})).empty());
     }
+}
+
+TEST_CASE("world: a seed's token out of a pot next to a taken Gold Skulltula stays (audit-rando-coop-locations-0152)") {
+    WorldSync w;
+    GraveWalk(w, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+    w.TakenKey(kGoldHash);
+    GraveWalk(w, 1100 * kMs, {});
+    const auto pot = Thing(0x300, 0, std::nullopt, "Obj_Token_Gold_Fall", kGoldAt);
+    GraveWalk(w, 1200 * kMs, {pot});
+    CHECK_FALSE(Removed(w, 0x300));
+    // And its pick-up is no Skulltula's: nothing goes out for it.
+    for (std::uint64_t t = 1300; t <= 2700; t += 100) {
+        CHECK(Sent<proto::WorldBreak>(GraveWalk(w, t * kMs, {})).empty());
+    }
+}
+
+TEST_CASE("world: both take a seed's Gold Skulltula item at once: only a token gives a count back "
+          "(audit-rando-coop-locations-0152)") {
+    // A Hookshot raised no token count: giving a token back for it took one from the group.
+    const auto race = [](const char* drop) {
+        WorldSync a;
+        const proto::Vec3 at{1.0f, 2.5f, 3.0f};
+        GraveWalk(a, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        GraveWalk(a, 1100 * kMs, {Thing(0x200, 0, std::nullopt, drop, at)});
+        GraveWalk(a, 1200 * kMs, {});
+        GraveWalk(a, 1300 * kMs, {});  // taken: held
+        a.Receive(BreakOf(CoopWorld::TokenId(kGoldHash), 0, kGrave));
+        return GraveWalk(a, 1400 * kMs, {}).give_back;
+    };
+    CHECK(race("Obj_Hookshot_GS").empty());
+    CHECK(race("Obj_Heart_Piece_GH").empty());
+    const auto back = race("Obj_Token_Gold_GS");
+    REQUIRE(back.size() == 1);
+    CHECK(back[0] == CoopWorld::kTokenCount);
 }
 
 TEST_CASE("world: a token's count is given back once, and its placement key is the game's") {
@@ -3682,6 +4096,55 @@ TEST_CASE("world: a trigger keeper waits for another game's moves, rest place an
     CHECK(felled.lives[0].life == 0);
 }
 
+// fix-deku-blocks-0152 (handout 3.1): a block tied to a puzzle jingle (the Deku Tree's block onto its web room's step
+// switch) did not move for the other player: the keeper held all of another game's moves until our game played the
+// event. Now a keeper with a step switch follows the moves away from it; only the stretch onto the switch waits.
+TEST_CASE("world: a trigger keeper with a step switch follows another game's moves away from it") {
+    WorldSync w;
+    w.SetTriggerKeepers({0x50});
+    w.SetTriggerSpots({{0x50, {20.0f, 2.0f, 3.0f}}});
+    Walk(w, 1000 * kMs, {Thing(0x100, 0x50, std::nullopt, kBox)});
+    w.Receive(MoveOf(0x50, 2000 * kMs, 2.0f));
+    w.Receive(MoveOf(0x50, 2100 * kMs, 3.0f));
+    const auto far = Walk(w, 2200 * kMs, {Thing(0x100, 0x50, std::nullopt, kBox)});
+    CHECK(std::any_of(far.notes.begin(), far.notes.end(),
+                      [](const std::string& n) { return n.find("moved by another player") != std::string::npos; }));
+    std::vector<CoopObjects::PoseWrite> poses;
+    w.Poses(2300 * kMs, poses);
+    CHECK(!poses.empty());
+    const auto at = [](float x) { return Thing(0x100, 0x50, std::nullopt, kBox, {x, 2.0f, 3.0f}); };
+    // The mover rests at 5 (a grid place), then pushes on.
+    w.Receive(PlaceOf(0x50, 5.0f));
+    Walk(w, 2300 * kMs, {at(3.0f)});
+    w.Receive(MoveOf(0x50, 2900 * kMs, 17.0f));
+    Walk(w, 3000 * kMs, {at(17.0f)});
+    // The stretch onto the switch: not followed, nor its rest place on it, until our game played the event. Our copy
+    // is in the middle of the push (17): it goes back to the mover's last rest place (5), no fix or anchor at 17.
+    w.Receive(MoveOf(0x50, 3100 * kMs, 18.5f));
+    const auto near = Walk(w, 3200 * kMs, {at(17.0f)});
+    CHECK(near.blocks.empty());
+    poses.clear();
+    w.Poses(3250 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(5.0f));
+    CHECK(std::any_of(near.notes.begin(), near.notes.end(), [](const std::string& n) {
+        return n.find("waits (move onto its switch)") != std::string::npos;
+    }));
+    w.Receive(PlaceOf(0x50, 20.0f));
+    const auto back = Walk(w, 3800 * kMs, {at(5.0f)});
+    REQUIRE(back.blocks.size() == 1);
+    CHECK(back.blocks[0].to[0] == doctest::Approx(5.0f));
+    Walk(w, 6000 * kMs, {at(5.0f)});
+    poses.clear();
+    w.Poses(6100 * kMs, poses);
+    CHECK(poses.empty());
+    w.SetTriggerKeepers({});
+    Walk(w, 7000 * kMs, {at(5.0f)});
+    w.Poses(7100 * kMs, poses);
+    REQUIRE(poses.size() == 1);
+    CHECK(poses[0].position[0] == doctest::Approx(20.0f));
+}
+
 // Row 166 (0.11.6 Dodongo playtest): a block whose room loaded after another player pushed it is first seen where
 // the map put it, then put at the shared rest; our player never touched it, so its fix is untouched.
 TEST_CASE("world: row 166: a block first seen after another's push gives an untouched fix") {
@@ -3777,6 +4240,119 @@ void CopyGoesWithNoDeath(WorldSync& b) {
     b.OweToken(kGoldHash, kGoldAt, 1100 * kMs);
 }
 } // namespace
+
+TEST_CASE("world: a seed with shuffled Skulltulas gets no vanilla token made here (audit-rando-coop-locations-0152)") {
+    CoopGoldMode::ResetForTest();
+    struct Seed {
+        Seed() { CoopShopSale::SetSeedTokensElsewhere(true); }
+        ~Seed() { CoopShopSale::SetSeedTokensElsewhere(false); }
+    } seed;
+    WorldSync b;
+    CopyGoesWithNoDeath(b);
+    for (std::uint64_t t = 1200; t < 1500 + WorldSync::kTokenOwedUs / 1000; t += 100) {
+        GraveWalk(b, t * kMs, {});
+        CHECK(b.MadeTokens().empty());
+    }
+}
+
+namespace {
+struct TokensMoved {  // a seed that places tokens off the Skulltulas
+    TokensMoved() { CoopShopSale::SetSeedTokensElsewhere(true); }
+    ~TokensMoved() { CoopShopSale::SetSeedTokensElsewhere(false); }
+};
+proto::DropSpawn Named(const char* actor, std::uint64_t placement = kGoldHash) {
+    proto::DropSpawn d;
+    d.player_number = 1;
+    d.id = {proto::ObjectKind::made, 1, placement};
+    d.scene = kGrave;
+    d.actor = actor;
+    d.position = kGoldAt;
+    d.flags = proto::drop_spawn::sourced;
+    d.source = {proto::ObjectKind::placed, 0, placement};
+    return d;
+}
+} // namespace
+
+TEST_CASE("world: a seed's item at a Gold Skulltula is named to the other games (fix-rando-owed-token-item-0152)") {
+    CoopGoldMode::ResetForTest();
+    const Seen item = Thing(0x200, 0, std::nullopt, "Obj_Hookshot_GS", kGoldAt);
+    const auto named = [&](WorldSync& a, std::uint64_t t) { return Sent<proto::DropSpawn>(GraveWalk(a, t * kMs, {item})); };
+    {
+        TokensMoved seed;
+        WorldSync a;
+        GraveWalk(a, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+        const auto first = named(a, 1100);
+        REQUIRE(first.size() == 1);
+        CHECK(first[0].actor == "Obj_Hookshot_GS");
+        CHECK(first[0].source == proto::ObjectId{proto::ObjectKind::placed, 0, kGoldHash});
+        CHECK(first[0].flags == proto::drop_spawn::sourced);
+        CHECK(named(a, 1200).empty());  // once
+        a.Receive(proto::DropAsk{3, kGrave});
+        CHECK(named(a, 1300).size() == 1);  // again for a player who came in
+        CHECK(named(a, 1400).empty());
+    }
+    WorldSync plain;  // no seed, or every token at its Skulltula: nothing to name
+    GraveWalk(plain, 1000 * kMs, {Thing(0x100, kGoldHash, 1, kGold, kGoldAt)});
+    CHECK(named(plain, 1100).empty());
+}
+
+TEST_CASE("world: the owed drop of a seed's Gold Skulltula is the item its killer's game named") {
+    CoopGoldMode::ResetForTest();
+    TokensMoved seed;
+    for (const std::uint64_t word_at : {std::uint64_t{1300}, std::uint64_t{9000}}) {  // before it is due, and after
+        CAPTURE(word_at);
+        WorldSync b;
+        CopyGoesWithNoDeath(b);
+        std::uint64_t t = 1100;
+        while (b.MadeTokens().empty() && t < 20000) {
+            t += 100;
+            if (t == word_at) b.Receive(Named("Obj_Hookshot_GS"));
+            GraveWalk(b, t * kMs, {});
+        }
+        REQUIRE(b.MadeTokens().size() == 1);
+        CHECK(t >= word_at);
+        CHECK(t >= 1100 + WorldSync::kTokenOwedUs / 1000);
+        CHECK(b.MadeTokens()[0].name == "Obj_Hookshot_GS");
+        // Taken here: gone for the group, and the Skulltula's key is ours to write.
+        b.BindMadeToken(kGoldHash, 0x300);
+        const Seen item = Thing(0x300, 0, std::nullopt, "Obj_Hookshot_GS", kGoldAt);
+        GraveWalk(b, (t += 100) * kMs, {item});
+        GraveWalk(b, (t += 100) * kMs, {item});
+        std::size_t breaks = 0;
+        std::vector<std::uint64_t> keys;
+        for (int i = 0; i < 20; ++i) {
+            const auto out = GraveWalk(b, (t += 100) * kMs, {});
+            breaks += Sent<proto::WorldBreak>(out).size();
+            keys.insert(keys.end(), out.token_keys.begin(), out.token_keys.end());
+        }
+        CHECK(breaks == 1);
+        REQUIRE(keys.size() == 1);
+        CHECK(keys[0] == kGoldHash);
+    }
+}
+
+TEST_CASE("world: an owed seed item is not made when taken first, for another Skulltula's name, or for a wrong actor") {
+    CoopGoldMode::ResetForTest();
+    TokensMoved seed;
+    for (int kind = 0; kind < 3; ++kind) {
+        CAPTURE(kind);
+        WorldSync b;
+        CopyGoesWithNoDeath(b);
+        if (kind == 0) {
+            b.Receive(Named("Obj_Hookshot_GS"));
+            GraveWalk(b, 1200 * kMs, {});
+            b.TakenKey(kGoldHash);
+        } else if (kind == 1) {
+            auto other = Named("Obj_Hookshot_GS");
+            other.source.value = 0x1234;  // no Gold Skulltula
+            b.Receive(other);
+        } else {
+            b.Receive(Named("Enemy_Moblin"));
+        }
+        for (std::uint64_t t = 1300; t <= 12000; t += 100) GraveWalk(b, t * kMs, {});
+        CHECK(b.MadeTokens().empty());
+    }
+}
 
 TEST_CASE("world: Shared: a Skulltula killed in another game whose copy here made no token gets one made here") {
     CoopGoldMode::ResetForTest();

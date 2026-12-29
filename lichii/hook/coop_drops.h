@@ -95,6 +95,7 @@ struct MakerRow {
     bool moved_by_other = false;  // another game's live moves placed it within kQuietUs (WorldSync MovedByOther)
     bool died_by_word = false;    // its roller's word said it dead first: an owner's OBJECT_REMOVE dead, a mover's break
     std::string name;             // its actor kind (design-child-ids-0142 P2: a copy maker's own fill, CoopChildProbe)
+    bool no_loot = false;         // co-op takes it away itself (Gohma's extra larvae at her death): its rolls are stopped
     std::uint8_t awaited = 0;     // design-child-ids-0142 P2: the owner's slot words for its children not yet bound here
     bool operator==(const MakerRow&) const = default;
 };
@@ -107,9 +108,12 @@ enum class Verdict : std::uint8_t {
     owned,           // 5: we own it: pass, we roll
     lifeless,        // 6: a copy of a lifeless kind dies by our hand: pass, we roll
     copy,            // 7: any other copy: stop
+    no_loot,         // 0: co-op took it away, no player killed it: stop its rolls, a supply too
+                     // (only those tied to it: a Deku seed with no maker was still seen once, 2026-12-28)
 };
 inline Verdict VerdictOf(const MakerRow* row) {
     if (row == nullptr) return Verdict::unshared;
+    if (row->no_loot) return Verdict::no_loot;
     if (row->died_by_word) return Verdict::by_word;
     if (row->moved_by_us) return Verdict::moved_here;
     if (row->moved_by_other) return Verdict::moved_elsewhere;
@@ -117,7 +121,11 @@ inline Verdict VerdictOf(const MakerRow* row) {
     if (row->lifeless) return Verdict::lifeless;
     return Verdict::copy;
 }
-inline bool Stops(Verdict v) { return v == Verdict::by_word || v == Verdict::moved_elsewhere || v == Verdict::copy; }
+inline bool Stops(Verdict v) {
+    return v == Verdict::by_word || v == Verdict::moved_elsewhere || v == Verdict::copy || v == Verdict::no_loot;
+}
+// A stopped supply roll is still made, as its player's own; not one of a thing co-op took away.
+inline bool StopsCreate(Verdict v, bool supply) { return v == Verdict::no_loot || (Stops(v) && !supply); }
 inline const char* VerdictName(Verdict v) {
     switch (v) {
         case Verdict::unshared: return "unshared";
@@ -127,6 +135,7 @@ inline const char* VerdictName(Verdict v) {
         case Verdict::owned: return "ours";
         case Verdict::lifeless: return "a lifeless copy killed here";
         case Verdict::copy: return "a copy";
+        case Verdict::no_loot: return "taken away by co-op";
     }
     return "?";
 }
@@ -208,6 +217,28 @@ private:
     std::map<std::uint64_t, MakerRow> rows_;
     std::deque<RollSource> rolls_;
 };
+// Verdict rule 2 for a WORLD_BREAK written into one of our actors: is it the roller's word? Decided once, in the walk
+// it is written. Not for a thing we own that nobody else moves: that is a copy's break told to its owner, the
+// breaker's own roll was stopped (rule 7) and ours is the only one (rule 5; without this neither game rolled and a pot
+// or a palm fruit broken by a player whose game does not own it left no rupee). Kept until the actor goes: an owner
+// that broke its own thing may hand us the id before our copy is done breaking (a crate takes seconds).
+class BreakWords {
+public:
+    bool IsWord(std::uint64_t address, bool written, bool owned, bool moved_by_other) {
+        if (!written) {
+            words_.erase(address);
+            return false;
+        }
+        return words_.emplace(address, !owned || moved_by_other).first->second;
+    }
+    // Forgets the actors that are no longer in the walk's rows.
+    void Keep(const std::map<std::uint64_t, MakerRow>& rows) {
+        std::erase_if(words_, [&rows](const auto& w) { return !rows.contains(w.first); });
+    }
+
+private:
+    std::map<std::uint64_t, bool> words_;
+};
 inline Makers& TheMakers() {
     static Makers makers;
     return makers;
@@ -227,6 +258,14 @@ struct Seen {
     // The placement hash of a placed drop (bush and grass loot: every game
     // has its own, same hash); 0 for one the game made.
     std::uint64_t hash = 0;
+};
+
+// A pickup our game makes for our own player alone (a Trial of Courage supply, coop_rogue_prop_game.h). address: its
+// actor, 0 while the director still makes it (then: this name, near this place).
+struct LocalPickup {
+    std::uint64_t address = 0;
+    std::string name;
+    Vec3 position{};
 };
 
 // A copy for the spawn director to make. `release`: it is made and known;
@@ -285,7 +324,10 @@ public:
               std::vector<coop::protocol::Message>& send, std::vector<Create>& creates,
               std::vector<Remove>& removes);
 
-    void Reset();
+    // Out of the session: everything forgotten, the server's clock too.
+    // `keep_unloaded`: the session ended but the scene did not, so its unloaded actors can still be listed again.
+    void Reset(bool keep_unloaded = false);
+    void ForgetUnloaded();
 
     // design-drop-owner-roll-0142 P1: our game's own rolls that passed the create wrap's verdict (Makers::TakeRolls),
     // before Tick: a fresh own drop of that name at that place (kRollAtM) is announced sourced.
@@ -303,6 +345,10 @@ public:
     // design-copy-giveup-retry-0141 phase 2: our create keys (Create::key) the spawn director gave up (its
     // CreateState given_up), told before each Tick. Such a drop is away here (a ghost kept for its late actor).
     void SetGivenUp(std::set<std::uint64_t> keys) { given_up_ = std::move(keys); }
+    // fix-trial-prop-base-run-faults-0152, before each Tick: such an actor is no roll of our game: never told, its
+    // pickup neither.
+    void SetLocalPickups(std::vector<LocalPickup> pickups) { local_pickups_ = std::move(pickups); }
+    static constexpr float kLocalPickupM = 2.0f;  // one still being made, on the list before its maker knows it
 
     // For tests and logs.
     std::size_t Live() const;       // drops this game shows or is making
@@ -367,6 +413,7 @@ private:
     static bool Clash(const Drop& a, const Drop& b);
     void Sort(Drop& x, std::uint64_t now_us, std::vector<Remove>& removes);
     void Personal(Drop& d, std::uint64_t now_us, std::vector<Remove>& removes);
+    void ForgetScene(bool keep_unloaded);  // another scene: its drops and waits, not the clock
     // Our own roll with no source (TakeSource none): adopted as another game's drop for the same thing, kept as our
     // player's own supply, deleted (beaten), or told unsourced.
     void Unsourced(const Seen& s, std::uint64_t now_us, std::vector<Remove>& removes);
@@ -421,6 +468,7 @@ private:
     std::set<std::uint64_t> old_;  // on the list at the first walk of a scene
     // Our own rolls left alone while listed, never told: our player's own supply roll (row 168, phase 2).
     std::set<std::uint64_t> own_;
+    std::vector<LocalPickup> local_pickups_;
     // design-drop-owner-roll-0142 phase 2: our supply rolls for a thing another game rolls, waiting (kAdoptWaitUs)
     // for the roller's drop of the same kind for that source.
     struct Waiting {
@@ -444,6 +492,7 @@ private:
         Vec3 position{};
     };
     std::map<std::uint64_t, Unloaded> unloaded_;
+    std::string unloaded_scene_;  // the scene they are of, once the session ended there
     static constexpr std::size_t kMaxUnloaded = 1024;
     std::uint64_t counter_ = 0;
     std::uint64_t next_key_ = 1;
@@ -502,5 +551,7 @@ void Frame(Core::System& system, coop::host::Session* session,
 void OnEvent(const coop::net::Event& event);
 // Present thread, after Frame: our own Link's pickups since the last call (Sync::TakePicked; design-shared-pickups-0143).
 std::vector<Sync::Picked> TakePicked();
+// Any thread, whenever they change (each walk that has any): the pickups made for our own player alone.
+void SetLocalPickups(std::vector<LocalPickup> pickups);
 
 } // namespace CoopDrops

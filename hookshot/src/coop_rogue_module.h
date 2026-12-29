@@ -14,7 +14,7 @@
 //
 // The run (P1a, solo; coop_rogue_run.h, design 4.1). The chat commands only with the dev switch; the menu rows (P1b) always:
 //   /trial start          refused with StartProblem's line, else the run's gather: the /trial kit trip, 60 frames
-//                         after the load the map change to the arena; in the arena the countdown (chat "get ready!",
+//                         after the load the map change to the arena; in the arena the countdown (the banner: "get ready!",
 //                         "3", "2", "1"), then "Wave 1". A trip step that fails before the run file is mounted cancels
 //                         the run (idle, a line); once it is mounted the run ends and the trip home starts.
 //   /trial xp <n>         (P1 levelup) n XP into the party's pool, as n kill points would.
@@ -26,6 +26,8 @@
 //                         pull-back place move onto a floor point he stood on: "rogue: edge pull-back <player>
 //                         ok|failed" (F7; needs LICHII_COOP_ROGUE_DEV=1 too, whose walk keeps the learned points).
 //   /trial time <h>       our clock to h:00 by the game's own setter (F5); a run file only, solo.
+//   /trial props [clear]  the hand test of a run's torches, chests and pots, in a run too; answered before this file's
+//                         OnChat (coop_hookshot.cpp LocalCommands, coop_rogue_prop_game.h).
 //   With LICHII_COOP_ROGUE_DEV=1 in a Hyrule Field scene the rogue walk adds 'rogue: field live N frame ms F
 //   samples/s S dropped D', 'rogue: far check awake a asleep s gone g' and 'rogue: ring fill asked A made M
 //   waited W' (coop_rogue_spawn.h, F1-F3).
@@ -34,8 +36,10 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "coop_rogue_run.h"
+#include "coop_save_first.h"
 
 namespace CoopRogueModule {
 
@@ -56,6 +60,7 @@ struct MenuTrial {
     int wave = 0;
     std::uint32_t elapsed_ms = 0;
     std::string arena;            // the scene the run is (or would be) fought in
+    std::uint8_t kit = 0;         // our own hero kit: this run's (also of one we left and may rejoin), else the next one's
     std::string problem;          // StartProblem now ("" Start can be pressed)
     std::string result;           // at the result: "Wave 5   3:07   14 kills" (design 4.5)
     bool record = false;          // and it is a new record
@@ -68,29 +73,60 @@ struct MenuTrial {
     int host_state = 0;
     int host_wave = 0;
     bool trip_busy = false;
+    bool never_in = false;   // design-trial-midrun-players-0152 P2: ... and we were never in it (Join run, not Rejoin run)
+    // design-trial-midrun-players-0152 P3: at the result, the run's owner gone: why ("" otherwise). Nobody chooses Again
+    // or Back: our game goes home by itself, Back at once (also with no session any more).
+    std::string orphan;
+    // design-trial-feats-0153: every feat in the table's order (coop_rogue_feats.h kFeats); empty: not offered here.
+    struct Feat {
+        std::uint8_t id = 0;
+        std::uint32_t have = 0;   // of the number its goal needs
+        bool done = false;
+    };
+    std::vector<Feat> feats = {};
+    bool weekly = false;          // the run is This week's Trial (ours, or the host's we are out of)
+    std::string week_arena;       // this week's arena
+    std::string week_problem;     // why This week's Trial cannot be started now ("" it can)
+    int week_wave = 0;            // our best wave this week with this party size (0: none)
 };
 MenuTrial MenuState();
 // coop-options.ini's trial_arena (the menu's Options, read each time the tab shows): the arena the next Start uses.
 // "" or a scene the run does not know: BarinadeStage (design-rogue-core 2's first).
 void SetArena(const std::string& scene);
+// Ends the worker that reads the story folder for MenuState and waits for it (co-op's stop, before any static goes).
+void StopStoryLooks();
 // Start run: refused with its line, else the trip (in game: autosave, title, run file, arena; on the title: Continue
 // first, then the same trip). End run: the run ends (the trip home).
-void MenuStart();
+// `weekly`: This week's Trial (coop_rogue_week.h): its seed and arena instead of a new seed and the picked arena.
+void MenuStart(bool weekly = false);
 void MenuEnd();
 // Again (P1c, at the result): a fresh run with the kit (Back is MenuEnd: the trip home).
 void MenuAgain();
 // design-trial-guest-page-0145 P2, a guest: Leave run (also the result's Back): the disconnect path (Run::Drop) asked by
-// the row: our trip home, the others play on. Rejoin run: the run we left is ours to take again (the mid-run join).
+// the row: our trip home, the others play on. Rejoin run: the run we left is ours to take again (the mid-run join);
+// Join run (design-trial-midrun-players-0152 P2: a run already on when we came): the same.
 void MenuLeave();
 void MenuRejoin();
 
 // ---- design-rogue-levelup P1 (coop_rogue_levels.h) ----
 // The run as the level glue sees it (any thread, never waits on the trip's steps): nothing while idle (one load).
+// design-trial-run-pages-0153 P3: who the gather waits for, as our game counts it (coop_rogue_module.cpp PartyNow): the
+// players (their split-screen seats too) not in the arena yet, and the names of those players.
+struct GatherWait {
+    int count = 0;
+    std::vector<std::string> names = {};
+};
 struct RunView {
     CoopRogue::RunInfo info;
     bool owner = true;      // solo / host: our game owns the run
     bool in_arena = false;  // trial_me phase in_arena (design-rogue-levelup: the pick screen is made from here on)
     bool left = false;      // a guest whose run ended by its own way out (Leave run, a lost link: GuestDrop), till home
+    // design-trial-run-pages-0153: at the result (the card's choices)
+    bool orphaned = false;    // the run's owner is gone: nobody chooses Again or Back
+    bool host_guest = false;  // our game owns the run, its session names another player the host: Back, never Again
+    bool waiting = false;     // P3: in the arena, but in the run only from the next wave (came while a wave ran)
+    GatherWait gather_wait = {};   // ... in the gather, once we are in the arena
+    std::optional<std::uint8_t> kit = std::nullopt;   // the hero kit this run's file was made with (none: not made yet)
 };
 std::optional<RunView> RunNow();
 // A kill's XP into the party's pool (design-rogue-hordes "OnKill(kind, elite, xp) to levelup's party pool"; host or
@@ -98,21 +134,13 @@ std::optional<RunView> RunNow();
 // Dev (until the hordes' director calls it): "/trial xp <n>" adds n.
 int AddXp(std::uint32_t points);
 
-// ---- Start run's wait for our game's save (KitSaving; rca-trial-levelup-crash-0144 fault 10) ----
-// No new save yet: give up? elapsed = since the ask, waited = menu shut with the gate not cooling, cooled = menu shut
-// while the gate refused for its cooldown alone, menu = the pause menu up (the game writes nothing under it, so none of
-// it counts against kSaveCapMs; past kSaveMenuCapMs the run is off with the menu's own line). Pure.
-inline constexpr std::uint64_t kSaveWaitMs = 10000;
-inline constexpr std::uint64_t kSaveCapMs = 60000;
-inline constexpr std::uint64_t kSaveCoolCapMs = 90000;
-inline constexpr std::uint64_t kSaveMenuCapMs = kSaveCoolCapMs;
-enum class SaveWait { wait, refused, menu };
-inline SaveWait KitSaveWait(std::uint64_t elapsed, std::uint64_t waited, std::uint64_t cooled, std::uint64_t menu) {
-    if (waited > kSaveWaitMs || waited + cooled > kSaveCoolCapMs) return SaveWait::refused;
-    if (menu > kSaveMenuCapMs) return SaveWait::menu;
-    const std::uint64_t held = cooled + menu;
-    return elapsed > held && elapsed - held > kSaveCapMs ? SaveWait::refused : SaveWait::wait;
-}
+// ---- Start run's wait for our game's save (KitSaving; rca-trial-levelup-crash-0144 fault 10): coop_save_first.h ----
+using CoopSaveFirst::kSaveCapMs;
+using CoopSaveFirst::kSaveCoolCapMs;
+using CoopSaveFirst::kSaveMenuCapMs;
+using CoopSaveFirst::kSaveWaitMs;
+using CoopSaveFirst::SaveWait;
+inline constexpr auto& KitSaveWait = CoopSaveFirst::Limit;
 
 // rca-trial-form-start-0144 (RC fault 14): Start run in an enemy form. The game takes our autosave ask but saves nothing
 // while our Link is the form's hidden Link, so the form ends first by the forms' own leave (CoopEnemyFormsGame::EndForm,

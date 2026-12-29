@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "coop/protocol/messages/base.hpp"
+#include "coop/protocol/messages/player.hpp"  // (PoseBone: OBJECT_POSE)
+#include "coop/protocol/messages/shooter.hpp"
 
 namespace coop::protocol {
 
@@ -88,7 +90,51 @@ enum class ObjectComponent : std::uint16_t {
   // count moves when its owner's slot plays (a new name, or the same name again), so a copy plays the owner's
   // repeat of the same animation once and never one the owner did not make. Older builds skip it by its length.
   anim_plays = 41,
+  // fix-boss-target-t2-0151 (protocol 28): the game's own kind of each `aim` hit (35) that has one: u8 count (1 to
+  // kMaxBossAimHits), then per hit u32 seq (one of component 35's, rising) and kStrikeKindWords x u32, the hit
+  // record's kind words (as `strike`). Sent only with `aim`; a hit without an entry has no kind (its game's plain
+  // hurt). Older builds skip it by its length.
+  aim_kinds = 42,
+  // fix-twinrova-beam: where the owner's boss turns its look-IK bones (BossLookIk).
+  look_ik = 45,
+  // fix-brain-root-null-c9a58-0152: which enemy its owner's game has at this placed id: u32 ActorKind of its actor name
+  // (never 0). A placed id is the placement's hash alone, and a game with other enemies there (a randomizer seed or a
+  // mod on one side only) took this one's moves: a brain verb its own AI has no case for is a crash. A copy of another
+  // kind takes nothing (CoopObjects::Sync, docs/objects.md). Older builds skip it by its length.
+  actor = 43,
+  // A boss's final rally volley: who has sent a ball back (ObjectState::rally_done). Older builds skip it by its
+  // length (no version change).
+  rally_done = 44,
+  // Issue 85: a player's arrow: the game's own arrow type it was made with (its actor parameter ShootableArrow_ArrowType:
+  // 0 plain, 1 fire, 2 ice, 6 light, others passed on unread), so its copies fly and burst in that element: u8. On the
+  // spawn and every sample once its owner read it, 0 too. Older builds skip it by its length.
+  arrow_type = 49,
+  // fix-twinrova-field: the ice or fire the owner's boss's shots left on the floor (ShotFields below). 46 to 48 and 50 are
+  // taken by other branches. Older builds skip it by its length (no version change).
+  shot_fields = 51,
+  // Who has hit a boss at this opening (ObjectState::boss_group). Older builds skip it by its length.
+  boss_group = 52,
 };
+
+// Component 52: who has hit a boss at this opening, from his owner (6 bytes: flags, opening, done, group).
+struct BossGroup {
+  static constexpr std::uint8_t kLast = 1;   // flags: the last opening, everyone of the group must hit
+  static constexpr std::uint8_t kTurns = 2;  // flags: the server lets her go at the players of `group` not in `done`
+  std::uint8_t flags = 0;                    // unknown bits are kept, not refused
+  std::uint8_t opening = 0;                  // the owner's count of openings, from 1 (0: none yet)
+  std::uint16_t done = 0;                    // bit n - 1: player n has hit
+  std::uint16_t group = 0;                   // bit n - 1: player n was up when his down began
+  bool last() const { return (flags & kLast) != 0; }
+  bool turns() const { return (flags & kTurns) != 0; }
+  bool operator==(const BossGroup&) const = default;
+};
+
+// Component 43's value: FNV-1a (32 bits) of the actor name, never 0.
+constexpr std::uint32_t ActorKind(std::string_view name) {
+  std::uint32_t h = 2166136261u;
+  for (const char c : name) h = (h ^ static_cast<std::uint8_t>(c)) * 16777619u;
+  return h != 0 ? h : 1;
+}
 
 struct ObjectLife {
   std::int32_t life = 0;
@@ -153,6 +199,8 @@ inline constexpr std::uint8_t kMaxSlotIndex = 31;
 // - recent holds the newest kMaxBossChanges changes, oldest first, in every
 //   sample, so a lost sample loses none and a copy makes every change once,
 //   in the owner's order.
+//   A move asked again with only its places moved replaces the one before it
+//   (a new seq, the older entry gone): a gap in the seqs is no lost change.
 // - brain_verb and action are the state now (the verb the owner's boss has,
 //   the last action asked): where a copy starts (it joined, the owner
 //   changed, or it missed more than recent holds), and what it is put back
@@ -284,83 +332,51 @@ struct BossVariants {
 // Whether a plug name may go on the wire (empty, or 1 to kMaxBossVariantChars printable ASCII characters).
 bool ValidVariantName(std::string_view name);
 
-// Component 30 (rows 222 and 286, protocol 18; 0.12.0 is the first release with it, so no bump): the calls a boss
-// part's Shooter took on its owner's game, the game's own three verbs (prepare wakes a kept bullet, shoot fires it,
-// sleep puts it back; hos_coop_boss_shooter.h). A copy runs the same calls through the same verbs
-// (lichii/hook/coop_boss_shooter.h), so the owner's game decides every shot. `asked`: the record the caller asked
-// (-1: the first free one); `index`: the record prepare took (else as asked). `tail` holds the params' plain words:
-// kBossShooterPrepareTail for prepare, kBossShooterShootTail for shoot (the rest 0), none for sleep; on the wire
-// only those bytes. seq is the owner's count for this part, from 1; recent holds the newest kMaxBossShooterCalls,
-// oldest first, seqs rising, nonzero, at most `seq`. An empty list with any seq (also 0) is valid: it tells a copy
-// its owner shares shots.
-inline constexpr std::size_t kBossShooterTail = 0x48;
-inline constexpr std::size_t kBossShooterPrepareTail = 0x48;
-inline constexpr std::size_t kBossShooterShootTail = 0x20;
-inline constexpr std::size_t kMaxBossShooterCalls = 8;
-enum class BossShooterKind : std::uint8_t { prepare = 1, shoot = 2, sleep = 3 };
-struct BossShooterCall {
-  std::uint32_t seq = 0;
-  BossShooterKind kind = BossShooterKind::prepare;
-  std::uint32_t key = 0;
-  std::int32_t asked = -1;
-  std::int32_t index = -1;
-  std::array<std::uint8_t, kBossShooterTail> tail{};
-  bool operator==(const BossShooterCall&) const = default;
-};
-struct BossShooterCalls {
-  std::uint32_t seq = 0;  // the newest call's seq (0: none yet)
-  std::vector<BossShooterCall> recent;
-  bool operator==(const BossShooterCalls&) const = default;
-};
-// The bytes of a call's tail that go on the wire.
-constexpr std::size_t BossShooterTailOnWire(BossShooterKind kind) {
-  return kind == BossShooterKind::prepare ? kBossShooterPrepareTail
-       : kind == BossShooterKind::shoot   ? kBossShooterShootTail
-                                          : 0;
-}
+// Components 30 and 39, a Shooter's calls (BossShooterCalls, BossShooterBodies): messages/shooter.hpp.
 
-// Component 39 (design-ganon-copy-shots-0144, protocol 27): what differs from one node's params block to another's, for
-// the prepare and shoot calls of component 30 (the same `seq`), so a copy builds the block itself
-// (lichii/hook/coop_boss_shooter.h BuildPrepare, BuildShoot). `cls`: 0 a prepare, else the shoot params' class.
-// `name`: a prepare's bone or socket ("": none). `plain`: a shoot's plain words from +0x1920 to its class's end (they
-// hold the game's "none" NaNs: not checked). `list`: the block's overwrite list (the shot's own AI values).
-inline constexpr std::size_t kMaxShooterBodyName = 63;
-inline constexpr std::size_t kMaxShooterBodyValues = 12;
-inline constexpr std::size_t kMaxShooterBodyValueName = 79;
-inline constexpr std::size_t kMaxShooterBodyBytes = 1400;  // all of one sample's bodies on the wire
-enum class ShooterValueType : std::uint8_t { s32 = 2, f32 = 3, boolean = 4, vec3 = 5 };  // the game's own numbers
-struct ShooterValue {
-  ShooterValueType type = ShooterValueType::s32;
-  std::string name;
-  std::array<std::uint8_t, 12> value{};  // ShooterValueBytes(type) of them, the rest 0
-  bool operator==(const ShooterValue&) const = default;
+// fix-twinrova-beam: a boss's look-IK slots that its AI gave a place (Koume's and Kotake's broom, Volvagia's head). The
+// whole state each time, the ended ones too (active false), so a late joiner and a lost sample are right by the next.
+inline constexpr std::size_t kMaxLookIkSlots = 4;
+struct LookIkSlot {
+  std::uint32_t controller = 0;     // the controller's name hash (not 0)
+  std::uint32_t variation = 0;      // its parameter variation's name hash (0: none)
+  std::uint32_t word = 0;           // the slot's plain word
+  std::array<float, 3> at{};        // the place it looks at (the world)
+  std::array<float, 3> offset{};    // added to it
+  std::uint8_t index = 0;           // arbiter index (0 to 7)
+  bool active = false;
+  std::uint8_t mode = 0;            // ended: how (the game's own value)
+  bool operator==(const LookIkSlot&) const = default;
 };
-struct BossShooterBody {
+struct BossLookIk {
+  std::vector<LookIkSlot> slots;    // 1 to 4, one per controller and index
+  bool operator==(const BossLookIk&) const = default;
+};
+bool ValidLookIkSlot(const LookIkSlot& s);
+
+// Component 51 (fix-twinrova-field): the fields (`ChemicalArea`) that the shots of the owner's boss part left on the
+// floor, newest last, so the copies' shots leave them at the same place (lichii/hook/coop_boss_fields.h). `seq` 0 and
+// none: the owner sends them, none yet. `shot_key`, `shot_index`: the shot's record in the owner's Shooter; `tail`: the
+// field's prepare params from +0x1930 (as component 30's); `shoot`: its shoot call (kind shoot, class 2, the same seq).
+inline constexpr std::size_t kMaxShotFields = 3;
+// `live`: the seqs of the fields still up in the owner's game, rising: a copy's ends when it leaves this list.
+inline constexpr std::size_t kMaxLiveShotFields = 8;
+inline constexpr std::size_t kShotFieldPlace = 0x198c - 0x1920;  // in shoot.plain: 3 x f32, the field's place
+struct ShotField {
   std::uint32_t seq = 0;
-  BossShooterKind kind = BossShooterKind::prepare;
-  std::uint8_t cls = 0;  // 0 prepare; 1 OneShotShooterShoot's, 2 the ground shots' (coop_boss_shooter.h)
-  std::string name;
-  std::vector<std::uint8_t> plain;
-  std::vector<ShooterValue> list;
-  bool operator==(const BossShooterBody&) const = default;
+  std::uint32_t shot_key = 0;
+  std::int32_t shot_index = -1;
+  std::array<std::uint8_t, kBossShooterTail> tail{};
+  BossShooterBody shoot;
+  bool operator==(const ShotField&) const = default;
 };
-struct BossShooterBodies {
-  std::vector<BossShooterBody> recent;  // oldest first, seqs rising, at most kMaxBossShooterCalls
-  bool operator==(const BossShooterBodies&) const = default;
+struct ShotFields {
+  std::uint32_t seq = 0;  // the newest field's seq
+  std::vector<ShotField> recent;
+  std::vector<std::uint32_t> live;
+  bool operator==(const ShotFields&) const = default;
 };
-constexpr std::size_t ShooterValueBytes(ShooterValueType t) {
-  return t == ShooterValueType::vec3 ? 12 : t == ShooterValueType::boolean ? 1 : 4;
-}
-// The plain bytes of a kind and class (nothing: no such pair).
-constexpr std::optional<std::size_t> ShooterPlainBytes(BossShooterKind kind, std::uint8_t cls) {
-  if (kind == BossShooterKind::prepare && cls == 0) return 0;
-  if (kind == BossShooterKind::shoot && cls == 1) return 0x1980 - 0x1920;
-  if (kind == BossShooterKind::shoot && cls == 2) return 0x1998 - 0x1920;
-  return std::nullopt;
-}
-// Whether a body may go on the wire (the limits above, printable names, finite floats in the list), and its bytes there.
-bool ValidShooterBody(const BossShooterBody& b);
-std::size_t ShooterBodyBytes(const BossShooterBody& b);
+bool ValidShotField(const ShotField& f);
 
 // Components 25-28 (protocol 18, sync plan S1): keyed values of an object (25 its AI blackboard; 26-28 a room's) (docs/protocol.md "Keyed
 // values"). A key is an owner (u64: a placement hash, or 0 for the object itself) and a name (u32: Murmur3 of the
@@ -453,6 +469,8 @@ struct BossAimHit {
   std::uint8_t player = 0;     // 1 to kMaxPlayers
   std::int32_t quarters = 0;   // 0 to kMaxBossAimQuarters
   Vec3 at{};                   // the copy's place when it was hit (finite)
+  // fix-boss-target-t2-0151: the hit record's kind words (component 42, aim_kinds); none: an older owner, or no record.
+  std::optional<std::array<std::uint32_t, kStrikeKindWords>> kind;
   bool operator==(const BossAimHit&) const = default;
 };
 struct BossAim {
@@ -514,8 +532,14 @@ struct ObjectState {
   std::optional<ObjectSlot> slot{};                 // design-child-ids-0142 P1: a made child's maker slot (37)
   std::optional<std::uint8_t> guard{};              // design-boss-owner-model-0144 P2: object_guard bits (38)
   std::optional<BossShooterBodies> shooter_body{};  // design-ganon-copy-shots-0144: the shooter calls' bodies (39)
+  std::optional<std::uint16_t> rally_done{};        // the final rally volley: bit n - 1 player n returned a ball (44)
+  std::optional<BossGroup> boss_group{};            // who has hit him at this opening (52)
   std::optional<std::uint8_t> shot_look{};          // design-trial-weapon-looks-0144 P5: its Trial look bits (40)
   std::optional<std::vector<std::uint8_t>> anim_plays{};  // design-boss-copy-smooth-0151 S1: play count per slot (41)
+  std::optional<BossLookIk> look_ik{};              // fix-twinrova-beam: where its look-IK bones turn (45)
+  std::optional<ShotFields> shot_fields{};          // fix-twinrova-field: what its shots left on the floor (51)
+  std::optional<std::uint32_t> actor{};              // fix-brain-root-null-c9a58-0152: a placed enemy's ActorKind (43)
+  std::optional<std::uint8_t> arrow_type{};         // issue 85: a player's arrow's own type (49)
   bool operator==(const ObjectState&) const = default;
 };
 // The server's keep rule for components 25-28: each of s's keyed lists merged onto kept's (MergeKeyed); a list s
@@ -576,12 +600,14 @@ struct ObjectPresent {
   bool operator==(const ObjectPresent&) const = default;
 };
 
-// OBJECT_OWNER (server only): who owns an object now. owner 0: nobody.
+// OBJECT_OWNER (server only): who owns an object now. owner 0: nobody. `state` (protocol 33, design-sync-all-0152): the
+// object's newest state with it, for a game that needs a copy; none: only the owner.
 struct ObjectOwner {
   ObjectId id;
   std::uint8_t owner = 0;
   std::uint16_t epoch = 0;
   std::uint32_t group = 0;  // 0: none
+  std::optional<ObjectState> state{};
   bool operator==(const ObjectOwner&) const = default;
 };
 
@@ -636,6 +662,21 @@ struct ObjectSample {
   bool operator==(const ObjectSample&) const = default;
 };
 
+// OBJECT_POSE (protocol 32, design-boss-copies-0152 P5), on the object samples channel: the bones of a boss or a boss
+// part as its owner's game drew it at one moment, for the copies of it. `time` is the stamp of the OBJECT_SAMPLE of the
+// same frame. Lossy: the newest by stamp wins. A bone not listed, or a part of it not listed, is as last told: the
+// owner lists a changed value at least twice and every bone whole again within half a second.
+struct ObjectPose {
+  std::uint8_t player_number = kPlayerSelf;
+  ObjectId id;
+  std::uint16_t epoch = 0;     // the owner's count, as OBJECT_SAMPLE's
+  SampleTime time;
+  std::uint32_t skeleton = 0;  // as PLAYER_POSE's
+  std::uint16_t total = 0;     // how many bones the owner sends in all (1 to kMaxPoseBones): a copy waits for each once
+  std::vector<PoseBone> bones;  // rising, each below `total`
+  bool operator==(const ObjectPose&) const = default;
+};
+
 enum class RemoveReason : std::uint8_t {
   gone = 0,
   dead = 1,
@@ -650,6 +691,12 @@ struct ObjectRemove {
   std::uint16_t epoch = 0;
   RemoveReason reason = RemoveReason::gone;
   Vec3 position{};
+  // A Trial run's pot or chest: the player who broke it, by its owner's game (0: not known). Last and optional on the
+  // wire: written only when set.
+  std::uint8_t breaker = 0;
+  // ... by a hit or a throw of his own, not a guess by who stood near (as DamageCause::prop_hit; only with a breaker and
+  // reason dead). On the wire it is reason hit with a breaker, so a game that does not know it still reads the message.
+  bool own_hit = false;
   bool operator==(const ObjectRemove&) const = default;
 };
 
@@ -675,6 +722,64 @@ enum class DamageCause : std::uint8_t {
   // an enemy's light ball, rock or nut) back on its copy, by the hit the game sends that shot back with; the
   // owner's game sends its real one back. Amount 0. Older modules take it as a hit of 0 on an unknown object.
   reflected = 14,
+  // Protocol 28 (design-boss-rally-0151 P-A): the sender's Link sent a boss's rally ball back on its copy (a ball its
+  // copy boss's Shooter made from the owner's shot). Amount 0; Damage::rally names the owner's shooter record. The
+  // server relays it to the owner and nothing else (no hit, no stun hand-over); the owner's game decides it.
+  rally_return = 15,
+  // design-cool-abilities-owner-request-0152: an area ability of the sender's (Trial of Courage) reached its copy of the
+  // owner's enemy: it asks the owner's game to start the game's condition on the real one (burning, frozen, stunned).
+  // Amount 0, no hit record. The server relays it to the owner and nothing else (no fight mark, no stun hand-over); the
+  // owner's game decides it by the sender's picks and the enemy's own setting. A game without it drops it.
+  area_burn = 16,
+  area_freeze = 17,
+  area_stun = 18,
+  // design-trial-pots-and-drops-0153 phase 2: the sender's own Link broke its copy of the owner's Trial prop (a pot) by a
+  // hit or a throw of his. Any other cause on a prop: it only left near him. The owner gives a pot's power for this alone.
+  prop_hit = 19,
+  // fix-boss-core-hookshot-0152: the sender's hookshot holds its copy of the owner's boss or part and draws it (its place:
+  // Damage::position), and hook_drop: it let go there (hit_record: the hook's hit, when read). Amount 0. The server relays
+  // both to the owner and nothing else; the owner's game puts its real one there and takes the hit there.
+  hook_pull = 20,
+  hook_drop = 21,
+  // fix-rally-ball-waits-for-player-0152: the boss's rally ball of Damage::rally ended in the sender's game and its Link
+  // did not send it back (it hit them, or it missed). The owner's ball that waits at that player for this word flies on.
+  // Amount 0; the server relays it to the owner and nothing else, as rally_return.
+  rally_over = 22,
+};
+constexpr bool is_hook_cause(std::uint8_t cause) {
+  return cause == static_cast<std::uint8_t>(DamageCause::hook_pull) ||
+         cause == static_cast<std::uint8_t>(DamageCause::hook_drop);
+}
+// The causes that name a rally ball (Damage::rally): with it always, no other cause ever.
+constexpr bool names_rally_ball(std::uint8_t cause) {
+  return cause == static_cast<std::uint8_t>(DamageCause::rally_return) ||
+         cause == static_cast<std::uint8_t>(DamageCause::rally_over);
+}
+// The game's BadCondition type an area cause asks for (Burning 0, Frozen 1, stun 6); -1: no area cause.
+constexpr int area_cond_type(std::uint8_t cause) {
+  switch (static_cast<DamageCause>(cause)) {
+    case DamageCause::area_burn: return 0;
+    case DamageCause::area_freeze: return 1;
+    case DamageCause::area_stun: return 6;
+    default: return -1;
+  }
+}
+// The area cause that asks for condition `type` (unknown: none does).
+constexpr DamageCause area_cause(int type) {
+  return type == 0   ? DamageCause::area_burn
+         : type == 1 ? DamageCause::area_freeze
+         : type == 6 ? DamageCause::area_stun
+                     : DamageCause::unknown;
+}
+// DAMAGE rally_return's (and rally_over's) ball (protocol 28, after hit_record on the wire; 16 bytes): the shooter key, the OWNER's
+// record of it (the copy maps its own), the owner's shoot seq the sender knew (the ball's id: one return each), and
+// how far the sender's Link was from the ball on its screen (metres).
+struct RallyReturn {
+  std::uint32_t key = 0;
+  std::int32_t index = -1;
+  std::uint32_t seq = 0;
+  float link_distance = 0.0f;
+  bool operator==(const RallyReturn&) const = default;
 };
 
 // DAMAGE: life lost on a copy, for the owner to take off. Amount 0 or more.
@@ -693,6 +798,7 @@ struct Damage {
   // game takes the same hit (bomb, arrow, fire, hammer ...) instead of a stand-in sword hit. Optional, after
   // hit_at (or after position when there is no hit_at) on the wire.
   std::optional<HitRecord> hit_record{};
+  std::optional<RallyReturn> rally{};  // protocol 28: causes rally_return and rally_over only
   bool operator==(const Damage&) const = default;
 };
 
@@ -842,8 +948,18 @@ struct BossScene {
   std::uint8_t boss = 0;  // 0 to kMaxSceneBoss
   BossSceneKind kind = BossSceneKind::intro_start;
   Vec3 position{};        // the sender's Link when it sent (finite)
+  // build-boss-rally-pd (protocol 28): a start's shared time: every game of the area asks it this many ms after
+  // the message was sent (the receiver takes off its own round trip). 0: at once (an older game's message, absent).
+  std::uint16_t start_in_ms = 0;
   bool operator==(const BossScene&) const = default;
 };
+// An intro_start whose start_in_ms is this asks the boss's owner to start it (the design, C2: a copy's game asked its
+// boss's start first): the owner's game asks its own and starts it for the area at a shared time; others wait for it.
+inline constexpr std::uint16_t kBossSceneAskOwner = 0xffff;
+// An intro_start whose start_in_ms is this starts nothing: the sender's game made the boss again in a fight that is on
+// and asks which of its later stages the others are past (fix-twinrova-wipe-catch-up-0153). A game with such a stage in
+// it now answers with intro_end of that stage's row; every other game ignores it.
+inline constexpr std::uint16_t kBossSceneAskStages = 0xfffe;
 
 // BOSS_HEART: one shared heart container per boss. A client sends a claim
 // (given false) when its own game's maximum life rose in a beaten boss's
@@ -891,6 +1007,7 @@ struct EnemySound {
   std::uint8_t player_number = kPlayerSelf;  // 0 from a client, 1 to 16 relayed
   ObjectId id;                               // the shared enemy
   std::string name;                          // the asset's name
+  std::uint64_t time_us = 0;  // server time, 0: at once (base.hpp kEventTimeRangeUs)
   bool operator==(const EnemySound&) const = default;
 };
 

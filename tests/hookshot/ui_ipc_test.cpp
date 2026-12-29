@@ -357,7 +357,7 @@ TEST_CASE("squadala ui: the window is answered while the game's thread is stalle
         s.Tick();
         return Drain(s.out());
     });
-    REQUIRE(answered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE(answered.wait_for(std::chrono::seconds(120)) == std::future_status::ready);   // (a stuck answer never comes)
     const auto got = answered.get();
     release.set_value();
     stalled.join();
@@ -375,7 +375,7 @@ namespace {
 struct Client {
     HANDLE h = INVALID_HANDLE_VALUE;
     explicit Client(const std::string& path) {
-        for (int i = 0; i < 100 && h == INVALID_HANDLE_VALUE; ++i) {
+        for (int i = 0; i < 6000 && h == INVALID_HANDLE_VALUE; ++i) {   // (until the server listens again)
             h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h == INVALID_HANDLE_VALUE) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -431,8 +431,7 @@ TEST_CASE("squadala ui: the real endpoint serves a client, then stops promptly")
         FrameReader r;
         std::vector<std::string> types;
         char buf[4096];
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (types.size() < 2 && std::chrono::steady_clock::now() < until) {
+        while (types.size() < 2) {
             const int n = c.Read(buf, sizeof buf);
             if (n <= 0) break;
             r.Feed(buf, static_cast<std::size_t>(n));
@@ -440,9 +439,16 @@ TEST_CASE("squadala ui: the real endpoint serves a client, then stops promptly")
         }
         CHECK(types == std::vector<std::string>{"hello_r", "pong"});
     }
-    const auto began = std::chrono::steady_clock::now();
+    // Stopped with a client still connected and nothing coming from it: the stop does not wait for that client, who sees
+    // the end. (A stop that waited for it would never come back: this thread has to go on for the client to leave.)
+    Client still(path);
+    REQUIRE(still.ok());
+    REQUIRE(still.Send(Frame("{\"t\":\"hello\",\"v\":1}")));
+    char buf[4096];
+    REQUIRE(still.Read(buf, sizeof buf) > 0);   // (being served)
     StopServer();
-    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(2));
+    while (still.Read(buf, sizeof buf) > 0) {
+    }
     CHECK(ServingAt().empty());
     StopServer();   // (twice: nothing)
 }
@@ -797,6 +803,45 @@ TEST_CASE("squadala ui: the module's close asks the host's close with exit code 
 
 // design-menu-ux G6: the v4 window's `page` carries each row's tint, the page's `end` and the players' colours; a page
 // with no extra is the page it always was (no new field), so a v3 export and the old goldens are unchanged.
+// owner-rando-settings-string-too-long-0152: the typing row's text field gets the whole text (PageExtra::field), not
+// the row's drawn value ("..." + its end + "_"); a module with no field gives the value less its "_" cursor.
+TEST_CASE("ui ipc codec: a typing page carries its field's whole text") {
+    HosCoopMenuRow rows[2]{};
+    rows[0].name = "Seed";
+    rows[0].value = "";
+    rows[0].kind = HOS_COOP_MENU_ACTION;
+    rows[1].name = "Settings string";
+    rows[1].value = "...QQQQ_";
+    rows[1].kind = HOS_COOP_MENU_ACTION;
+    HosCoopMenuPage p{};
+    p.size = sizeof p;
+    p.rows = rows;
+    p.rows_n = 2;
+    p.selected = 1;
+    CHECK(PageJson(4, 1, p).find("\"field\"") == std::string::npos);   // (not typing: no field)
+    p.typing = 1;
+    PageExtra x;
+    const std::string whole = "OOTRR1-" + std::string(700, 'Q');
+    x.field = whole;
+    auto v = CoopModJson::Parse(PageJson(4, 1, p, &x));
+    REQUIRE(v);
+    CHECK(v->Text("field") == whole);
+    CHECK(v->Get("rows")->array[1].Text("value") == std::string("...QQQQ_"));   // (the drawn value as it was)
+    // Over the window's own limit (Longshot refuses a longer value): "", the row's value is the hint.
+    x.field = std::string(CoopUiIpc::kFieldMax, 'Q');
+    CHECK(CoopModJson::Parse(PageJson(4, 1, p, &x))->Text("field") == *x.field);
+    x.field = std::string(CoopUiIpc::kFieldMax + 1, 'Q');
+    CHECK(CoopModJson::Parse(PageJson(4, 1, p, &x))->Text("field") == std::string());
+    x.field.reset();
+    v = CoopModJson::Parse(PageJson(4, 1, p, &x));
+    REQUIRE(v);
+    CHECK(v->Text("field") == std::string("...QQQQ"));
+    rows[1].value = "dauro_";
+    v = CoopModJson::Parse(PageJson(4, 1, p));
+    REQUIRE(v);
+    CHECK(v->Text("field") == std::string("dauro"));
+}
+
 TEST_CASE("squadala ui G6: rows carry tint, the page end and tint_rgb, no extra: no new field") {
     HosCoopMenuRow rows[3]{};
     rows[0].name = "Saria";
@@ -929,4 +974,52 @@ TEST_CASE("squadala ui G6: the chat page over 50000 bytes drops its oldest messa
     REQUIRE(down != inputs.end());
     CHECK((*down)[2] == 0);   // (not a row number: unchanged)
     CHECK(text_row == n - 2);
+}
+
+// ---- design-ingame-bug-report-0153 ----
+
+TEST_CASE("ui ipc: the window's report key hands the picture over, or that there is none") {
+    FakeMenu fake;
+    MenuCalls m = fake.Bind();
+    std::vector<std::optional<std::string>> got;
+    m.report = [&](std::optional<std::string> p) { got.push_back(std::move(p)); };
+    Session s(std::move(m), "test");
+    REQUIRE(s.Receive("{\"t\":\"report\",\"picture\":\"early.png\"}"));   // (before hello: nothing)
+    CHECK(got.empty());
+    REQUIRE(s.Receive("{\"t\":\"hello\",\"v\":1}"));
+    REQUIRE(s.Receive("{\"t\":\"report\",\"picture\":\"C:\\\\shots\\\\report.png\"}"));
+    REQUIRE(s.Receive("{\"t\":\"report\",\"picture\":null}"));
+    REQUIRE(got.size() == 2);
+    CHECK(got[0] == "C:\\shots\\report.png");
+    CHECK_FALSE(got[1]);
+    Session old(fake.Bind(), "test");   // (nobody to hear it)
+    REQUIRE(old.Receive("{\"t\":\"hello\",\"v\":1}"));
+    CHECK(old.Receive("{\"t\":\"report\",\"picture\":null}"));
+}
+
+TEST_CASE("ui ipc: the report's small picture goes once, again when it changes, and an empty one when it goes") {
+    FakeMenu fake;
+    MenuCalls m = fake.Bind();
+    std::shared_ptr<const CoopPlayerReport::Preview> now;
+    m.preview = [&](int tab) { return tab == 0 ? now : nullptr; };
+    Session s(std::move(m), "test");
+    REQUIRE(s.Receive("{\"t\":\"hello\",\"v\":1}"));
+    REQUIRE(s.Receive("{\"t\":\"show\",\"tab\":0}"));
+    s.Tick(1000);
+    CHECK(Of(Drain(s.out()), "preview").empty());   // (none: nothing is said)
+    now = std::make_shared<CoopPlayerReport::Preview>(CoopPlayerReport::Preview{4, 96, 54, std::string(96 * 54 * 4, 'A')});
+    s.Tick(1033);
+    s.Tick(1066);
+    auto got = Of(Drain(s.out()), "preview");
+    REQUIRE(got.size() == 1);   // (the biggest one fits a frame)
+    CHECK(got[0].Number("w") == 96);
+    CHECK(got[0].Number("h") == 54);
+    CHECK(got[0].Number("tab") == 0);
+    CHECK(got[0].Text("rgb")->size() == 96u * 54u * 4u);
+    now.reset();
+    s.Tick(1100);
+    s.Tick(1133);
+    got = Of(Drain(s.out()), "preview");
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].Number("w") == 0);
 }

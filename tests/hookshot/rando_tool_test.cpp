@@ -310,18 +310,18 @@ TEST_CASE("rando tool: a run past its limit fails with the limit, the game's clo
         CHECK(r->settings.error == "OOTRR gave no answer (ran longer than 10 s)");
     }
     SUBCASE("stop") {
-        std::atomic<bool> started{false};
+        std::atomic<bool> started{false}, ended{false};
         f.hold = [&](const std::atomic<bool>* stop) {
             started = true;
-            while (!stop->load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!stop->load()) std::this_thread::yield();
+            ended = true;
             return CoopRando::kStopped;
         };
         Tool t(f.Hooks());
         t.Encode({}, 1);
-        while (!started) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        const auto at = std::chrono::steady_clock::now();
-        t.Stop();
-        CHECK(std::chrono::steady_clock::now() - at < std::chrono::seconds(5));
+        while (!started) std::this_thread::yield();
+        t.Stop();       // (the run ends on the stop alone; Stop joins, so it has ended when Stop is back)
+        CHECK(ended);
         CHECK_FALSE(t.Take(1).has_value());
         t.Encode({}, 2);  // after the close: nothing starts
         CHECK_FALSE(t.Busy());
@@ -330,9 +330,15 @@ TEST_CASE("rando tool: a run past its limit fails with the limit, the game's clo
 
 TEST_CASE("rando tool: a settings string's words come from OOTRR's decode and the schema, asked once") {
     FakeOotrr f;
-    Tool t(f.Hooks());
+    std::vector<std::string> said;
+    auto hooks = f.Hooks();
+    hooks.log = [&](const std::string& l) { said.push_back(l); };  // (the worker alone writes; read after Wait)
+    Tool t(std::move(hooks));
     CHECK(t.SummaryOf(kFixtureString).empty());  // asked now
     t.Wait();
+    // The log line has the logic setting too, the row's words do not (rando-log-full-settings-0153).
+    REQUIRE_FALSE(said.empty());
+    CHECK(said.back().find("Enemy health: 1.25x [Logic: Glitchless]") != std::string::npos);
     CHECK(t.SummaryOf(kFixtureString) == "Custom: 2 changed: Kokiri Forest: Open; Enemy health: 1.25x");
     CHECK(f.decodes == 1);
     CHECK(t.SummaryOf(kFixtureString) == "Custom: 2 changed: Kokiri Forest: Open; Enemy health: 1.25x");
@@ -356,6 +362,11 @@ TEST_CASE("rando tool: the child's environment replaces the names it sets and ke
     CHECK(CoopRando::MergeEnvironment(base, {}, true) == base);
 }
 
+// fix-flaky-ctest-trio-0152: what a real child's run ends on here is the child's own end (RunProgram waits on its
+// process), never the limit: PowerShell alone took over the 30 s it had on a loaded PC (code -3, kTimedOut). A child
+// that never ends is the test runner's limit to say.
+constexpr std::chrono::milliseconds kUntilItEnds = std::chrono::hours(24);
+
 TEST_CASE("rando tool: RunProgram gives a real child the stdin file and the environment line, the game's unchanged") {
     const fs::path dir = ModTestDir("coop-rando-runprogram-test");
     const fs::path in = dir / "in.txt";
@@ -373,7 +384,7 @@ TEST_CASE("rando tool: RunProgram gives a real child the stdin file and the envi
     const std::vector<std::string> args = {"-c", "cat; echo \"OOTRR_STDIO_TOKEN=$OOTRR_STDIO_TOKEN\""};
 #endif
     REQUIRE(std::getenv("OOTRR_STDIO_TOKEN") == nullptr);
-    const int code = CoopRando::RunProgram(program, args, out, std::chrono::seconds(30), nullptr, in,
+    const int code = CoopRando::RunProgram(program, args, out, kUntilItEnds, nullptr, in,
                                            {"OOTRR_STDIO_TOKEN=tok123"});
     CHECK(code == 0);
     const std::string said = Get(out);
@@ -381,7 +392,17 @@ TEST_CASE("rando tool: RunProgram gives a real child the stdin file and the envi
     CHECK_MESSAGE(said.find("OOTRR_STDIO_TOKEN=tok123") != std::string::npos, said);
     CHECK(std::getenv("OOTRR_STDIO_TOKEN") == nullptr);
     // a stdin file that is not there: the run does not start
-    CHECK(CoopRando::RunProgram(program, args, out, std::chrono::seconds(30), nullptr, dir / "missing.txt", {}) == -1);
+    CHECK(CoopRando::RunProgram(program, args, out, kUntilItEnds, nullptr, dir / "missing.txt", {}) == -1);
+#ifdef _WIN32
+    const std::vector<std::string> waits = {"-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 3600"};
+#else
+    const std::vector<std::string> waits = {"-c", "exec sleep 3600"};
+#endif
+    // the page's Cancel alone (the game goes on): stopped, not "ran longer than 10 minutes"
+    const std::atomic<bool> game_closes{false}, cancelled{true};
+    CHECK(CoopRando::RunProgram(program, waits, out, kUntilItEnds, &game_closes, {}, {}, &cancelled) == CoopRando::kStopped);
+    CHECK(CoopRando::RunProgram(program, waits, out, std::chrono::milliseconds(1), &game_closes, {}, {}, &game_closes) ==
+          CoopRando::kTimedOut);
 }
 
 // The real proof (design F8): the pinned OOTRR (COOP_REAL_OOTRR, set by CI's tools/rando/real_ootrr_test.*) through
@@ -401,7 +422,7 @@ TEST_CASE("rando tool: the real OOTRR through RunProgram - schema, fixture reque
     Put(in, Data("ootrr-encode-request.txt"));
     const fs::path out = dir / "fixture-out.txt";
     fs::remove(out);
-    const int code = CoopRando::RunProgram(ootrr, {"serve", "--stdio", "--no-update-check"}, out, std::chrono::seconds(30),
+    const int code = CoopRando::RunProgram(ootrr, {"serve", "--stdio", "--no-update-check"}, out, kUntilItEnds,
                                            nullptr, in, {std::string(kTokenEnv) + "=" + kFixtureToken});
     CHECK(code == 0);
     const Settings fixture = ReadEncoded(ReadAnswer(Get(out), kFixtureToken));

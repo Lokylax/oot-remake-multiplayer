@@ -114,6 +114,14 @@ check 'our profile: their language and upscaler' eq \
 check 'issue 435: their DLSS is not copied (only the builder writes it, with its license)' eq "$(squadala_profile_upscalers "$sq/profile")" fsr3
 check 'issue 435: no one to ask: nothing asked, nothing recorded' eq "$(squadala_install_get upscalers_asked)" ''
 check 'install.json names the game folder' eq "$(squadala_install_get game_dir)" "$ver/builds/sq"
+# (row 2147: problem_report.py's lost-device mark outlives the starts that write install.json again)
+mark=$(mktemp -d)
+squadala_write_install "$mark" v 1 game_dir /g
+check 'the lost-device mark: none without a loss' eq "$(cat "$mark/install.json")" "$(printf '{\n  "v": "1",\n  "game_dir": "/g"\n}')"
+printf '{\n  "devlost_seen": "2026-12-01",\n  "v": "1"\n}\n' >"$mark/install.json"
+squadala_write_install "$mark" v 2 game_dir /g
+check 'the lost-device mark is kept' eq "$(json_str "$mark/install.json" v) $(json_str "$mark/install.json" devlost_seen)" '2 2026-12-01'
+rm -rf -- "$mark"
 check 'nothing written under their Longshot' eq "$(tree "$data")" "$before"
 
 # --- Issue 435: a profile listing DLSS without NVIDIA's license (a 0.14.0/0.14.1 kit copied it) builds without it --------
@@ -239,6 +247,33 @@ mkdir -p "$ver41/squadala"
 squadala_install_module "$kit" "$ver41" "$ver"
 check 'a kit without the Steam link (or a virus checker took its files) puts none' bash -c '[[ ! -e $1/squadala-steam-link && ! -e $1/libsteam_api.so ]]' _ "$ver41/squadala"
 rm -rf "$ver41"
+
+# --- A Longshot version update: the small download is made from Squadala's program in the old version folder ---------
+if command -v zstd >/dev/null 2>&1; then
+    old39=$root/upd/longshot-3.9.0 new40=$root/upd/longshot-4.0.0
+    mkdir -p "$old39" && { head -c 4000 /dev/urandom; echo old; } >"$old39/Longshot"
+    zstd -q -f --long=31 --patch-from="$old39/Longshot" "$ours" -o "$root/release/own.zst"
+    cp "$kit/scripts/squadala-builders.json" "$root/list.keep"
+    write_list "$(printf '"%s": {"base": "squadala-0.9.0", "name": "own.zst", "sha256": "%s", "size": %s}' \
+        "$(sha256_of "$old39/Longshot")" "$(sha256_of "$root/release/own.zst")" "$(stat -c %s "$root/release/own.zst")")"
+    out=$(squadala_fetch_builder "$kit/scripts/squadala-builders.json" "$new40" '' '' "$old39" 2>&1); code=$?
+    check 'new version: made from Squadala'\''s program in the old version folder, which is only read' bash -c \
+        '[[ $1 == 0 && $2 == *"made from your Squadala 0.9.0"* && -f $4/Longshot ]] && cmp -s "$3" "$4/Longshot"' _ "$code" "$out" "$ours" "$new40"
+    # (their Longshot is there too: the smaller of the two deltas)
+    zstd -q -f --long=31 --patch-from="$theirs/Longshot" "$ours" -o "$root/release/theirs.zst"
+    both() {  # SIZE of their Longshot's delta, SIZE of the old program's
+        write_list "$(printf '"%s": {"base": "v4.0.0", "name": "theirs.zst", "sha256": "%s", "size": %s}, "%s": {"base": "squadala-0.9.0", "name": "own.zst", "sha256": "%s", "size": %s}' \
+            "$base_sha" "$(sha256_of "$root/release/theirs.zst")" "$1" "$(sha256_of "$old39/Longshot")" "$(sha256_of "$root/release/own.zst")" "$2")"
+        rm -rf "$new40"
+        squadala_fetch_builder "$kit/scripts/squadala-builders.json" "$new40" "$theirs/Longshot" "$base_sha" "$old39" 2>&1
+        cmp "$ours" "$new40/Longshot" 2>&1
+    }
+    out=$(both 1000 2000)
+    check 'new version: their Longshot has the smaller delta, that one is used' bash -c '[[ $1 == *"made from your Longshot v4.0.0"* && $1 != *Squadala\ 0.9.0* && $1 != *differ* ]]' _ "$out"
+    out=$(both 2000 1000)
+    check 'new version: the old program has the smaller delta, that one is used' bash -c '[[ $1 == *"made from your Squadala 0.9.0"* && $1 != *Longshot\ v4.0.0* && $1 != *differ* ]]' _ "$out"
+    mv "$root/list.keep" "$kit/scripts/squadala-builders.json"
+fi
 
 # --- Saves: a 0.13 game in the kit comes first (a second PC user: a fresh Squadala home) ----------------------------
 mkdir -p "$kit/data/game/user/save/acct" "$kit/data/game/user/save/acct-coop"
@@ -367,7 +402,7 @@ os.makedirs(os.path.join(mod, "coop_look"), exist_ok=True)
 open(os.path.join(mod, "coop_look", "gear.bin"), "w").write("g")
 os.makedirs(os.path.join(mod, "coop_self"), exist_ok=True)   # (your own green copy: fix-pack-stale-why-0144)
 open(os.path.join(mod, "coop_self", "green.Angin_Tile_S_Alb.bntx.zs"), "w").write("s")
-open(os.path.join(mod, "coop_puppet.json"), "w").write('{"body": "%s", "tunics": {"green": []}, "look_files": {"gear": "coop_look/gear.bin"}}' % os.environ.get("FAKE_PACK_BODY", ""))
+open(os.path.join(mod, "coop_puppet.json"), "w").write('{"body": "%s", "tunics": {"green": []}, "look_files": {"gear": "coop_look/gear.bin"}, "hud_icons": 0}' % os.environ.get("FAKE_PACK_BODY", ""))
 PY
 export PACK_RUNS="$tmp/pack-runs.txt"; : >"$PACK_RUNS"
 pk=$sq/profile/mods/coop-puppet
@@ -427,6 +462,14 @@ check 'pack: whole again: up to date' bash -c '[[ $1 == *"puppet pack: up to dat
 rm -f "$pk/coop_self/green.Angin_Tile_S_Alb.bntx.zs"; : >"$PACK_RUNS"
 out=$(FAKE_PACK_BODY=v5 inst)
 check 'pack: no own green copy: made again' bash -c '[[ $1 == *"coop_self/green.Angin_Tile_S_Alb.bntx.zs is missing"* && -s $2 && -f $3/coop_self/green.Angin_Tile_S_Alb.bntx.zs ]]' _ "$out" "$PACK_RUNS" "$pk"
+# design-trial-hud-icons-0152 phase 2: a manifest without "hud_icons" (an older tool: names-only Trial HUD) is made again,
+# same stamp; one with "hud_icons": 0 (no icons made) is up to date, never made on every start
+printf '{"tunics": {"green": []}, "look_files": {"gear": "coop_look/gear.bin"}}' >"$pk/coop_puppet.json"; : >"$PACK_RUNS"
+out=$(FAKE_PACK_BODY=v6 inst)
+check 'pack: no "hud_icons" key: made again' bash -c '[[ $1 == *"Trial HUD icons"*"is missing"* && -s $2 && $(cat "$3/coop_puppet.json") == *v6*\"hud_icons\"* ]]' _ "$out" "$PACK_RUNS" "$pk"
+: >"$PACK_RUNS"
+out=$(inst)
+check 'pack: "hud_icons": 0: up to date' bash -c '[[ $1 == *"puppet pack: up to date"* && ! -s $2 ]]' _ "$out" "$PACK_RUNS"
 unset OOT_COOP_PACK_PY
 else
     echo "skip pack: (no python3 on this box)"
@@ -435,7 +478,7 @@ fi
 # --- fix-linux-no-coop-0141: the pack's Python must have zstandard (SteamOS's python3 has none: 0.14.0 made no pack) --
 # Stand-in pythons: 'import zstandard' answers FAKE_ZSTD (1: not there); everything else runs. Only these on PATH.
 pyb=$tmp/pybin; mkdir -p "$pyb"
-for t in bash mkdir chmod cat rm cp mv cut sha256sum sleep; do   # (wrappers, not links: Git Bash copies a linked .exe away from its DLLs)
+for t in bash mkdir chmod cat rm cp mv cut sha256sum sleep dd tr dirname readlink ln sed; do   # (wrappers, not links: Git Bash copies a linked .exe away from its DLLs)
     printf '#!%s\nexec %q "$@"\n' "$BASH" "$(command -v "$t")" >"$pyb/$t"; chmod +x "$pyb/$t"
 done
 fakepy() {  # fakepy FILE ZSTD_RC
@@ -480,7 +523,51 @@ check "builder python: one stamped for another AppImage is not taken (got again;
 : >"$pk2/data/longshot/LINUX.txt"
 ( PATH=$pyb; SQUADALA_HOME=$tmp/pyhome3; squadala_builder_python "$pk2"; echo "rc=$? why=$SQUADALA_BUILDER_PY_WHY" ) >"$tmp/py4e.out" 2>&1
 check "builder python: no LINUX.txt in the kit: said" grep -q "^rc=1 why=the kit has no data/longshot/LINUX.txt" "$tmp/py4e.out"
+# fix-linux-appimage-python-0152 (row 2133, NixOS): a system handler for AppImages (binfmt: appimage-run) takes the file by
+# the bytes "AI\x02" at offset 8 and starts the program inside. The stand-in (no '#!': bash runs it) does as the handler
+# while it finds them in itself, and unpacks when they are cleared.
+mkapp() {  # mkapp FILE: a stand-in AppImage with those bytes at offset 8
+    { printf "#\nm='xxxAI\002'\n"
+      printf '[[ $m != *AI* ]] || { echo "The Builder has no window of its own" >&2; exit 0; }\n'
+      printf '[[ -z ${FAKE_FULL-} ]] || { echo "reading" >&2; printf "$HOME/x: No space left on device\\n\\n" >&2; exit 1; }\n'
+      printf 'mkdir -p squashfs-root/usr/python/bin; printf "#!%%s\\nexit 0\\n" "%s" >squashfs-root/usr/python/bin/python3; chmod +x squashfs-root/usr/python/bin/python3\n' "$BASH"
+    } >"$1"; chmod +x "$1"
+}
+app=$tmp/Longshot-py.AppImage; mkapp "$app"; appsha=$(sha256_of "$app")
+mkdir -p "$tmp/un0" "$tmp/un1" "$tmp/un2"
+(cd "$tmp/un0" && "$app" --appimage-extract >/dev/null 2>&1)
+check 'appimage (row 2133): the stand-in run as it is unpacks nothing (the handler has it)' [ ! -e "$tmp/un0/squashfs-root" ]
+squadala_appimage_unpack "$app" "$tmp/un1"
+check 'appimage: unpacked past a system AppImage handler, the file as it was after it' eq "$? $(ls "$tmp/un1") $(sha256_of "$app")" "0 squashfs-root $appsha"
+FAKE_FULL=1 squadala_appimage_unpack "$app" "$tmp/un2"
+check "appimage: not unpacked: its own last words, the home folder masked, the file as it was" eq "$? $SQUADALA_UNPACK_WHY $(sha256_of "$app")" "1 ~/x: No space left on device $appsha"
+printf 'tag=v3.2.0\nappimage=Longshot-py.AppImage\nurl=%s\nsha256=%s\n' "$app" "$appsha" >"$pk2/data/longshot/LINUX.txt"
+( PATH=$pyb; SQUADALA_HOME=$tmp/pyhome4; squadala_pack_python "$pk2"; echo "rc=$? py=$SQUADALA_PACK_PY why=$SQUADALA_PACK_PY_WHY" ) >"$tmp/py6.out" 2>&1
+check 'pack python: with an AppImage handler on the PC: the builder Python' grep -q "^rc=0 py=$tmp/pyhome4/python/usr/python/bin/python3 why=$" "$tmp/py6.out"
+( PATH=$pyb; export FAKE_FULL=1; SQUADALA_HOME=$tmp/pyhome5; squadala_pack_python "$pk2"; echo "rc=$? why=$SQUADALA_PACK_PY_WHY" ) >"$tmp/py7.out" 2>&1
+check 'pack python: a full disk is said by name' grep -q "^rc=1 why=.*its AppImage could not be unpacked: ~/x: No space left on device)$" "$tmp/py7.out"
+# (a builder Python that is there but does not run: said; one unpacked by an earlier kit too)
+printf '#!%s\necho "Could not start dynamically linked executable" >&2\nexit 127\n' "$BASH" >"$tmp/pyhome4/python/usr/python/bin/python3"
+( PATH=$pyb; SQUADALA_HOME=$tmp/pyhome4; squadala_builder_python "$pk2"; echo "rc=$? py=$SQUADALA_BUILDER_PY why=$SQUADALA_BUILDER_PY_WHY" ) >"$tmp/py8.out" 2>&1
+check 'builder python: there but does not run here: not taken, its last words said' grep -q "^rc=1 py= why=it does not run on this PC: Could not start dynamically linked executable$" "$tmp/py8.out"
+# (the loader: a real Python whose loader path does not exist, as every common Linux program on NixOS)
+rp=$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null) || rp=''
+fit=$tmp/fit/usr/python/bin; mkdir -p "$fit"
+if [[ $(uname -s) == Linux && -n $rp ]] && LC_ALL=C sed 's|/lib64/ld-linux-x86-64\.so\.2|/nix64/ld-linux-x86-64.so.2|' "$rp" >"$fit/python3.12" &&
+    ! cmp -s "$rp" "$fit/python3.12" && chmod +x "$fit/python3.12" && /lib64/ld-linux-x86-64.so.2 "$fit/python3.12" -I -c '' 2>/dev/null; then
+    ln -s python3.12 "$fit/python3"
+    check 'python fit: no loader: the Python as it is does not run' bash -c '! "$1" -I -c "" 2>/dev/null' _ "$fit/python3"
+    squadala_python_fit "$fit/python3"
+    check 'python fit: runs with the loader bash has, same path, its arguments and exit code kept, a child of it too' eq "$? $("$fit/python3" -I -c 'import subprocess, sys; print(sys.executable, sys.argv[1]); sys.exit(subprocess.call([sys.executable, "-c", "raise SystemExit(7)"]))' 'a b'; echo $?)" "0 $fit/python3 a b
+7"
+    before=$(sha256_of "$fit/python3"); squadala_python_fit "$fit/python3"
+    check 'python fit: the next start changes nothing' eq "$? $(sha256_of "$fit/python3")" "0 $before"
+else echo "skip python fit: (needs an x86-64 Linux python3 that runs from a copy)"; fi
+printf 'broken' >"$fit/python9"; rm -f "$fit/python3"; ln -s python9 "$fit/python3"
+squadala_python_fit "$fit/python3" 2>/dev/null
+check 'python fit: a Python nothing can start: 1, the link as it was' eq "$? $(readlink "$fit/python3")" "1 python9"
 rm -rf "$pk2/data/builder"
+: >"$pk2/data/longshot/LINUX.txt"
 mkdir -p "$pk2/data/tools/puppet_pack"; : >"$pk2/data/tools/puppet_pack/build.py"
 ( PATH=$pyb; squadala_pack_make "$pk2" "$tmp/pyprof" "" "$tmp/game.nup"; echo "made=$SQUADALA_PACK_MADE why=$SQUADALA_PACK_WHY" ) >"$tmp/py5.out" 2>&1
 check 'pack: no Python that can make it: says the title has no Multiplayer row and what to install; the why reaches the game' bash -c '
@@ -640,6 +727,34 @@ if [[ $(uname -s) == Linux && $(id -u) != 0 ]]; then
         '[[ $1 == 0 && $(grep -c "^play --profile " "$2") == 2 ]] && grep -q "asked for a restart" "$3"' _ "$code" "$ver/calls.txt" "$tmp/restart.out"
     check 'restart: --no-update dropped (a restart looks for updates), --jobs 2 kept' grep -q 'starts again (--jobs 2)\.$' "$tmp/restart.out"
     ((code == 0)) || tail -n 20 "$tmp/restart.out"
+    # rca-old-version-installs-0152: the update step of a start with no terminal, with a stand-in update.sh (its --status
+    # and --launch answers in UPD_STATUS, UPD_STATUS_CODE and UPD_CODE), and its one line in data/logs/update-starts.txt.
+    had_update=0; [[ -f $kit/scripts/update.sh ]] && { had_update=1; mv "$kit/scripts/update.sh" "$tmp/update.sh.kept"; }
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "update $*" >>"$UPD_CALLS"' 'case $1 in' \
+        '--status) [[ -z $UPD_STATUS ]] || echo "$UPD_STATUS"; exit "$UPD_STATUS_CODE" ;;' '--launch) exit "$UPD_CODE" ;;' 'esac' >"$kit/scripts/update.sh"
+    upd=$kit/data/logs/update-starts.txt
+    upd_start() {   # STATUS STATUS_CODE LAUNCH_CODE
+        : >"$ver/calls.txt"; : >"$tmp/upd.calls"; rm -f "$upd"
+        UPD_CALLS=$tmp/upd.calls UPD_STATUS=$1 UPD_STATUS_CODE=$2 UPD_CODE=$3 OOT_COOP_NO_SHORTCUT=1 OOT_COOP_PROBLEM_ADDRESS_LOOKUP=off \
+            bash "$kit/scripts/start.sh" </dev/null >"$tmp/upd.out" 2>&1; code=$?
+        plays=$(grep -c '^play --profile ' "$ver/calls.txt")
+        launches=$(grep -c '^update --launch' "$tmp/upd.calls")
+    }
+    upd_start 'newer v9.9.9' 0 3
+    check 'start.sh, no terminal, auto_update = ask: updates, then the new kit plays once; one line' bash -c \
+        '[[ "$1 $2 $3" == "0 1 1" && $(wc -l <"$4") == 1 ]] && grep -q "update: checked: updated from .* to v9\.9\.9$" "$4"' _ "$code" "$plays" "$launches" "$upd"
+    ((code == 0)) || tail -n 20 "$tmp/upd.out"
+    upd_start 'newer v9.9.9' 0 1
+    check 'start.sh: a failed update says so and this version plays' bash -c \
+        '[[ "$1 $2 $3" == "0 1 1" ]] && grep -q "update: failed: the update to v9\.9\.9 ended 1" "$4"' _ "$code" "$plays" "$launches" "$upd"
+    upd_start '' 1 0
+    check 'start.sh: a check that stops is "failed", not "no newer release"' bash -c \
+        '[[ "$1 $2 $3" == "0 1 0" ]] && grep -q "update: failed: the check: the check stopped" "$4"' _ "$code" "$plays" "$launches" "$upd"
+    upd_start '' 0 0
+    check 'start.sh: nothing newer is said' bash -c \
+        '[[ "$1 $2 $3" == "0 1 0" ]] && grep -q "update: checked: no newer release" "$4"' _ "$code" "$plays" "$launches" "$upd"
+    rm -f "$kit/scripts/update.sh"
+    ((had_update)) && mv "$tmp/update.sh.kept" "$kit/scripts/update.sh"
     rm -f "$kit/start-squadala.sh"
     echo 'coop: a line' >"$ver/builds/sq/logs/longshot_log.txt"
     mkdir -p "$kit/data/game" && echo 'coop: another game' >"$kit/data/game/longshot_log.txt"
@@ -757,6 +872,25 @@ rpin v0.6.0 OOTRR-b.tar.gz "$(sha256_of "$rr/rel/OOTRR-b.tar.gz")"
 out=$(OOT_COOP_OFFLINE=0 squadala_rando_step "$rr/kit" "$rsq" "$rr/bin/Squadala" "$rprof" "$rr/cache" 2>&1)
 check 'rando v4: another release -> in place, its seed removed with mod remove (entry and folder), its seed file gone' bash -c '[[ $(cat "$1/tools/ootrr-setup.txt") == "ok v0.6.0" && ! -e $2/mods/randomizer-a && ! -e $2/mods/oot-remake-randomizer/randomizer-a.ootrr && $(cat "$3") == *"mod --profile $2 --output json remove local/randomizer-a"* && $4 == *"seed randomizer-a removed for OOTRR v0.6.0"* ]]' _ "$rsq" "$rprof" "$rr/bin/calls.txt" "$out"
 check 'rando v4: a seed without its seed file here is kept and marked (row 474)' bash -c '[[ -f $1/mods/randomizer-b/coop-seed-kept.txt && $2 == *"seed randomizer-b kept"* ]]' _ "$rprof" "$out"
+# the extra enemy files (data/longshot/enemies-extra -> tools/ootrr/extra-behaviors): in only with the pin's
+# extra_behaviors=1 and an enemy file; other ones than before -> the seeds this PC can make again go, a kept one stays
+rex=$rsq/tools/ootrr/extra-behaviors rexk=$rr/kit/data/longshot/enemies-extra
+rstep() { OOT_COOP_OFFLINE=0 squadala_rando_step "$rr/kit" "$rsq" "$rr/bin/Squadala" "$rprof" "$rr/cache" 2>&1; }
+rseed() { mkdir -p "$rprof/mods/randomizer-$1"; echo w >"$rprof/mods/randomizer-$1/coop-seed.txt"; echo p >"$rprof/mods/randomizer-$1/coop-rando.txt"; echo seed >"$rprof/mods/oot-remake-randomizer/randomizer-$1.ootrr"; }
+rseed d; mkdir -p "$rexk/cards"; echo '{}' >"$rexk/multiplayer.schema.json"; echo '{}' >"$rexk/cards/gate.json"
+printf 'extra_behaviors=1\n' >>"$rr/kit/data/longshot/OOTRR.txt"
+out=$(rstep)
+check 'extra enemy files: none in the kit -> no folder, the seeds stay' bash -c '[[ ! -e $1 && -d $2/mods/randomizer-d ]]' _ "$rex" "$rprof"
+echo '{"a": 1}' >"$rexk/001-gohma.json"
+out=$(rstep)
+check 'extra enemy files: in, beside ootrr; the seed goes to be made again, the kept one stays' bash -c '[[ -f $1/001-gohma.json && -f $1/cards/gate.json && ! -e $2/mods/randomizer-d && ! -e $2/mods/oot-remake-randomizer/randomizer-d.ootrr && -d $2/mods/randomizer-b && $3 == *"seed randomizer-d removed for the new extra enemy files: the game makes it again at its next start (the same world)"* && $3 != *randomizer-b* ]]' _ "$rex" "$rprof" "$out"
+check 'extra enemy files: the folder is the one the builds are given' eq "$(kit_extra_behaviors "$rsq/tools/ootrr/ootrr")" "$rex"
+rseed d; out=$(rstep)
+check 'extra enemy files: the same again -> the seeds stay' test -d "$rprof/mods/randomizer-d"
+sed -i '/^extra_behaviors/d' "$rr/kit/data/longshot/OOTRR.txt"
+out=$(rstep)
+check 'extra enemy files: a pin without extra_behaviors=1 -> the folder goes, its seed is made again' bash -c '[[ ! -e $1 && ! -e $1.old && ! -e $1.new && ! -e $2/mods/randomizer-d ]]' _ "$rex" "$rprof"
+rm -rf "$rexk"
 rpin v0.7.0 OOTRR-b.tar.gz "$(printf '0%.0s' {1..64})"
 out=$(OOT_COOP_OFFLINE=0 squadala_rando_step "$rr/kit" "$rsq" "$rr/bin/Squadala" "$rprof" "$rr/cache" 2>&1)
 check 'rando v4: a download with another SHA-256 keeps the OOTRR there and says why in ootrr-setup.txt' bash -c '[[ -x $1/tools/ootrr/ootrr && $(cat "$1/tools/ootrr/coop-ootrr.txt") == "v0.6.0 "* && $(cat "$1/tools/ootrr-setup.txt") == "failed v0.7.0: the download failed"* ]]' _ "$rsq"
@@ -787,6 +921,11 @@ out=$(kit_rebuild_stale_seeds "$rm_" "$rs/tools/ootrr" "$rs/game.nup" "$newest" 
 check 'rando v4: a seed older than the pack is built again from the .nup, keeps its preset and spoiler, notes its tables' bash -c '[[ $1 == *"seed randomizer-c built again"* && $(cat "$2/randomizer-c/coop-seed.txt") == new && -f $2/randomizer-c/coop-rando.txt && -f $2/randomizer-c/spoiler.txt && $(cat "$2/randomizer-c/coop-seed-tables.txt") == "coop-puppet/romfs/System/Resource/a.rsizetable.zs "* && $(cat "$3") == "build $2/oot-remake-randomizer/randomizer-c.ootrr $4 "* ]]' _ "$out" "$rm_" "$rs/tools/calls.txt" "$rs/game.nup"
 out=$(kit_rebuild_stale_seeds "$rm_" "$rs/tools/ootrr" "$rs/game.nup" "$newest" 2>&1)
 check 'rando v4: the next start builds nothing again (same tables)' bash -c '[[ -z $1 && $(wc -l <"$2") == 1 ]]' _ "$out" "$rs/tools/calls.txt"
+check 'rando v4: no extra enemy files beside OOTRR -> the build arguments as before' bash -c '[[ $(tail -n 1 "$1") == *" randomizer-c --host hookshot" ]]' _ "$rs/tools/calls.txt"
+mkdir -p "$rs/my tools/extra-behaviors"; cp "$rs/tools/ootrr" "$rs/my tools/ootrr"; echo '{}' >"$rs/my tools/extra-behaviors/001-gohma.json"
+echo other >"$rm_/randomizer-c/coop-seed-tables.txt"
+out=$(kit_rebuild_stale_seeds "$rm_" "$rs/my tools/ootrr" "$rs/game.nup" "$newest" 2>&1)
+check 'rando v4: the extra enemy files beside OOTRR go into the build' bash -c '[[ $(tail -n 1 "$1") == *" --host hookshot --extra-behaviors $2" ]]' _ "$rs/my tools/calls.txt" "$rs/my tools/extra-behaviors"
 
 # --- Squadala's home follows the Longshot / kit file system (fix-disk-path-follows-longshot-0142) ------------------
 # (two fake file systems: paths under $hp/E are device 2, the rest 1; ~/.local/share on 1)
@@ -847,6 +986,22 @@ out=$(
 )
 printf '%s\n' "$out"
 failed=$((failed + $(printf '%s\n' "$out" | grep -c '^FAIL')))
+
+# Rows 2095-2097: Character Select one folder deep (his release zip extracted into mods, where the game finds it) is in
+# the pack stamp, with the Characters tab the pack is made for (his code patch -> his tab): either change makes it again.
+csk=$tmp/cs-stamp-kit csp=$tmp/cs-stamp-profile
+cs_in="$csp/mods/CS-v0/mods/OoT Character Select"
+mkdir -p "$csk/data/tools/puppet_pack" "$cs_in/romfs/UI" "$csp/mods/coop-puppet/romfs" "$csp/mods/_off/mods/X/romfs"
+echo 'x = 1' >"$csk/data/tools/puppet_pack/build.py"
+printf '{"format": 1, "mod": "OoT Character Select", "characters": []}' >"$cs_in/characters.json"
+cp "$cs_in/characters.json" "$csp/mods/_off/mods/X/characters.json"
+st1=$(squadala_pack_stamp "$csk" "$csp")
+check 'Character Select nested in its zip folder: in the pack stamp' has "$st1" ' charsel:CS-v0/mods/OoT Character Select characters:'
+check 'Character Select nested, no code patch of his: co-op tab, no models' has "$st1" ' models:none tab:own'
+mkdir -p "$cs_in/exefs"; echo 'IPS32EEOF' >"$cs_in/exefs/E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348.ips"
+st2=$(squadala_pack_stamp "$csk" "$csp")
+check 'Character Select default part with his code patch: his tab, the stamp changes' bash -c '[[ $1 == *" tab:his" && $1 != "$2" ]]' _ "$st2" "$st1"
+check 'Character Select dirs: the top folders, then mod folders deeper down (none under _)' eq "$(squadala_charsel_dirs "$csp/mods" | tr '\n' '|')" 'CS-v0|_off|coop-puppet|CS-v0/mods/OoT Character Select|'
 
 ((failed == 0)) || { echo "$failed failed"; exit 1; }
 echo 'All passed.'

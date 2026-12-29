@@ -1,4 +1,5 @@
 // Tests for player against player (lichii/hook/coop_pvp.cpp).
+#include <algorithm>
 #include <doctest/doctest.h>
 
 #include <cmath>
@@ -176,6 +177,19 @@ TEST_CASE("pvp: the victim's game takes the life only when it may") {
     CHECK(d->hurt.flags == proto::pvp_hurt::died);
 }
 
+TEST_CASE("pvp: a life above the message's most is judged whole (an enemy form's)") {
+    CoopPvp::Victim v;
+    auto d = v.Hit(HitOn(2, 4), true, Me(100), Them());
+    REQUIRE(d);
+    CHECK(d->take == 4);
+    CHECK(d->hurt.life == proto::kMaxPvpLife);  // 96 left
+    d = v.Hit(HitOn(2, 80), true, Me(100), Them());
+    REQUIRE(d);
+    CHECK(d->take == 80);
+    CHECK(d->hurt.life == 20);
+    CHECK(d->hurt.flags == 0);  // not down
+}
+
 TEST_CASE("pvp: no hurt in a cutscene, menu or load, an attacker's own state does not matter (row 388)") {
     auto guarded = [](CoopPvp::Local me, CoopPvp::Hitter them) {
         CoopPvp::Victim v;
@@ -241,7 +255,84 @@ TEST_CASE("pvp: a monster's hit while a replayed PvP hit waits is not booked as 
     w.Reset();
     gives = {PendingGive{4, 2, 100, true}};
     w.Follow(gives, 6, 0, true, false, true);
-    CHECK(gives[0].expect == 0);
+    CHECK(CoopPvp::LifeAfter(gives[0]) == 0);
+}
+
+namespace {
+// One hurt asked at life `life`, as GivePvp asks it (the hit replay on).
+CoopPvp::PendingGive Asked(const std::vector<CoopPvp::PendingGive>& gives, std::int32_t life, std::int32_t take,
+                           std::uint64_t now, CoopPvp::Refused refused) {
+    CoopPvp::PendingGive g;
+    g.take = take;
+    g.expect = CoopPvp::NextExpect(gives, life, take);
+    g.asked_ms = now;
+    g.replayed = true;
+    g.write = CoopPvp::WriteWhenRefused(refused, true);
+    return g;
+}
+} // namespace
+
+TEST_CASE("pvp: one bite hurts once: the enemy's copy hit our Link, then the owner's word of it (larvae-targets)") {
+    using CoopPvp::GiveStep;
+    using CoopPvp::Refused;
+    // The copy bit first: life 12 -> 8, invincible frames on. The owner's hit comes inside them and is refused.
+    std::vector<CoopPvp::PendingGive> gives{Asked({}, 8, 4, 100, Refused::drop)};
+    gives[0].written = true;
+    CHECK(CoopPvp::StepOf(gives[0], 8, 499, 400) == GiveStep::wait);
+    CHECK(CoopPvp::StepOf(gives[0], 8, 500, 400) == GiveStep::withdraw);  // never written: the life stays 8
+    // The copy's bite between the ask and its replay.
+    CoopPvp::LinkLifeWatch w;
+    gives = {Asked({}, 12, 4, 100, Refused::drop)};
+    gives[0].written = true;
+    CHECK_FALSE(w.Follow(gives, 12, 8, /*own_hit*/ true, /*replay_hit*/ false, /*id_read*/ true));
+    CHECK(CoopPvp::StepOf(gives[0], 8, 500, 400) == GiveStep::withdraw);
+    // The owner's hit alone: the game takes it, one hurt.
+    w.Reset();
+    gives = {Asked({}, 12, 4, 100, Refused::drop)};
+    CHECK_FALSE(w.Follow(gives, 12, 8, false, true, true));
+    CHECK(CoopPvp::StepOf(gives[0], 8, 150, 400) == GiveStep::taken);
+    // The game stood still: the replay was thrown away before the game saw it. The hit is not lost.
+    gives = {Asked({}, 12, 4, 100, Refused::drop)};
+    CHECK(CoopPvp::StepOf(gives[0], 12, 3100, 400) == GiveStep::write);
+    CHECK(CoopPvp::LifeAfter(gives[0]) == 8);
+    // The hit replay off: the write is the only way to give it.
+    CHECK(CoopPvp::WriteWhenRefused(Refused::drop, false));
+}
+
+TEST_CASE("pvp: a player's refused hit is still written, and a dropped enemy hit never adds to it") {
+    using CoopPvp::GiveStep;
+    using CoopPvp::Refused;
+    std::vector<CoopPvp::PendingGive> gives{Asked({}, 8, 4, 100, Refused::write)};
+    CHECK(CoopPvp::StepOf(gives[0], 8, 499, 400) == GiveStep::wait);
+    CHECK(CoopPvp::StepOf(gives[0], 8, 500, 400) == GiveStep::write);  // row 388
+    CHECK(gives[0].expect == 4);
+    gives[0].write = false;
+    gives[0].carried = true;
+    CHECK(CoopPvp::StepOf(gives[0], 8, 500, 400) == GiveStep::settled);
+    // An enemy's hit of 4, then a player's of 2, both refused at life 12: only the player's 2 are taken.
+    gives = {Asked({}, 12, 4, 100, Refused::drop)};
+    gives.push_back(Asked(gives, 12, 2, 120, Refused::write));
+    CHECK(gives[1].expect == 6);
+    CoopPvp::DropRefused(gives, 0);
+    REQUIRE(gives.size() == 1);
+    CHECK(gives[0].expect == 10);
+    // Near death (less life than both take) the player's hit is still a whole one, its replay in our Link's Life
+    // (`written`) and refused too.
+    for (const std::int32_t life : {2, 4, 6}) {
+        CAPTURE(life);
+        gives = {Asked({}, life, 4, 100, Refused::drop)};
+        gives.push_back(Asked(gives, life, 4, 120, Refused::write));
+        gives[0].written = gives[1].written = true;
+        CoopPvp::DropRefused(gives, 0);
+        CHECK(CoopPvp::StepOf(gives[0], life, 520, 400) == GiveStep::write);
+        CHECK(CoopPvp::LifeAfter(gives[0]) == std::max(0, life - 4));
+    }
+    // The player's hit landed meanwhile (life 10): taken, not dealt again.
+    gives = {Asked({}, 12, 4, 100, Refused::drop)};
+    gives.push_back(Asked(gives, 12, 2, 120, Refused::write));
+    gives[1].written = true;
+    CoopPvp::DropRefused(gives, 0);
+    CHECK(CoopPvp::StepOf(gives[0], 10, 200, 400) == GiveStep::taken);
 }
 
 TEST_CASE("pvp: a heart while a PvP hit waits is not taken back by the written life") {
@@ -353,7 +444,7 @@ TEST_CASE("pvp: hurts waiting together expect lives after each other") {
     // A waiting hurt already landed this read (expect above life): the new one starts from the life.
     gives = {PendingGive{2, 10, 100, true}};
     CHECK(CoopPvp::NextExpect(gives, 9, 3) == 6);
-    CHECK(CoopPvp::NextExpect({}, 2, 3) == 0);  // never below 0
+    CHECK(CoopPvp::LifeAfter(PendingGive{3, CoopPvp::NextExpect({}, 2, 3), 100, true}) == 0);  // never below 0
     // The first lands; the second still waits for its own.
     CoopPvp::LinkLifeWatch w;
     gives = {PendingGive{4, 8, 100, true}, PendingGive{4, 4, 100, true}};
@@ -388,6 +479,13 @@ TEST_CASE("pvp: row 309: one mercy for both paths (a native hurt keeps today's P
     CHECK_FALSE(m.Refuses(5 * kS + kMercyUs));
     m.Since(0);
     CHECK_FALSE(m.Refuses(5 * kS + kMercyUs));
+}
+
+TEST_CASE("fix-boss-end-black-0153: pvp: a new session's clock starts low: the last session's hurt gives no mercy") {
+    CoopPvpNative::Mercy m;
+    m.Since(840 * kS);  // hurt 14 minutes into the last session
+    CHECK(m.Refuses(840 * kS + 1));
+    CHECK_FALSE(m.Refuses(5 * kS));  // we host again: 5 s on the new clock
 }
 
 TEST_CASE("pvp: row 371: our replay written, its fall with no hit id is taken once (a 2-quarter slash cost 4)") {

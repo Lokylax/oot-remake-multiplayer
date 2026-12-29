@@ -1,11 +1,14 @@
 // Tests for the timed switches' presses (lichii/hook/coop_switch_share.cpp, room-objects).
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "coop_dungeon.h"
 #include "coop_room_objects.h"
 #include "coop_switch_share.h"
 
@@ -53,14 +56,21 @@ bool Has(const std::vector<std::string>& notes, const char* text) {
 }  // namespace
 
 TEST_CASE("switch share: the generated lines are the timed switches no CoopEyeSwitch line covers") {
-    CHECK(CoopRoomObjects::SwitchPlugs().size() == 16);  // 12 timed + 4 behind an asker guard (g3-objects)
+    // 10 timed + 5 behind an asker guard (g3-objects, Jabu room 7) + 55 fire plugs (sync-holes p1) + 1 light plug (p2)
+    // + 4 eyes of a statue (census-families-rest p10)
+    CHECK(CoopRoomObjects::SwitchPlugs().size() == 75);
     CHECK(Plate()->plug == "OnState");
-    // The Water Temple fountain reads one switch's OffState.
-    CHECK(CoopRoomObjects::SwitchPlugsOf("WaterTemple", "Obj_SwitchHit_A_06", {52.1f, 110.0f, -23.2f}).size() == 1);
+    // The Water Temple's fountain crystals are toggles: one plug is on all the time, so a hold would turn the other
+    // player's hit back. Their saved flags (Room04_01, Room10_01), shared both ways, turn them in every game.
+    CHECK(CoopRoomObjects::SwitchPlugsOf("WaterTemple", "Obj_SwitchHit_A_06", {52.1f, 110.0f, -23.2f}).empty());
+    CHECK(CoopRoomObjects::SwitchPlugsOf("WaterTemple", "Obj_SwitchHit_A_06", {-28.5f, 111.5f, 3.5f}).empty());
+    for (const std::string_view flag : {"WaterTemple_Room04_01", "WaterTemple_Room10_01"}) {
+        CHECK(std::ranges::any_of(CoopDungeon::Flags(), [&](const auto& f) { return flag == f.name; }));
+    }
     // A switch elsewhere, or another scene: no line.
     CHECK(CoopRoomObjects::SwitchPlugsOf(kScene, "Obj_StepSwitch_A_01", {0.0f, 0.0f, 0.0f}).empty());
     CHECK(CoopRoomObjects::SwitchPlugsOf("ForestTemple", "Obj_StepSwitch_A_01", {17.2f, 112.3f, -23.0f}).empty());
-    CHECK(CoopRoomObjects::SharedSwitchName("Obj_SwitchHit_A_06"));
+    CHECK(CoopRoomObjects::SharedSwitchName("Obj_SwitchHit_A_02"));
     CHECK_FALSE(CoopRoomObjects::SharedSwitchName("Obj_DiveSwitch_A_01"));  // a CoopEyeSwitch line only
 }
 
@@ -251,6 +261,7 @@ TEST_CASE("switch share: a plug that also raises our event asker is held only on
     };
     const Line lines[] = {
         {"InsideJabuJabuBelly", "Obj_InsideJabu_Jabu_StepSwitch_A_03", {8.5f, 102.5f, -51.4f}, "OnState"},
+        {"InsideJabuJabuBelly", "Obj_InsideJabu_Jabu_StepSwitch_A_03", {7.7f, 92.3f, -141.3f}, "OnState"},
         {"InsideTheDekuTree", "Obj_StepSwitch_A_02", {-17.5f, 119.6f, -4.9f}, "OnState"},
         {"GerudoTrainingGround", "Obj_StepSwitch_A_04", {52.2f, 97.5f, -86.0f}, "OnState"},
         {"SpiritTemple", "Obj_SolarSwitch_A_02", {45.8f, 121.5f, -47.5f}, "isLightMax"},
@@ -299,11 +310,19 @@ TEST_CASE("switch share: a plug that also raises our event asker is held only on
         // The guard flag came (our asker is gone or its trigger is false): the hold runs the room objects only.
         b.Receive(on, t);
         auto holds = b.Tick(l.scene, seen(false, true), true, 2, t += 100, out, notes);
-        REQUIRE(holds.size() == 1);
+        const bool pair = !found[0]->clears.empty();
+        REQUIRE(holds.size() == (pair ? 2u : 1u));
         CHECK(holds[0] == Hold{0x2000, PlugKey(l.plug)});
+        if (pair) CHECK(holds[1] == Hold{0x2000, PlugKey(found[0]->clears), 0});
         CHECK(Has(notes, "ours held on"));
-        // Our plug now 1 from that hold is not sent back as a press of ours.
+        // Our plug now 1 from that hold is not sent back as a press of ours; its opposite is still kept off.
         holds = b.Tick(l.scene, seen(true, true), true, 2, t += 100, out, notes);
+        CHECK(holds.size() == (pair ? 1u : 0u));
+        CHECK(out.empty());
+        // The presser's off: neither plug is set any more, the switch's AI writes its own.
+        on.on = false;
+        b.Receive(on, t);
+        CHECK(b.Tick(l.scene, seen(true, true), true, 2, t += 100, out, notes).empty());
         CHECK(out.empty());
     }
 }
@@ -593,4 +612,591 @@ TEST_CASE("switch share: without our number (0) nothing is resent while held, as
         a.Tick(t += 100);
     }
     CHECK(a.sent.size() == 1);
+}
+
+// sync-holes p1: the fire plugs. Helpers for a torch line by its scene and place.
+namespace {
+const CoopRoomObjects::SwitchPlug* Torch(const char* scene, const char* name, std::array<float, 3> at) {
+    const auto lines = CoopRoomObjects::SwitchPlugsOf(scene, name, at);
+    REQUIRE(lines.size() == 1);
+    return lines[0];
+}
+Seen At(const CoopRoomObjects::SwitchPlug* line, std::uint64_t address, bool on) {
+    return Seen{line, address, on, true, true, std::nullopt};
+}
+proto::SwitchState TorchState(const CoopRoomObjects::SwitchPlug* line, std::uint8_t by, bool on) {
+    proto::SwitchState m;
+    m.player_number = by;
+    m.scene = std::string(line->scene);
+    m.name = std::string(line->name);
+    m.place = line->place;
+    m.plug = PlugKey(line->plug);
+    m.on = on;
+    return m;
+}
+}  // namespace
+
+TEST_CASE("switch share: sync-holes p1: every line is one plug of one object (no twin within the match distance)") {
+    for (const CoopRoomObjects::SwitchPlug& l : CoopRoomObjects::SwitchPlugs()) {
+        CAPTURE(l.scene);
+        CAPTURE(l.name);
+        int same_plug = 0;
+        for (const auto* other : CoopRoomObjects::SwitchPlugsOf(l.scene, l.name, l.place)) {
+            if (other->plug == l.plug) ++same_plug;
+        }
+        CHECK(same_plug == 1);
+        // "own" is no flag: the objects walk reads no flag named "own".
+        for (const CoopRoomObjects::GuardFlag& g : CoopRoomObjects::GuardFlags(l)) CHECK(g.flag != CoopRoomObjects::kOwnGuard);
+    }
+    // The torch families are in, the fire walls and spider webs are not (room_objects.py FIRE_PLUGS).
+    CHECK(CoopRoomObjects::SharedSwitchName("Obj_CandleStick_TimeExtinguish_A_01"));
+    CHECK(CoopRoomObjects::SharedSwitchName("Obj_CandleStick_GlassTruth_A_02"));
+    CHECK(CoopRoomObjects::SharedSwitchName("Obj_ShadowTemple_SpikeBoard_A_01"));
+    CHECK_FALSE(CoopRoomObjects::SharedSwitchName("Obj_GerudoTrainingGround_FireWall_A_01"));
+    CHECK_FALSE(CoopRoomObjects::SharedSwitchName("Obj_InsideTheDekuTree_SpiderWeb_A_01"));
+    // Dodongo's torch room: three timed torches whose AND asks the shutter's event: guard "own".
+    const auto* t = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {36.2f, 100.0f, -59.7f});
+    CHECK(CoopRoomObjects::OwnGuarded(*t));
+    CHECK(CoopRoomObjects::FireLine(*t));
+    CHECK(t->asks == "DodongoCavern_Gimmick_CandleStickShutter");
+    CHECK(CoopRoomObjects::GuardFlags(*t).empty());
+    // Zora's Domain: the torches set a flag, and the flag asks the chest's event: guarded too.
+    const auto* z = Torch("ZoraDomain", "Obj_CandleStick_TimeExtinguish_A_01", {-14.3f, 103.8f, 17.8f});
+    CHECK(CoopRoomObjects::OwnGuarded(*z));
+    CHECK(z->asks == "TreasureBoxAppear_Magic_Big_Distance");
+    CHECK_FALSE(CoopRoomObjects::OwnGuarded(*Plate()));
+    CHECK_FALSE(CoopRoomObjects::FireLine(*Plate()));
+}
+
+TEST_CASE("switch share: sync-holes p1: a torch lit in A is held in B until A's goes out (no asker: the torch near the Goron)") {
+    const auto* t = Torch("GoronCity", "Obj_CandleStick_A_02", {-2.7f, 102.2f, 22.1f});
+    REQUIRE_FALSE(CoopRoomObjects::OwnGuarded(*t));
+    Sharer a, b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    // A's player lights it: sent on.
+    a.Tick("GoronCity", {At(t, 0x10, true)}, true, 1, now, out, notes);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+    out[0].player_number = 1;
+    b.Receive(out[0], now);
+    // B holds it on its own torch every walk while A's burns (A resends every kResendMs).
+    for (int i = 0; i < 30; ++i) {
+        now += 100;
+        const bool plug = i > 0;  // our set-bool made it 1 from the second walk
+        const auto holds = b.Tick("GoronCity", {At(t, 0x20, plug)}, true, 2, now, out, notes);
+        if (!plug) CHECK(holds == std::vector<Hold>{Hold{0x20, PlugKey("Burning")}});
+        if (now % kResendMs == 0) b.Receive(TorchState(t, 1, true), now);
+    }
+    CHECK(Has(notes, "sync: torch from P1: Obj_CandleStick_A_02 Burning"));
+    CHECK(Has(notes, "(held)"));
+    // A's goes out: off. B lets go, and its own 0 is not sent (echo).
+    b.Receive(TorchState(t, 1, false), now);
+    out.clear();
+    CHECK(b.Tick("GoronCity", {At(t, 0x20, true)}, true, 2, now += 100, out, notes).empty());
+    CHECK(b.Tick("GoronCity", {At(t, 0x20, false)}, true, 2, now += 100, out, notes).empty());
+    CHECK(out.empty());
+    CHECK(Has(notes, "let go after"));
+}
+
+TEST_CASE("switch share: sync-holes p1: a torch that asks an event is held only while one of our own torches of it burns") {
+    const auto* t1 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {36.2f, 100.0f, -59.7f});
+    const auto* t2 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {40.8f, 100.0f, -41.1f});
+    const auto* t3 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {49.5f, 100.0f, -64.1f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    bool p1 = false, p2 = false, p3 = false;  // B's torches as its game has them
+    const auto walk = [&]() {
+        return b.Tick("DodongoCavern", {At(t1, 0x31, p1), At(t2, 0x32, p2), At(t3, 0x33, p3)}, true, 2,
+                      now += 100, out, notes);
+    };
+    // A lit torches 1 and 3; B's player lit nothing: nothing held (B's asker would ask the event: a replay; B gets
+    // the result by the event's path), and the wait is logged once.
+    b.Receive(TorchState(t1, 1, true), now);
+    b.Receive(TorchState(t3, 1, true), now);
+    for (int i = 0; i < 5; ++i) CHECK(walk().empty());
+    CHECK(Has(notes, "no torch of ours for DodongoCavern_Gimmick_CandleStickShutter burns"));
+    CHECK(Has(notes, "(not held)"));
+    CHECK(out.empty());
+    // B's player lights torch 2: sent, and from the next walk A's two are held: B's own AND completes, B's own asker
+    // asks its own event (its player took part).
+    p2 = true;
+    walk();
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+    const auto holds = walk();
+    CHECK(holds == std::vector<Hold>{Hold{0x31, PlugKey("Burning")}, Hold{0x33, PlugKey("Burning")}});
+    // A lights torch 2 as well (both burn it): it stays ours, the holds of 1 and 3 do not flap.
+    b.Receive(TorchState(t2, 1, true), now);
+    p1 = p3 = true;
+    for (int i = 0; i < 40; ++i) {
+        walk();
+        if (i % 10 == 0) {
+            for (const auto* t : {t1, t2, t3}) b.Receive(TorchState(t, 1, true), now);
+        }
+    }
+    CHECK_FALSE(Has(notes, "let go after"));
+    // A's all go out: let go.
+    for (const auto* t : {t1, t2, t3}) b.Receive(TorchState(t, 1, false), now);
+    walk();
+    CHECK(Has(notes, "let go after"));
+    // After the echo, B's torches read 0 (out): B's player has no torch lit, a new press of A is not held.
+    p1 = p2 = p3 = false;
+    now += kEchoMs;
+    walk();
+    notes.clear();
+    b.Receive(TorchState(t1, 1, true), now);
+    CHECK(walk().empty());
+    CHECK(Has(notes, "(not held)"));
+}
+
+TEST_CASE("switch share: sync-holes p2: the Spirit Temple's big mirror lit in A is held lit in B until A's light leaves it") {
+    const auto* m = Torch("SpiritTemple", "Obj_SpiritTemple_Mirror_A_01", {0.0f, 159.3f, -54.7f});
+    CHECK(m->plug == "LightHit");
+    CHECK(m->asks.empty());
+    CHECK(CoopRoomObjects::LightLine(*m));
+    CHECK_FALSE(CoopRoomObjects::FireLine(*m));
+    CHECK_FALSE(CoopRoomObjects::LightLine(*Plate()));
+    Sharer a, b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    // Alone in the scene: nothing is sent.
+    Sharer solo;
+    CHECK(solo.Tick("SpiritTemple", {At(m, 0x10, true)}, false, 1, now, out, notes).empty());
+    CHECK(out.empty());
+    a.Tick("SpiritTemple", {At(m, 0x10, true)}, true, 1, now, out, notes);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+    CHECK(out[0].plug == PlugKey("LightHit"));
+    out[0].player_number = 1;
+    b.Receive(out[0], now);
+    CHECK(b.Tick("SpiritTemple", {At(m, 0x20, false)}, true, 2, now += 100, out, notes) ==
+          std::vector<Hold>{Hold{0x20, PlugKey("LightHit")}});
+    CHECK(Has(notes, "sync: light from P1: Obj_SpiritTemple_Mirror_A_01 LightHit"));
+    CHECK(Has(notes, "(held)"));
+    b.Receive(TorchState(m, 1, false), now);
+    out.clear();
+    CHECK(b.Tick("SpiritTemple", {At(m, 0x20, true)}, true, 2, now += 100, out, notes).empty());
+    CHECK(b.Tick("SpiritTemple", {At(m, 0x20, false)}, true, 2, now += 100, out, notes).empty());
+    CHECK(out.empty());  // our hold's echo is not sent back
+    // B's own light on it afterwards is B's own: sent.
+    b.Tick("SpiritTemple", {At(m, 0x20, true)}, true, 2, now += kEchoMs + 100, out, notes);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+}
+
+TEST_CASE("switch share: sync-holes p2: a light that asks an event has no line (a hold would replay it)") {
+    CHECK_FALSE(CoopRoomObjects::SharedSwitchName("Obj_SpiritTemple_GoddessStatueFace_A_01"));
+    CHECK(CoopRoomObjects::SwitchPlugsOf("SpiritTemple", "Obj_SolarSwitch_A_02", {-8.5f, 155.3f, -55.0f}).empty());
+}
+
+TEST_CASE("switch share: census-families-rest p10: two players who hit two eyes each finish the statue in both games") {
+    constexpr const char* kStatue = "Obj_Gerudo_StoneStatue_B_01";
+    // One actor, four lines (one per eye).
+    const auto lines = CoopRoomObjects::SwitchPlugsOf("GerudoTrainingGround", kStatue, {-2.3f, 92.0f, -82.4f});
+    REQUIRE(lines.size() == 4);
+    for (const auto* l : lines) {
+        CHECK(CoopRoomObjects::EyeLine(*l));
+        CHECK_FALSE(CoopRoomObjects::FireLine(*l));
+        CHECK_FALSE(CoopRoomObjects::LightLine(*l));
+    }
+    struct Game {
+        Sharer sharer{};
+        std::uint8_t number;
+        std::uint64_t address;
+        std::array<bool, 4> hit{};   // the eyes its own player hit
+        std::array<bool, 4> plug{};  // the plugs as its game has them
+        std::array<std::uint64_t, 4> set_until{};  // the Setter keeps setting a hold this long (kSetHoldMs)
+        std::vector<proto::SwitchState> out{};
+        std::vector<std::string> notes{};
+        bool done() const { return plug[0] && plug[1] && plug[2] && plug[3]; }
+    };
+    Game a{.number = 1, .address = 0x51}, b{.number = 2, .address = 0x52}, c{.number = 3, .address = 0x53};
+    std::uint64_t now = 1000;
+    const auto walk = [&](std::initializer_list<Game*> games) {
+        now += 100;
+        for (Game* g : games) {
+            std::vector<Seen> seen;
+            for (std::size_t i = 0; i < 4; ++i) seen.push_back(At(lines[i], g->address, g->plug[i]));
+            const auto holds = g->sharer.Tick("GerudoTrainingGround", seen, true, g->number, now, g->out, g->notes);
+            // The statue's AI writes its own eye state each frame; the Setter sets a hold on top of it.
+            for (std::size_t i = 0; i < 4; ++i) {
+                for (const Hold& h : holds) {
+                    if (h.key == PlugKey(lines[i]->plug)) g->set_until[i] = now + kSetHoldMs;
+                }
+                g->plug[i] = g->hit[i] || now < g->set_until[i];
+            }
+        }
+        for (Game* g : games) {
+            for (auto m : g->out) {
+                m.player_number = g->number;
+                for (Game* other : games) {
+                    if (other != g) other->sharer.Receive(m, now);
+                }
+            }
+            g->out.clear();
+        }
+    };
+    // A hits two eyes; nobody else hit one yet: neither B nor C holds any (their askers would replay the event).
+    a.hit = {true, true, false, false};
+    for (int i = 0; i < 5; ++i) walk({&a, &b, &c});
+    CHECK(b.plug == std::array<bool, 4>{});
+    CHECK(Has(b.notes, "no eye of ours for GerudoTrainingGround_Room04_StoneGimmick is lit"));
+    CHECK(Has(b.notes, "sync: eye from P1: Obj_Gerudo_StoneStatue_B_01 IsOn_"));
+    CHECK_FALSE(a.done());
+    // B hits the other two: all four are on in A's game and in B's, though neither player hit more than two.
+    b.hit = {false, false, true, true};
+    bool a_done = false, b_done = false, c_any = false;
+    for (int i = 0; i < 10; ++i) {
+        walk({&a, &b, &c});
+        a_done = a_done || a.done();
+        b_done = b_done || b.done();
+        for (const bool on : c.plug) c_any = c_any || on;
+    }
+    CHECK(a_done);
+    CHECK(b_done);
+    // C's player hit none: nothing is held there, its game gets the result by the shared flag.
+    CHECK_FALSE(c_any);
+    // The statue goes down: each game's AI clears its own eyes, both let go and nothing stays on.
+    a.hit = b.hit = {};
+    for (int i = 0; i < 80; ++i) walk({&a, &b, &c});
+    CHECK(a.plug == std::array<bool, 4>{});
+    CHECK(b.plug == std::array<bool, 4>{});
+}
+
+TEST_CASE("switch share: sync-holes p1: a torch we lit before the room loaded again is no torch of ours") {
+    const auto* t1 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {36.2f, 100.0f, -59.7f});
+    const auto* t2 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {40.8f, 100.0f, -41.1f});
+    for (const bool same_address : {false, true}) {
+        CAPTURE(same_address);
+        Sharer b;
+        std::vector<proto::SwitchState> out;
+        std::vector<std::string> notes;
+        std::uint64_t now = 1000;
+        // Our player lit torch 2, then player 1 lit it too: held, still ours, so torch 1 (player 1's) is held.
+        b.Tick("DodongoCavern", {At(t1, 0x31, false), At(t2, 0x32, true)}, true, 2, now, out, notes);
+        b.Receive(TorchState(t2, 1, true), now);
+        b.Receive(TorchState(t1, 1, true), now);
+        CHECK(b.Tick("DodongoCavern", {At(t1, 0x31, false), At(t2, 0x32, true)}, true, 2, now += 100, out, notes).size() == 1);
+        // Our player leaves the room and comes back: new torches, out. Player 1's still burn: nothing is held.
+        b.Tick("DodongoCavern", {}, true, 2, now += 100, out, notes);
+        const std::uint64_t base = same_address ? 0x30 : 0x40;
+        for (int i = 0; i < 20; ++i) {
+            CHECK(b.Tick("DodongoCavern", {At(t1, base + 1, false), At(t2, base + 2, false)}, true, 2, now += 100, out,
+                         notes).empty());
+        }
+    }
+}
+
+TEST_CASE("switch share: sync-holes p1: a SWITCH_STATE naming an object not in the table is dropped (N3)") {
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    proto::SwitchState m;
+    m.player_number = 1;
+    m.scene = "GerudoTrainingGround";
+    m.name = "Obj_GerudoTrainingGround_FireWall_A_01";
+    m.place = {0.0f, 0.0f, 0.0f};
+    m.plug = PlugKey("Burning");
+    m.on = true;
+    b.Receive(m, 1000);
+    CHECK(CoopRoomObjects::SwitchPlugsOf(m.scene, m.name, m.place).empty());
+    // Nothing of ours to hold: the walk keeps no such actor, and a known torch elsewhere is not touched.
+    const auto* t = Torch("ZoraDomain", "Obj_CandleStick_TimeExtinguish_A_01", {-14.3f, 103.8f, 17.8f});
+    CHECK(b.Tick("ZoraDomain", {At(t, 0x40, false)}, true, 2, 1100, out, notes).empty());
+    CHECK(out.empty());
+}
+
+TEST_CASE("switch share: sync-holes p6: the held fire lines are given to the flame, whatever their plug reads") {
+    const auto* t = Torch("GoronCity", "Obj_CandleStick_A_02", {-2.7f, 102.2f, 22.1f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    b.Tick("GoronCity", {At(t, 0x20, false)}, true, 2, 1000, out, notes);
+    CHECK(b.TakeFlames().empty());
+    b.Receive(TorchState(t, 1, true), 1000);
+    for (const bool plug : {false, true}) {
+        b.Tick("GoronCity", {At(t, 0x20, plug)}, true, 2, 1100, out, notes);
+        CHECK(b.TakeFlames() == std::vector<CoopTorchFlame::Torch>{{0x20, t}});
+    }
+    b.Receive(TorchState(t, 1, false), 1200);
+    b.Tick("GoronCity", {At(t, 0x20, true)}, true, 2, 1200, out, notes);
+    CHECK(b.TakeFlames().empty());
+    // A timed switch is no torch.
+    Game g;
+    g.self = 2;
+    proto::SwitchState m = TorchState(Plate(), 1, true);
+    g.sharer.Receive(m, 1000);
+    g.Tick(1000);
+    CHECK(g.holds.size() == 1);
+    CHECK(g.sharer.TakeFlames().empty());
+}
+
+TEST_CASE("switch share: sync-holes p6: a fire that began under a hold is never sent as our player's") {
+    const auto* t = Torch("GoronCity", "Obj_CandleStick_A_02", {-2.7f, 102.2f, 22.1f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    b.Receive(TorchState(t, 1, true), now);
+    b.Tick("GoronCity", {At(t, 0x20, false)}, true, 2, now, out, notes);
+    b.Tick("GoronCity", {At(t, 0x20, true)}, true, 2, now += 100, out, notes);
+    b.Receive(TorchState(t, 1, false), now);
+    // Ours burns on long after the echo time: still the other player's fire.
+    for (int i = 0; i < 60; ++i) b.Tick("GoronCity", {At(t, 0x20, true)}, true, 2, now += 100, out, notes);
+    CHECK(out.empty());
+    // It is out; then our player lights it: sent.
+    b.Tick("GoronCity", {At(t, 0x20, false)}, true, 2, now += 100, out, notes);
+    CHECK(out.empty());
+    b.Tick("GoronCity", {At(t, 0x20, true)}, true, 2, now += 100, out, notes);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+}
+
+TEST_CASE("switch share: sync-holes p6: our own torch that went out under a hold and is lit again is the other's") {
+    const auto* t = Torch("ZoraDomain", "Obj_CandleStick_TimeExtinguish_A_01", {-14.3f, 103.8f, 17.8f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    const auto walk = [&](bool plug) { b.Tick("ZoraDomain", {At(t, 0x20, plug)}, true, 2, now += 100, out, notes); };
+    walk(true);  // our player's: sent
+    REQUIRE(out.size() == 1);
+    b.Receive(TorchState(t, 1, true), now);
+    walk(true);
+    walk(false);  // our fire's own 15 s ended under the hold; ours is lit again for player 1
+    walk(true);
+    b.Receive(TorchState(t, 1, false), now);
+    walk(true);
+    out.clear();
+    now += kEchoMs;
+    for (int i = 0; i < 30; ++i) walk(true);
+    CHECK(out.empty());
+    walk(false);  // out: our own press is told off, once
+    REQUIRE(out.size() == 1);
+    CHECK_FALSE(out[0].on);
+}
+
+TEST_CASE("switch share: sync-holes p6: a torch lit for another player does not count as ours for its event") {
+    const auto* t1 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {36.2f, 100.0f, -59.7f});
+    const auto* t2 = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {40.8f, 100.0f, -41.1f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    std::uint64_t now = 1000;
+    const auto walk = [&](bool p1, bool p2) {
+        return b.Tick("DodongoCavern", {At(t1, 0x31, p1), At(t2, 0x32, p2)}, true, 2, now += 100, out, notes);
+    };
+    walk(false, true);  // B's player lit torch 2
+    b.Receive(TorchState(t1, 1, true), now);
+    CHECK(walk(false, true).size() == 1);
+    b.Receive(TorchState(t1, 1, false), now);
+    walk(true, true);
+    now += kEchoMs;
+    // B's own torch 2 is out, torch 1 still burns from the hold: a new torch of A's is not held.
+    walk(true, false);
+    b.Receive(TorchState(t2, 1, true), now);
+    walk(true, false);
+    CHECK(walk(true, false).empty());
+}
+
+TEST_CASE("switch share: timed-torch-seen: a torch that is not held is given to the look, never to the hold") {
+    const auto* t = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {36.2f, 100.0f, -59.7f});
+    const auto* mine = Torch("DodongoCavern", "Obj_CandleStick_TimeExtinguish_A_01", {40.8f, 100.0f, -41.1f});
+    const std::vector<CoopTorchFlame::Torch> theirs{{0x20, t}};
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    const auto tick = [&](bool my_torch, std::uint64_t now, std::set<std::uint8_t> away = {}) {
+        return b.Tick("DodongoCavern", {At(t, 0x20, false), At(mine, 0x40, my_torch)}, true, 2, now, out, notes, away);
+    };
+    CHECK(tick(false, 1000).empty());
+    CHECK(b.TakeTorchLooks().empty());
+    b.Receive(TorchState(t, 1, true), 1000);  // also what a player who comes in later hears: it is resent
+    CHECK(tick(false, 1100).empty());         // our asker is never raised
+    CHECK(b.TakeTorchLooks() == theirs);
+    CHECK(b.TakeFlames().empty());
+    CHECK(out.empty());
+    // The lighter's world stands still, then goes on.
+    CHECK(tick(false, 1200, {1}).empty());
+    CHECK(b.TakeTorchLooks().empty());
+    CHECK(tick(false, 1300).empty());
+    CHECK(b.TakeTorchLooks() == theirs);
+    // Our player lights another torch of the set: theirs is held and burns for real.
+    CHECK(tick(true, 1400).size() == 1);
+    CHECK(b.TakeTorchLooks().empty());
+    CHECK(b.TakeFlames() == theirs);
+    // Ours is out first: let go, shown again. The lighter leaves: out.
+    CHECK(tick(false, 1500).empty());
+    CHECK(b.TakeTorchLooks() == theirs);
+    b.Forget(1);
+    CHECK(tick(false, 1600).empty());
+    CHECK(b.TakeTorchLooks().empty());
+    // A statue's eye is no torch: nothing to look at.
+    const CoopRoomObjects::SwitchPlug* eye = nullptr;
+    for (const auto& line : CoopRoomObjects::SwitchPlugs()) {
+        if (line.plug == "IsOn_Xm" && CoopRoomObjects::OwnGuarded(line)) eye = &line;
+    }
+    REQUIRE(eye != nullptr);
+    b.Receive(TorchState(eye, 1, true), 1700);
+    b.Tick("GerudoTrainingGround", {At(eye, 0x60, false)}, true, 2, 1700, out, notes);
+    CHECK(b.TakeTorchLooks().empty());
+}
+
+TEST_CASE("switch share: the torches of a place with a child and an adult scene are shared by the running scene's name") {
+    // NEXT2-300 row 5: the table says GoronCity, the game runs GoronCity_Child: nothing was sent or taken there.
+    const std::array<float, 3> places[] = {{2.5f, 99.0f, -8.8f}, {7.0f, 99.0f, 1.8f}, {1.8f, 99.0f, 9.7f}, {-4.7f, 99.0f, 8.7f}};
+    for (const char* scene : {"GoronCity_Child", "GoronCity_Adult"}) {
+        for (const auto& at : places) Torch(scene, "Obj_CandleStick_TimeExtinguish_A_01", at);
+        Torch(scene, "Obj_CandleStick_A_02", {-2.7f, 102.2f, 22.1f});
+    }
+    Torch("ZoraDomain_Adult_Alternative", "Obj_CandleStick_TimeExtinguish_A_01", {-14.3f, 103.8f, 17.8f});
+    Torch("HyruleField_Child", "Obj_CandleStick_TimeExtinguish_A_01", {-220.0f, 97.9f, 445.9f});
+    Torch("HountedWasteland_Adult", "Obj_CandleStick_A_02", {12.7f, 86.9f, -98.5f});
+    CHECK(CoopRoomObjects::SwitchPlugsOf("GoronCityX", "Obj_CandleStick_A_02", {-2.7f, 102.2f, 22.1f}).empty());
+
+    const auto* t = Torch("GoronCity_Child", "Obj_CandleStick_TimeExtinguish_A_01", places[0]);
+    Sharer a, b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    a.Tick("GoronCity_Child", {At(t, 0x10, true)}, true, 1, 1000, out, notes);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].scene == "GoronCity_Child");
+    auto on = out[0];
+    on.player_number = 1;
+    out.clear();
+    const auto looks = [&](const char* scene, std::uint64_t now) {
+        CHECK(b.Tick(scene, {At(t, 0x20, false)}, true, 2, now, out, notes).empty());  // our asker: never held
+        return b.TakeTorchLooks().size();
+    };
+    // An adult in the same place is in another world: not lit there. Walking over to the child's scene shows it (the
+    // press came before our first walk there), and going back drops it.
+    b.Receive(on, 1000);
+    CHECK(looks("GoronCity_Adult", 1100) == 0);
+    b.Receive(on, 1200);
+    CHECK(looks("GoronCity_Adult", 1300) == 0);
+    CHECK(looks("GoronCity_Child", 1400) == 1);
+    CHECK(looks("GoronCity_Adult", 1500) == 0);
+    CHECK(out.empty());
+}
+
+TEST_CASE("switch share: both players light part of Goron City's torches: each holds the other's") {
+    const auto* t1 = Torch("GoronCity_Child", "Obj_CandleStick_TimeExtinguish_A_01", {2.5f, 99.0f, -8.8f});
+    const auto* t2 = Torch("GoronCity_Child", "Obj_CandleStick_TimeExtinguish_A_01", {7.0f, 99.0f, 1.8f});
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    auto on = TorchState(t1, 1, true);
+    on.scene = "GoronCity_Child";
+    b.Receive(on, 1000);
+    const auto holds = b.Tick("GoronCity_Child", {At(t1, 0x31, false), At(t2, 0x32, true)}, true, 2, 1100, out, notes);
+    CHECK(holds == std::vector<Hold>{Hold{0x31, PlugKey("Burning")}});
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].place == t2->place);
+}
+
+TEST_CASE("switch share: switch-look: a held plate is given to the look, and staying down is not our press") {
+    Game g;
+    g.self = 2;
+    proto::SwitchState m;
+    m.player_number = 1;
+    m.scene = kScene;
+    m.name = std::string(Plate()->name);
+    m.place = Plate()->place;
+    m.plug = PlugKey(Plate()->plug);
+    m.on = true;
+    g.sharer.Receive(m, 1000);
+    g.Tick(1000);
+    CHECK(g.sharer.TakeLooks() == std::vector<CoopSwitchLook::Look>{{0x1000, "Obj_StepSwitch_A_01"}});
+    g.on = true;  // its own AI keeps it on now
+    g.Tick(1100);
+    m.on = false;
+    g.sharer.Receive(m, 1200);
+    for (std::uint64_t now = 1200; now < 6000; now += 100) g.Tick(now);
+    CHECK(g.sharer.TakeLooks().empty());
+    CHECK(g.sent.empty());
+    // The room loaded again, the plate is up; our own press is sent.
+    g.on = false;
+    g.Tick(6000);
+    g.on = true;
+    g.Tick(6100);
+    REQUIRE(g.sent.size() == 1);
+    CHECK(g.sent[0].on);
+}
+
+TEST_CASE("switch share: NEXT2-222: a timed plate that waits for its load guard is shown pressed, not held") {
+    const CoopRoomObjects::SwitchPlug* line = nullptr;
+    for (const auto& l : CoopRoomObjects::SwitchPlugs()) {
+        if (l.name == "Obj_StepSwitch_A_02" && l.scene == "InsideTheDekuTree") line = &l;
+    }
+    REQUIRE(line != nullptr);
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    Seen seen{line, 0x2000, false, true, false, std::nullopt};  // its load guard is off
+    b.Tick("InsideTheDekuTree", {seen}, true, 2, 1000, out, notes);
+    CHECK(b.TakeLooks().empty());
+    proto::SwitchState m;
+    m.player_number = 1;
+    m.scene = "InsideTheDekuTree";
+    m.name = std::string(line->name);
+    m.place = line->place;
+    m.plug = PlugKey(line->plug);
+    m.on = true;
+    b.Receive(m, 1050);
+    CHECK(b.Tick("InsideTheDekuTree", {seen}, true, 2, 1100, out, notes).empty());
+    const auto looks = b.TakeLooks();
+    REQUIRE(looks.size() == 1);
+    CHECK(looks[0].address == 0x2000);
+    CHECK(looks[0].look_only);
+    CHECK_FALSE(looks[0].ours);
+    m.on = false;
+    b.Receive(m, 1150);
+    for (std::uint64_t now = 1200; now < 4000; now += 100) b.Tick("InsideTheDekuTree", {seen}, true, 2, now, out, notes);
+    CHECK(b.TakeLooks().empty());
+    CHECK(out.empty());
+}
+
+TEST_CASE("switch share: another player's weight on our plate is not sent back as our press") {
+    Sharer b;
+    std::vector<proto::SwitchState> out;
+    std::vector<std::string> notes;
+    const auto tick = [&](bool on, bool weight, std::uint64_t now) {
+        Seen seen{Plate(), 0x1000, on, true, true, std::nullopt};
+        seen.others_weight = weight;
+        return b.Tick(kScene, {seen}, true, 2, now, out, notes);
+    };
+    // The stander sets our OnState before the other player's message is here.
+    tick(false, false, 1000);
+    tick(true, true, 1100);
+    CHECK(out.empty());
+    proto::SwitchState m;
+    m.player_number = 1;
+    m.scene = kScene;
+    m.name = std::string(Plate()->name);
+    m.place = Plate()->place;
+    m.plug = PlugKey(Plate()->plug);
+    m.on = true;
+    b.Receive(m, 1150);
+    CHECK(tick(true, true, 1200).size() == 1);
+    const auto looks = b.TakeLooks();
+    REQUIRE(looks.size() == 1);
+    CHECK_FALSE(looks[0].ours);
+    // They step off. This plate stays on by itself: still not our press.
+    m.on = false;
+    b.Receive(m, 1300);
+    for (std::uint64_t now = 1300; now < 5000; now += 100) tick(true, false, now);
+    CHECK(out.empty());
+    // Up again (a new load), pressed by our own player, who steps off while the other stands on it: on, then off.
+    tick(false, false, 5000);
+    tick(true, false, 5100);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].on);
+    tick(true, true, 5200);
+    REQUIRE(out.size() == 2);
+    CHECK_FALSE(out[1].on);
 }

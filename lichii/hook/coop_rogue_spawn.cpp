@@ -131,12 +131,31 @@ std::optional<Point> PickSpot(std::span<const Marker> candidates, std::span<cons
     static constexpr Rung kToday{kNearM, false, false};
     static constexpr Rung kRun[] = {{kNearM, true, false}, {kNearLastM, true, true}, {kNearLastM, false, true}};
     const std::span<const Rung> rungs = rules.run ? std::span<const Rung>(kRun) : std::span<const Rung>(&kToday, 1);
-    for (const Rung& rung : rungs) {
-        Refusals refused;
-        const Point* out_best = nullptr;  // outside every cone: nearest player closest to kAimM (nearest first: closest)
+    // The best spot of a rung, for each standing player it is nearest to (SpotRules::each_player; else one for all).
+    struct Best {
+        const Point* out = nullptr;  // outside every cone: nearest player closest to kAimM (nearest first: closest)
         float out_score = 0.0f;
-        const Point* in_best = nullptr;  // in a cone: the farthest from every player
+        const Point* in = nullptr;  // in a cone: the farthest from every player
         float in_score = 0.0f;
+    };
+    const bool each = rules.run && rules.each_player && standing.size() > 1;
+    const auto nearest_to = [&standing](const Point& c) {
+        std::size_t who = 0;
+        for (std::size_t i = 1; i < standing.size(); ++i) {
+            who = Flat(standing[i]->at, c) < Flat(standing[who]->at, c) ? i : who;
+        }
+        return who;
+    };
+    std::vector<std::size_t> has(each ? standing.size() : 1, 0);  // the enemies (and spots taken) nearest to each
+    if (each) {
+        for (const Point& t : apart) {
+            ++has[nearest_to(t)];
+        }
+    }
+    for (const Rung& rung : rungs) {
+        const bool nearest_first = rung.nearest_first || (rules.run && rules.buried);
+        Refusals refused;
+        std::vector<Best> bests(has.size());
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             const Marker& m = candidates[i];
             const Point& c = m.at;
@@ -192,27 +211,34 @@ std::optional<Point> PickSpot(std::span<const Marker> candidates, std::span<cons
                 }
                 continue;
             }
-            if (rung.nearest_first) {
-                if (out_best == nullptr || nearest < out_score) {
-                    out_best = &c;
-                    out_score = nearest;
+            Best& best = bests[each ? nearest_to(c) : 0];
+            if (nearest_first) {
+                if (best.out == nullptr || nearest < best.out_score) {
+                    best.out = &c;
+                    best.out_score = nearest;
                 }
             } else if (!cone) {
                 const float score = std::fabs(nearest - kAimM);
-                if (out_best == nullptr || score < out_score) {
-                    out_best = &c;
-                    out_score = score;
+                if (best.out == nullptr || score < best.out_score) {
+                    best.out = &c;
+                    best.out_score = score;
                 }
-            } else if (in_best == nullptr || nearest > in_score) {
-                in_best = &c;
-                in_score = nearest;
+            } else if (best.in == nullptr || nearest > best.in_score) {
+                best.in = &c;
+                best.in_score = nearest;
             }
         }
-        if (out_best != nullptr) {
-            return *out_best;
+        const Point* pick = nullptr;
+        std::size_t fewest = 0;
+        for (std::size_t i = 0; i < bests.size(); ++i) {
+            const Point* mine = bests[i].out != nullptr ? bests[i].out : bests[i].in;
+            if (mine != nullptr && (pick == nullptr || has[i] < fewest)) {
+                pick = mine;
+                fewest = has[i];
+            }
         }
-        if (in_best != nullptr) {
-            return *in_best;
+        if (pick != nullptr) {
+            return *pick;
         }
         if (why != nullptr) {
             *why = std::move(refused);
@@ -220,6 +246,19 @@ std::optional<Point> PickSpot(std::span<const Marker> candidates, std::span<cons
     }
     return std::nullopt;
 }
+
+namespace {
+// A body the scene has not placed yet stands still at 0 0 0 (our Link's while an arena loads), or at a place that is no
+// number of this world: no floor. fix-trial-powers-0152: a body whose height read 2.5e20 "held" it, so it was learned as
+// a floor point, and as the farthest one from everyone it got the shrine: its torch was never there.
+constexpr float kWorldMostM = 10'000.0f;  // CHOICE: beyond any scene's own places
+bool Unplaced(const Point& at) {
+    for (const float v : at) {
+        if (!(std::fabs(v) < kWorldMostM)) return true;  // (not a number too)
+    }
+    return std::fabs(at[0]) < 0.01f && std::fabs(at[1]) < 0.01f && std::fabs(at[2]) < 0.01f;
+}
+}  // namespace
 
 void Spots::Scene(std::string_view scene) {
     if (scene != scene_) {
@@ -231,7 +270,16 @@ void Spots::Scene(std::string_view scene) {
 
 void Spots::Learn(std::string_view scene, const Point& grounded) {
     Scene(scene);
-    if (!learned_.empty() && Full(learned_.back(), grounded) < kLearnEveryM) {
+    if (Unplaced(grounded)) {
+        return;
+    }
+    // fix-trial-spawns-powers-0152: a place learned before is the newest again, never a second time. (Only the newest was
+    // looked at: a still Link beside a moving teammate was learned again after each point of theirs, and half of the
+    // full table was his one place: rc4 "6, 8, 10 ... 64 learned", their own places pushed out.)
+    const auto known = std::find_if(learned_.begin(), learned_.end(),
+                                    [&](const Point& p) { return Full(p, grounded) < kLearnEveryM; });
+    if (known != learned_.end()) {
+        std::rotate(known, known + 1, learned_.end());
         return;
     }
     learned_.push_back(grounded);
@@ -244,6 +292,10 @@ bool Spots::Watch(std::string_view scene, std::uint64_t id, const Point& at, std
                   const std::optional<Point>& from) {
     Scene(scene);
     std::erase_if(tracks_, [&](const auto& t) { return now_ms - t.second.seen_ms > kForgetMs; });
+    if (Unplaced(at)) {
+        tracks_.erase(id);
+        return false;
+    }
     auto [it, fresh] = tracks_.try_emplace(id);
     Track& t = it->second;
     if (fresh || std::fabs(at[1] - t.y) > kSteadyDyM) {
@@ -503,6 +555,9 @@ std::size_t Spawner::Pulse(std::uint64_t now_ms, std::span<const Marker> candida
     if (pulse_ms_ != 0 && now_ms - pulse_ms_ < kPulseMs) {
         return 0;
     }
+    if (held_) {
+        return 0;  // fix-rogue-lost-kinds-0152: the world is held (WorldHeld): the enemies wait, none is asked
+    }
     pulse_ms_ = now_ms;
     // Our asks the director has not made yet stand nowhere in the walk: their spots are kept apart from too (a bound
     // one's place is the walk's, among the enemies).
@@ -520,8 +575,18 @@ std::size_t Spawner::Pulse(std::uint64_t now_ms, std::span<const Marker> candida
         if (b == batches_.end()) {
             break;
         }
+        const unsigned joints = CoopJoints::JointCost(b->row->actor);
+        // The physics joints' budget: it waits until bodies are gone. With none of ours live one is asked all the same: a
+        // wave never stands still for bodies that do not leave (one body, inside the reserve above kJointBudget).
+        if (joints > 0 && Live(now_ms) > 0 && Joints(now_ms) + joints > joint_room_) {
+            refusals_ = "the physics joints are full (" + std::to_string(Joints(now_ms)) + " + " +
+                        std::to_string(joints) + " of " + std::to_string(joint_room_) + ")";
+            break;
+        }
         Refusals why;
-        const auto spot = PickSpot(candidates, players, apart, b->row->apart_m, rules, &why);
+        SpotRules kind_rules = rules;
+        kind_rules.buried = b->row->buried;
+        const auto spot = PickSpot(candidates, players, apart, b->row->apart_m, kind_rules, &why);
         if (!spot) {
             refusals_ = RefusalText(why, apart_ids);
             break;  // the ask waits for the next pulse
@@ -532,6 +597,7 @@ std::size_t Spawner::Pulse(std::uint64_t now_ms, std::span<const Marker> candida
         m.name = std::string(b->row->actor);
         m.position = *spot;
         m.asked_ms = now_ms;
+        m.joints = joints;
         m.batch = static_cast<std::size_t>(b - batches_.begin());
         made_.push_back(std::move(m));
         --b->waiting;
@@ -563,6 +629,9 @@ std::vector<std::pair<std::uint64_t, std::string>> Spawner::Bind(const std::map<
             continue;
         }
         m.address = it->second;
+        for (Made& old : made_) {  // (the game gave a gone one's memory to this one: that body is gone, never counted twice)
+            old.lying = old.lying && old.address != m.address;
+        }
         ++bound_since_pulse_;
         Batch& b = batches_[m.batch];
         ++b.made;
@@ -583,12 +652,19 @@ void Spawner::Keep(const std::vector<std::uint64_t>& actors, const std::set<std:
     const std::set<std::uint64_t> here(actors.begin(), actors.end());
     for (Made& m : made_) {
         if (m.gone) {
+            m.lying = m.lying && here.contains(m.address);
             continue;
         }
         Batch& b = batches_[m.batch];
         if (m.address != 0) {
-            if (!here.contains(m.address) || dead.contains(m.address)) {
+            const bool there = here.contains(m.address);
+            m.seen = m.seen || there;
+            if (!there && !m.seen && held_ && !dead.contains(m.address)) {
+                continue;  // fix-rogue-lost-kinds-0152: made under the hold, not listed yet: it never left our walk
+            }
+            if (!there || dead.contains(m.address)) {
                 m.gone = true;
+                m.lying = there;
                 m.died = dead.contains(m.address);
                 if (b.run) {
                     run_events_.push_back(
@@ -638,6 +714,38 @@ std::size_t Spawner::Waiting() const {
     return n;
 }
 
+bool Spawner::Holding(std::uint64_t address) const {
+    return address != 0 && std::any_of(made_.begin(), made_.end(), [&](const Made& m) {
+        return m.address == address && (!m.gone || m.lying);
+    });
+}
+
+unsigned Spawner::Joints(std::uint64_t now_ms) const {
+    unsigned sum = 0;
+    for (const Made& m : made_) {
+        if (m.lying || (!m.gone && (m.address != 0 || now_ms - m.asked_ms < kBindWaitMs))) {
+            sum += m.joints;
+        }
+    }
+    return sum;
+}
+
+unsigned JointRoom(std::string_view scene, const SpotRules& rules, unsigned others) {
+    unsigned taken = others;
+    if (const auto area = CoopDifficulty::AreaNamed(scene)) {
+        if (rules.circle && rules.r_m > 0.0f) {
+            const float reach = CoopJoints::kJointReachM + rules.r_m;
+            for (const CoopDifficulty::AreaEnemy& e : area->enemies) {
+                const float dx = e.at[0] - rules.centre_x, dz = e.at[2] - rules.centre_z;
+                taken += dx * dx + dz * dz <= reach * reach ? CoopJoints::JointCost(e.name) : 0u;
+            }
+        } else {
+            taken += CoopDifficulty::PlacedJoints(*area);
+        }
+    }
+    return taken < CoopJoints::kJointBudget ? CoopJoints::kJointBudget - taken : 0u;
+}
+
 std::optional<std::uint64_t> Spawner::Recycle(std::uint64_t address) {
     if (address == 0) {
         return std::nullopt;
@@ -647,6 +755,7 @@ std::optional<std::uint64_t> Spawner::Recycle(std::uint64_t address) {
             continue;
         }
         m.gone = true;   // (no run event: the director re-queues it by its tag)
+        m.lying = true;  // (its joints are held until its delete is done: Keep)
         return batches_[m.batch].tag;
     }
     return std::nullopt;

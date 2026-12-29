@@ -6,9 +6,11 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "coop/protocol/codec.hpp"
 #include "coop_dungeon.h"
+#include "coop_event_result.h"
 #include "coop_eye_switch.h"
 #include "coop_room_objects.h"
 
@@ -16,14 +18,14 @@ using namespace CoopRoomObjects;
 
 TEST_CASE("room objects: the generated table is whole and the issues' objects are in it") {
     const auto all = Placements();
-    CHECK(all.size() == 133);
+    CHECK(all.size() == 155);
     std::size_t driven = 0;
     std::set<std::string> scenes;
     for (const Placement& p : all) {
         driven += p.why.empty() ? 0 : 1;
         scenes.emplace(p.scene);
     }
-    CHECK(driven == 24);
+    CHECK(driven == 27);
     CHECK(scenes.contains("InsideTheDekuTree"));
     CHECK(scenes.contains("InsideJabuJabuBelly"));
     CHECK(scenes.contains("ForestTemple"));
@@ -76,6 +78,12 @@ TEST_CASE("room objects: one name, two placements: the nearest decides") {
     // Dodongo's Cavern: of three MoveFloor_A_01, only the shortcut one has a wired input.
     CHECK(Driven("DodongoCavern", "Obj_DodongoCave_MoveFloor_A_01", {10.5f, 99.0f, -23.0f}));
     CHECK_FALSE(Driven("DodongoCavern", "Obj_DodongoCave_MoveFloor_A_01", {-10.5f, 99.0f, -23.0f}));
+}
+
+TEST_CASE("room objects: a place with a child and an adult scene is found by either running name") {
+    CHECK(Nearest("GerudoValley_Adult", "Land_GerudoValley_lift_A_01", {-7.4f, 100.9f, -11.6f}) != nullptr);
+    CHECK(Driven("Market_Child", "GroundControlActor_SimpleMoveTo", {-43.1f, 102.2f, 1.4f}));
+    CHECK(Nearest("GerudoValleyX", "Land_GerudoValley_lift_A_01", {-7.4f, 100.9f, -11.6f}) == nullptr);
 }
 
 TEST_CASE("room objects: row 164: only a player's own inputs make a mover the player's") {
@@ -156,6 +164,9 @@ TEST_CASE("room objects: a switch plug that also raises an event asker is held o
         // a step switch's OnState: Jabu-Jabu room 1's shutters (the trigger reads the flag negated)
         {"InsideJabuJabuBelly", "Obj_InsideJabu_Jabu_StepSwitch_A_03", {8.5f, 102.5f, -51.4f}, "OnState",
          "InsideJabuJabuBelly_Gimmick_Onswitch_first", "InsideJabuJabuBellyRoom01StepSwitch"},
+        // the same switch in Room 7: its gate's lock, through a flag that is each game's own (followers audit)
+        {"InsideJabuJabuBelly", "Obj_InsideJabu_Jabu_StepSwitch_A_03", {7.7f, 92.3f, -141.3f}, "OnState",
+         "Insidejabujabu_Gimmick_Room7Event", "InsideJabuJabuBellyRoom07StepSwitch"},
         // a step switch's OnState: the Deku Tree room D lifts (the flag deletes the asker, read only at the room's
         // load: a load guard, see below)
         {"InsideTheDekuTree", "Obj_StepSwitch_A_02", {-17.5f, 119.6f, -4.9f}, "OnState",
@@ -227,13 +238,45 @@ TEST_CASE("room objects: a switch plug that also raises an event asker is held o
         CHECK(SwitchPlugsOf(w.scene, w.name, w.at).empty());
         CHECK(shared.contains(std::string(w.guard)));
     }
-    // Every guarded line is one of the seven above; the timed switches keep no guard.
-    std::size_t guarded = 0;
+    // Every guarded switch line is one of the seven above; the timed switches keep no guard. The fire plugs (sync-holes
+    // p1) have the guard "own" exactly when they raise an asker, and never a flag guard.
+    // The light plug (p2: the Spirit Temple's big mirror) raises no asker and has no guard.
+    std::size_t guarded = 0, switches = 0, fire = 0, light = 0, eyes = 0;
     for (const SwitchPlug& s : SwitchPlugs()) {
+        if (FireLine(s)) {
+            ++fire;
+            CAPTURE(s.scene);
+            CAPTURE(s.place[0]);
+            CHECK(OwnGuarded(s) == !s.asks.empty());
+            CHECK(GuardFlags(s).empty());
+            continue;
+        }
+        if (EyeLine(s)) {  // census-families-rest p10: the statue's four eyes, all of one event
+            ++eyes;
+            CHECK(OwnGuarded(s));
+            CHECK(GuardFlags(s).empty());
+            CHECK(s.asks == "GerudoTrainingGround_Room04_StoneGimmick");
+            continue;
+        }
+        CHECK_FALSE(OwnGuarded(s));
+        if (s.plug == "LightHit") {
+            ++light;
+            CHECK(s.guard.empty());
+            CHECK(s.asks.empty());
+            continue;
+        }
+        ++switches;
         if (!s.guard.empty()) ++guarded;
     }
-    CHECK(guarded == 7);
-    CHECK(SwitchPlugs().size() == 16);
+    CHECK(guarded == 8);
+    CHECK(switches == 15);
+    CHECK(fire == 55);
+    CHECK(light == 1);
+    // One room graph reads both plugs of a held switch (Jabu-Jabu room 7: OnState sets the gate's flag, OffState lowers it).
+    for (const SwitchPlug& s : SwitchPlugs()) {
+        CHECK(s.clears == (s.asks == "InsideJabuJabuBellyRoom07StepSwitch" ? "OffState" : ""));
+    }
+    CHECK(eyes == 4);
     CHECK(GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "", ""}).empty());
     const auto two = GuardFlags(SwitchPlug{"S", "N", {0.0f, 0.0f, 0.0f}, "OnState", "A+B", ""});
     REQUIRE(two.size() == 2);
@@ -250,4 +293,81 @@ TEST_CASE("room objects: a switch plug that also raises an event asker is held o
         for (const GuardFlag& g : GuardFlags(s)) loads += g.at_load ? 1 : 0;
     }
     CHECK(loads == 1);
+}
+
+TEST_CASE("room objects: design-sync-holes-sweep-0152 phase 4: guillotines and fans are placed free, spike walls are the player's") {
+    // The five Shadow Temple guillotines: no wired input, so their waits are lined up like the free lifts.
+    const Placement* g = Nearest("ShadowTemple", "Obj_ShadowTemple_Guillotine_A_01", {94.4f, 65.4f, 72.7f});
+    REQUIRE(g != nullptr);
+    CHECK(g->why.empty());
+    CHECK_FALSE(PlayerDriven(g->why));
+    const Placement* fan = Nearest("ShadowTemple", "Obj_Fan_A_01", {104.7f, 53.3f, -0.7f});
+    REQUIRE(fan != nullptr);
+    CHECK(fan->why.empty());
+    // The spike walls close in when the player walks into their area (isActive from an area of the player's layer).
+    const Placement* wall = Nearest("ShadowTemple", "Obj_ShadowTemple_SpikeBoard_A_01", {-186.7f, 41.3f, -66.8f});
+    REQUIRE(wall != nullptr);
+    CHECK(wall->why.find("PlayerSensor") != std::string_view::npos);
+    CHECK(PlayerDriven(wall->why));
+    CHECK(PlayerDriven("PlayerSensor"));
+    int guillotines = 0;
+    for (const Placement& p : Placements()) {
+        guillotines += p.name == "Obj_ShadowTemple_Guillotine_A_01" ? 1 : 0;
+    }
+    CHECK(guillotines == 5);
+}
+
+TEST_CASE("room objects: a leftover asker's room is carried by its shared flags and switch lines (audit-inert-askers-0153)") {
+    // Each event's asker has no trigger wired and no output read: the game never asks it. What its room's graph reads
+    // instead (docs/dungeon.md "Leftover askers") must stay shared, or the room is each game's own.
+    struct Room {
+        std::string_view event;
+        std::string_view scene;
+        std::vector<const char*> flags;
+    };
+    const std::vector<Room> rooms = {
+        {"FocusGimmick_BlueTentacleGimmick", "InsideJabuJabuBelly",
+         {"InsideJabuJabuBelly_Enemy_Tentacle_Blue_Defeat", "InsideJabuJabuBelly_DieCableTentacle_Blue_01",
+          "InsideJabuJabuBelly_DieObstacleTentacle_Blue", "InsideJabuJabuBelly_DeleteObstacleTentacle_Blue"}},
+        {"InsideJabuJabuBelly_FocusGimmick_Tentacle", "InsideJabuJabuBelly",
+         {"Insidejabujabu_Room11_Cleared", "InsideJabuJabuBelly_Enemy_Tentacle_Blue_Defeat"}},
+        {"StoneOfWater_ElevatedFloor", "InsideJabuJabuBelly",
+         {"Get_StoneOfWater_BigOctoDefeat", "InsideJabuJabuBelly_gimic_Liftposition"}},
+        {"ForestTemple_Room21_ShutterOpen", "ForestTemple", {"Gimmick_DefeatEnemy_Open_ForestTemple_05"}},
+        {"WaterTempleRoom08HitSwitch", "WaterTemple", {"WaterTemple_Room08_Cleared"}},
+        {"WaterTemple_EyeSwitch_Focus", "WaterTemple",
+         {"WaterTemple_Room08_OpenShutterBySwitch", "WaterTemple_Room21_OpenShutterBySwitch"}},
+        {"GerudoTrainingGround_02From03_SilverToken_Appear", "GerudoTrainingGround",
+         {"GerudoTrainingGround_Room02_TokenCounterAppeared_02", "GerudoTrainingGround_Dungeon_Room02_SilverRupee"}},
+        {"GerudoTrainingGround_09_AppaerTreasureBox", "GerudoTrainingGround",
+         {"GerudoTrainingGround_Room09_TokenCounterAppeared", "GerudoTrainingGround_Dungeon_Room09_SilverRupee"}},
+        {"GerudoTrainingGround_10_AppearTreasureBox", "GerudoTrainingGround",
+         {"GerudoTrainingGround_Dungeon_Room10_DefeatEnemy", "GerudoTrainingGround_Room10_EyeSwitchTBox"}},
+        {"IceCavern_Room06_SilverToken_Appear", "IceCavern", {"IceCavern_Room06_SilverRupeeGet", "IceCavern_Room06_Unlocked"}},
+        {"InsideGanonCastle_SilverToken_Appear_Room03", "InsideGanonCastle", {"InsideGanonCastle_Dungeon_Room03_SilverRupee"}},
+        {"InsideGanonCastle_SilverToken_Appear_Room10", "InsideGanonCastle", {"InsideGanonCastle_Dungeon_Room10_SilverRupee"}},
+        {"InsideGanonCastle_SilverToken_Appear_Room14", "InsideGanonCastle", {"InsideGanonCastle_Dungeon_Room14_SilverRupee"}},
+        {"InsideGanonCastle_SilverToken_Appear_Room16", "InsideGanonCastle", {"InsideGanonCastle_Dungeon_Room16_SilverRupee"}},
+        {"ShadowTemple_Room12_SilverToken_Appear", "ShadowTemple",
+         {"ShadowTemple_Level_Room_12_SilverToken_Appear", "ShadowTemple_RoomB3FB4FE_Cleared_01"}},
+        {"SpiritTemple_Level_Room_05_SilverToken_Appear", "SpiritTemple",
+         {"SpiritTemple_Room05_SilverTokenAppeared", "SpiritTemple_Room05_BoardNet_On"}},
+    };
+    std::set<std::string> shared;
+    for (const auto& f : CoopDungeon::Flags()) {
+        shared.insert(f.name);
+    }
+    for (const Room& r : rooms) {
+        // Nothing to set on our asker, and its event's flags are not held.
+        CHECK_MESSAGE(CoopEventResult::IsLive(r.event), std::string(r.event));
+        CHECK_MESSAGE(CoopEventResult::AskerLines(r.event, r.scene).empty(), std::string(r.event));
+        for (const char* f : r.flags) {
+            CHECK_MESSAGE(shared.contains(f), f);
+        }
+    }
+    // The Water Temple's shutters open from the switch itself (the two eyes' flags come only when a Link walks past the
+    // shutters): its two eyes and room 8's crystal are switch lines.
+    CHECK(SwitchPlugsOf("WaterTemple", "Obj_EyeSwitch_A_05", {-4.5f, 116.6f, -26.3f}).size() == 1);
+    CHECK(SwitchPlugsOf("WaterTemple", "Obj_EyeSwitch_A_05", {-33.2f, 115.8f, -40.2f}).size() == 1);
+    CHECK(SwitchPlugsOf("WaterTemple", "Obj_SwitchHit_A_02", {-38.6f, 94.0f, -15.8f}).size() == 1);
 }

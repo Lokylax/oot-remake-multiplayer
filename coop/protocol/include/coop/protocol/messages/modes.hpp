@@ -48,6 +48,44 @@ struct PartyWaitMode {
   bool operator==(const PartyWaitMode&) const = default;
 };
 
+// ENHANCE_MODE (docs/protocol.md, "Multiplayer fights"): whether the fights' multiplayer-only changes are on. The same
+// rules as PARTY_WAIT_MODE. Off until the server says on, so an older server means the original fights.
+struct EnhanceMode {
+  std::uint8_t set_by = 0;  // 0 the server, else a player
+  bool on = false;
+  bool operator==(const EnhanceMode&) const = default;
+};
+
+// ENHANCE_FIGHT: one fight's fixed values. A game asks as its copy of the fight starts (`start`, `players` its own
+// count for an enemy); the first ask makes them and every later one gets the same answer, to the asker alone. Counted
+// for one player they stay open until a game says `hurt` (the enemy lost its first life): a second player who starts
+// before that turns the changes on for everyone. `over`: this game's copy of the fight ended. The server says start only.
+enum class EnhanceKind : std::uint8_t { boss_room = 1, enemy = 2 };
+enum class EnhanceState : std::uint8_t { over = 0, start = 1, hurt = 2 };
+struct EnhanceFight {
+  EnhanceKind kind = EnhanceKind::boss_room;
+  std::uint64_t id = 0;  // the boss room, or the enemy's (its pack's root's) shared object id
+  EnhanceState state = EnhanceState::start;
+  bool on = false;           // from the server: the changes are on for this fight
+  std::uint8_t players = 0;  // taking part, at most kMaxPlayers
+  bool operator==(const EnhanceFight&) const = default;
+};
+
+// BOSS_RING (docs/protocol.md, "Multiplayer fights"): a fire or ice ring of a boss fight, to the players in the sender's
+// place. The boss's game places one or calls it off; a game whose Link is in the fire asks, the boss's game says whether
+// that touch counts, and every game then hurts its own Link once for that id.
+enum class BossRingWhat : std::uint8_t { place = 1, touched = 2, cancelled = 3, ask = 4 };
+enum class BossRingKind : std::uint8_t { fire = 0, ice = 1 };
+struct BossRing {
+  std::uint8_t player_number = 0;  // the sender (0 from a client, filled in by the server)
+  BossRingWhat what = BossRingWhat::place;
+  BossRingKind kind = BossRingKind::fire;
+  std::uint32_t id = 0;
+  std::uint8_t boss = 0;  // BOSS_SCENE's boss index
+  Vec3 at{};              // its middle, on the ground
+  bool operator==(const BossRing&) const = default;
+};
+
 // DIFFICULTY (protocol 11): how hard the enemies are in this session
 // (difficulty.hpp). From the server to each player when it joins and to
 // everyone whenever the values in force change: `values` are in force, and
@@ -74,6 +112,17 @@ struct BossDifficulty {
   std::uint16_t boss_hp_pct = 100;
   std::uint16_t boss_damage_pct = 100;
   bool operator==(const BossDifficulty&) const = default;
+};
+
+// SCENE_ENEMIES (rides protocol 30, no bump): the enemy count every game plans a scene's extra enemies with, the
+// server's, kept while anyone is in the scene. From the server only: at join just before DIFFICULTY with no scene and
+// 0 (this server says a scene's count: until it does, plan none), the same on the title, at each scene entry (0: none
+// now), and to everyone in a scene when it gets its count. A game whose server never sent one (an older server) goes
+// by DIFFICULTY's count as before; an older game skips the type (unknown_type) and does the same.
+struct SceneEnemies {
+  std::string scene;            // empty: no scene, with count 0 only
+  std::uint16_t count_pct = 0;  // 0: none; else above 100, up to kMaxCountPct
+  bool operator==(const SceneEnemies&) const = default;
 };
 
 // PVP_HIT: the sender's attack reached another player's Link on the sender's
@@ -191,7 +240,7 @@ struct DbnoStatus {
   std::uint8_t reviver = 0;       // downed: who is reviving (1 to kMaxPlayers, not the player); 0 nobody
   std::uint8_t progress = 0;      // downed with a reviver: 0 to 255 of the revive; else 0
   // Protocol 26: downed: the revive hold the sender's game counts, tenths of a second (kDbnoMinReviveTenths to
-  // kDbnoMaxReviveTenths; longer than DBNO_MODE's in a boss fight); else 0. The reviver's ring runs at this pace.
+  // kDbnoMaxReviveTenths; longer than DBNO_MODE's in a boss fight); else 0. The reviver's percent runs at this pace.
   std::uint8_t hold_tenths = 0;
   bool operator==(const DbnoStatus&) const = default;
 };
@@ -398,6 +447,22 @@ struct KillCredit {
   bool operator==(const KillCredit&) const = default;
 };
 
+// KILL_OWED (fix-kill-credit-sent-once-0153): the kill of a KILL_CREDIT with a number of its own, sent right after it and
+// again until the player's game answers. Not settled, from the enemy's game to `to` (1 to kMaxPlayers, not the sender):
+// kill `seq` (from 1) of `stream` (that game run's random number, not 0) is theirs; `enemy` as in KILL_CREDIT. Settled,
+// back from the player's game to the enemy's (`to`): the same stream, seq and enemy, it has that kill. Their game counts
+// each kill once, by either message (lichii/hook/coop_kill_owed.h). Channel 0; relayed to everyone, read only by `to`.
+// An older reader skips the type and goes by KILL_CREDIT alone.
+struct KillOwed {
+  std::uint8_t player_number = kPlayerSelf;
+  std::uint8_t to = 0;
+  std::uint64_t stream = 0;
+  std::uint32_t seq = 0;
+  bool settled = false;
+  std::string enemy;
+  bool operator==(const KillOwed&) const = default;
+};
+
 // GRAB_STATE (573, design-form-grab phase 2): the sender's Link is held by `holder`'s enemy form (their game's ReDead /
 // Gibdo / Like Like, our game's Foe copy of it: the game's own grab, the sender's game owns the hold) or that hold ended.
 // `epoch` is the holder's PLAYER_FORM epoch the hold belongs to (not 0); `seq` counts the sender's holds' changes (a
@@ -552,8 +617,10 @@ enum class PossessReason : std::uint8_t {
   // Released, from the Villain's game: the game made it leave (a door, a loading zone, a ladder, a crawl, a talk,
   // deep water, a void out, an event). Taken at once, even just after a hit; `none` is the Villain's own press.
   forced = 14,
+  no_malice = 15,  // MALICE_STATE only: a raise refused, not enough Malice for one
 };
-inline constexpr std::uint8_t kMaxPossessReason = 14;
+inline constexpr std::uint8_t kMaxRaiseReason = 15;
+inline constexpr std::uint8_t kMaxPossessReason = 14;  // POSSESS_STATE's; MALICE_STATE's is kMaxRaiseReason
 
 // POSSESS_STATE (583): a possession began, ended or was refused. `player_number` is the Villain. From the server to
 // all on a take (possessed) and to the asker on a refusal; from the Villain's game on a release or a death (killer: the
@@ -570,6 +637,30 @@ struct PossessState {
   std::uint16_t cooldown_tenths = 0;
   bool revealed = false;
   bool operator==(const PossessState&) const = default;
+};
+
+// MALICE_STATE (600, protocol 30): a Villain's Malice meter, to that Villain only: when it becomes a Villain, at a
+// round's start, when its number of whole raises changes, and as each RAISE_ASK's answer. `ask` 0: the meter alone
+// (reason none); else the number of the RAISE_ASK it answers: reason none is allowed (the points are paid), any other
+// refused. Server only, channel 0.
+inline constexpr std::uint16_t kMaxMalicePoints = 300;
+struct MaliceState {
+  std::uint8_t player_number = 1;  // the Villain
+  std::uint16_t points = 0;        // 0 to kMaxMalicePoints
+  std::uint8_t ask = 0;
+  PossessReason reason = PossessReason::none;
+  bool operator==(const MaliceState&) const = default;
+};
+
+// RAISE_ASK (601, protocol 30): a Villain asks to raise one more enemy. `ask` the game's own counter (1 to 255, then 1
+// again), `kind` the enemy's actor name (1 to 64), `at` where it is to stand (finite). Client only, channel 0; the
+// server answers with MALICE_STATE.
+struct RaiseAsk {
+  std::uint8_t player_number = kPlayerSelf;
+  std::uint8_t ask = 1;
+  std::string kind;
+  Vec3 at{};
+  bool operator==(const RaiseAsk&) const = default;
 };
 
 enum class RoundPhase : std::uint8_t { none = 0, running = 1, ended = 2 };

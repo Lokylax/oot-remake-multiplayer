@@ -263,7 +263,7 @@ TEST_CASE("rogue director: a kill counts once, only a bound one, with its kind's
     REQUIRE(k.has_value());
     CHECK(k->kind == asks[0].kind);
     CHECK(k->wave == 1);
-    CHECK(k->xp == W::XpOf(W::kKinds[asks[0].kind], false));
+    CHECK(k->xp == W::XpOf(W::kKinds[asks[0].kind], false, 1));
     CHECK_FALSE(d.Died(asks[0].tag).has_value());   // once
     CHECK_FALSE(d.WaveOf(asks[0].tag).has_value());
     CHECK(d.Kills() == 1);
@@ -364,9 +364,38 @@ TEST_CASE("rogue director: rca-trial-no-enemies: a wave that brought nothing say
     f.waiting = 0;
     CHECK(said(f, {}).line.ends_with(" made: asked, not made"));
     CHECK(said(f, {}).notice == "The trial could not bring its enemies.");
+    f.counts.slots_full = true;  // the other games' enemies hold every slot (after our own load): said in the log only
+    CHECK(said(f, f.counts).line.ends_with(" made: no free slot (the other games' enemies hold them all)"));
+    CHECK(said(f, f.counts).notice.empty());
     f.counts = {kAwakeCap, kAwakeCap, kAwakeCap};  // the room is full: said in the log only
     CHECK(said(f, f.counts).line.find(" made: cap awake ") != std::string::npos);
     CHECK(said(f, f.counts).notice.empty());
+}
+
+TEST_CASE("fix-trial-no-enemies-after-host-load-0153: no entry is asked or lost while other games' enemies hold the slots") {
+    Director held;
+    Director free;
+    held.Start(1, kSeed, 1);
+    free.Start(1, kSeed, 1);
+    Counts full;
+    full.slots_full = true;
+    CHECK_FALSE(MayMake(full, CapsFor(true)));
+    std::uint64_t now = 0;
+    for (; now < 8 * kPulse; now += kPulse) {
+        CHECK(held.Tick(now, 1, 1, full, CapsFor(true)).empty());
+    }
+    // A slot is free again: the same entries, from the first (a boss wave's bosses are its first).
+    const auto late = held.Tick(now, 1, 1, {}, CapsFor(true));
+    const auto first = free.Tick(0, 1, 1, {}, CapsFor(true));
+    REQUIRE_FALSE(first.empty());
+    REQUIRE(late.size() == first.size());
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        CHECK(late[i].kind == first[i].kind);
+        CHECK(late[i].wave == first[i].wave);
+    }
+    for (const std::string& line : held.TakeLines()) {
+        CHECK(line.find("dropped") == std::string::npos);
+    }
 }
 
 TEST_CASE("rogue director: rca-trial-no-enemies: no reason while enemies came, the next wave counts its own") {
@@ -778,4 +807,18 @@ TEST_CASE("build-trial-spots-0144: a pair boss is one boss: one 'up' line, its x
     CHECK(second->xp > 0);
     CHECK(first->wave == wave);
     CHECK(Has(d.TakeLines(), ": one of its pair down (its xp at the second)"));
+}
+
+TEST_CASE("fix-trial-spawns-powers-0152: a pause that holds the world is no barren wave, its 10 s count from the end") {
+    Director d;
+    d.Start(1, kSeed, 1);
+    REQUIRE_FALSE(d.Tick(1000, 1, 1, {}, CapsFor(false)).empty());
+    WaveFacts f;
+    f.caps = CapsFor(false);
+    f.held = true;
+    CHECK_FALSE(d.Barren(1000 + Director::kBarrenMs, f).has_value());
+    CHECK_FALSE(d.Barren(20'000, f).has_value());
+    f.held = false;
+    CHECK_FALSE(d.Barren(20'000 + Director::kBarrenMs - 1, f).has_value());
+    CHECK(d.Barren(20'000 + Director::kBarrenMs, f).has_value());
 }

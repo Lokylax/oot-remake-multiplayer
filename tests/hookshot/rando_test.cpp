@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "coop/protocol/mod_world.hpp"
 #include "mod_temp.h"
 #include "coop_mod_json.h"
 #include "coop_mod_library.h"
@@ -155,6 +156,12 @@ bool On(const CoopMods::Loader& loader, const std::string& name) {
     return false;
 }
 
+// The page's "Generate seed" with the stored rows as its draft.
+void Press(CoopMods::Loader& loader, Rando& rando, const std::string& seed = {}) {
+    REQUIRE(rando.Make({loader.Value(kId, "preset"), loader.Value(kId, "settings"), seed}));
+    rando.Wait();
+}
+
 }  // namespace
 
 TEST_CASE("rando: the control mod's mod.json is valid, with the seed and preset shared") {
@@ -176,6 +183,7 @@ TEST_CASE("rando: the control mod's mod.json is valid, with the seed and preset 
     static_assert(kSettingsMax == coop::protocol::kMaxModSettingValueChars);
     CHECK(m->settings[2].initial == "default");
     CHECK(m->settings[2].choices.size() == std::size(kPresets));
+    CHECK(m->settings[2].name == "Preset");   // (the page's Settings row is every setting of OOTRR's)
     // Each choice is {"value", "name"}: OOTRR and the folder get the value, the
     // Mods tab shows the name (English here; the loader picks the language's
     // with TextIn, which the tab's own test covers).
@@ -322,6 +330,9 @@ TEST_CASE("rando: OOTRR's command lines") {
           std::vector<std::string>{"generate", "easy", "AB", "s.ootrr", "--spoiler", "C:/m/s.spoiler.txt"});
     CHECK(BuildArgs("s.ootrr", "C:/game", "C:/mods", "randomizer-ab") ==
           std::vector<std::string>{"build", "s.ootrr", "C:/game", "C:/mods", "randomizer-ab", "--host", "hookshot"});
+    CHECK(BuildArgs("s.ootrr", "C:/game", "C:/mods", "randomizer-ab", "C:/t/extra-behaviors") ==
+          std::vector<std::string>{"build", "s.ootrr", "C:/game", "C:/mods", "randomizer-ab", "--host", "hookshot",
+                                   "--extra-behaviors", "C:/t/extra-behaviors"});
     // "C:\My Tools\ootrr.exe" build "C:\a b\\" "x\"y"   (a trailing backslash doubled before the quote)
     const std::wstring want = L"\"C:\\My Tools\\ootrr.exe\" build \"C:\\a b\\\\\" \"x\\\"y\"";
     CHECK(CommandLine("C:/My Tools/ootrr.exe", {"build", "C:/a b/", "x\"y"}) == want);
@@ -335,7 +346,7 @@ TEST_CASE("rando: switched on, a seed is made, built once and switched on first,
     rando.Start();
     CHECK(fs::exists(w.mods / kFolder / CoopMods::kManifestFile));
     w.Settings(loader);
-    REQUIRE(loader.Set(kFolder, "on", "1"));
+    Press(loader, rando);
     rando.Wait();
     const std::string seed = loader.Value(kId, "seed");
     CHECK(seed == NewSeed(123456789));
@@ -379,7 +390,7 @@ TEST_CASE("rando: the seed is built beside every other mod's size table, the pup
     Rando rando(loader, w.Hooks());
     rando.Start();
     w.Settings(loader);
-    REQUIRE(loader.Set(kFolder, "on", "1"));
+    Press(loader, rando);
     rando.Wait();
     REQUIRE(w.runs.size() == 2);
     CHECK(w.staged == std::vector<std::string>{"aa", "puppet"});
@@ -399,6 +410,7 @@ TEST_CASE("rando: a failed build leaves no stage and no seed folder") {
     Rando rando(loader, w.Hooks());
     rando.Start();
     w.Settings(loader);
+    REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
     REQUIRE(loader.Set(kFolder, "on", "1"));
     rando.Wait();
     REQUIRE(w.runs.size() == 2);
@@ -465,7 +477,13 @@ TEST_CASE("rando: a failed build is said once and not tried again until the sett
             return l.find(CoopMods::ToUtf8(w.mods / kFolder / kLogFile)) != std::string::npos;
         });
         CHECK(path_logged);  // longshot_log.txt has the full path
+        // The line a problem report keeps names OOTRR's reason; the Mods tab's status does not grow.
+        CHECK(std::any_of(log.begin(), log.end(), [](const std::string& l) {
+            return l.find("could not build the seed (exit 3): see ") != std::string::npos &&
+                   l.find("; OOTRR said: This build cannot apply these settings yet") != std::string::npos;
+        }));
     }
+    CHECK(rando.Status().find("OOTRR said") == std::string::npos);
     const auto chat = rando.TakeLines();
     CHECK(std::find(chat.begin(), chat.end(), "OOTRR: This build cannot apply these settings yet: bridge is dungeons") != chat.end());
     REQUIRE(loader.Set(kFolder, "game_folder", CoopMods::ToUtf8(w.game) + "/"));  // another setting, same seed
@@ -575,6 +593,7 @@ TEST_CASE("rando: without OOTRR or the game folder it says what to set") {
     Rando rando(loader, w.Hooks());
     rando.Start();
     REQUIRE(loader.Set(kFolder, "ootrr", CoopMods::ToUtf8(w.base / "missing.exe")));
+    REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
     REQUIRE(loader.Set(kFolder, "on", "1"));
     rando.Wait();
     CHECK(rando.Status().find("OOTRR not found at") != std::string::npos);
@@ -750,9 +769,9 @@ TEST_CASE("rando: switching it on or off says to restart, in the chat and in the
     Rando rando(loader, std::move(hooks));
     rando.Start();
     w.Settings(loader);
-    REQUIRE(loader.Set(kFolder, "on", "1"));
+    Press(loader, rando);
     rando.Wait();
-    CHECK(rando.TakeLines() == std::vector<std::string>{SwitchLine(true), ReadyLine(loader.Value(kId, "seed"))});
+    CHECK(rando.TakeLines() == std::vector<std::string>{ReadyLine(loader.Value(kId, "seed"))});
     CHECK_FALSE(for_host.load());   // (row 281: our own switch, alone: no rejoin after the restart)
     CHECK(SwitchLine(true).find("until this chat says the seed is ready") != std::string::npos);
     const auto why = loader.RestartNeeded().why;
@@ -842,7 +861,7 @@ TEST_CASE("rando: row 359 - a preset taken back leaves no restart, alone and as 
             Rando rando(loader, w.Hooks());
             rando.Start();
             w.Settings(loader);
-            REQUIRE(loader.Set(kFolder, "on", "1"));
+            Press(loader, rando);
             rando.Wait();
             seed = loader.Value(kId, "seed");
         }
@@ -981,6 +1000,13 @@ TEST_CASE("rando: Longshot 4's game file (the profile's .nup) is the game, befor
     CHECK_FALSE(FindGame("", w.base / "a" / "b", w.base / "gone.nup"));   // the profile's file is missing
     CHECK(FindGame("", w.base, w.base / "gone.nup") == w.game);    // (missing: the old places still count)
     CHECK(FindGame("", w.base, {}) == w.game);                     // v3: no game file, romfs as before
+    // (fix-merge-game-files-unread-0152: a game built from an earlier kit's files: a folder with romfs and exefs)
+    const fs::path dump = w.base / "game-files";
+    fs::create_directories(dump / "exefs");
+    CHECK_FALSE(FindGame("", w.base / "a" / "b", dump));           // no game files in it
+    fs::create_directories(dump / "romfs" / "Pack");
+    fs::create_directories(dump / "romfs" / "System");
+    CHECK(FindGame("", w.base, dump) == dump / "romfs");
     // A named place: a game folder, or a .nup/.nx file; anything else is said, not passed over.
     CHECK(FindGame(CoopMods::ToUtf8(nup), w.base / "a" / "b") == nup);
     const fs::path nx = w.base / "game.nx";
@@ -1029,6 +1055,36 @@ TEST_CASE("rando: Longshot 4 with no game file says where the .nup comes from") 
     CHECK(rando.Status().find("your game file (the .nup in Squadala's profile) is not there") != std::string::npos);
     CHECK(w.runs.empty());   // found before OOTRR runs at all
     CHECK_FALSE(On(loader, "randomizer-NUP2"));
+}
+
+TEST_CASE("rando: the extra enemy files beside OOTRR go into the seed's build, only when there is one") {
+    if (std::getenv("OOT_ROMFS") != nullptr) return;  // (a named game folder comes first)
+    World w;
+    const std::filesystem::path ootrr = w.base / "tools" / "ootrr" / OotrrName();
+    const std::filesystem::path extra = w.base / "tools" / "ootrr" / "extra-behaviors";
+    Put(ootrr, "MZ");
+    CHECK(ExtraBehaviors(ootrr).empty());   // no folder
+    Put(extra / "README.md", "x");
+    Put(extra / "multiplayer.schema.json", "{}");
+    Put(extra / "fight_cards.json", "{}");
+    Put(extra / "cards" / "gate.json", "{}");
+    CHECK(ExtraBehaviors(ootrr).empty());   // no enemy file in it
+    CoopMods::Loader loader(w.mods, {nullptr, 1, nullptr, nullptr});
+    loader.Start();
+    Rando rando(loader, w.Hooks());
+    rando.Start();
+    REQUIRE(loader.Set(kFolder, "seed", "EXA1"));
+    REQUIRE(loader.Set(kFolder, "on", "1"));
+    rando.Wait();
+    REQUIRE(w.runs.size() == 2);
+    CHECK(w.runs[1].find(L"--extra-behaviors") == std::wstring::npos);
+    Put(extra / "001-gohma.json", "{}");
+    CHECK(ExtraBehaviors(ootrr) == extra);
+    REQUIRE(loader.Set(kFolder, "seed", "EXA2"));
+    rando.Wait();
+    REQUIRE(w.runs.size() == 4);
+    CHECK(w.runs[2].find(L"--extra-behaviors") == std::wstring::npos);   // (generate knows no such option)
+    CHECK(w.runs[3].find(L"--extra-behaviors") != std::wstring::npos);
 }
 
 TEST_CASE("rando: the kit's own OOTRR and game files are found with no setting") {
@@ -1153,6 +1209,7 @@ TEST_CASE("rando: without the kit's OOTRR or game files it says what to do") {
     loader.Start();
     Rando rando(loader, w.Hooks());
     rando.Start();
+    REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
     REQUIRE(loader.Set(kFolder, "on", "1"));
     rando.Wait();
     CHECK(rando.Status().find("run Update.bat") != std::string::npos);
@@ -1167,6 +1224,19 @@ TEST_CASE("rando: game files of another version than 1.1.1 say what to do") {
     CHECK(BuildFailureHint("error: the game folder has no Pack/Actor/X.pack.zs").find("not version 1.1.1") !=
           std::string::npos);
     CHECK(BuildFailureHint("something else").empty());
+    CHECK(BuildFailureHint("error: The mod was not written: 1 of its files would have paths of 260 characters or more, and") ==
+          kLongPathLine);
+    CHECK(OotrrSaid("") == "it printed nothing");
+    CHECK(OotrrSaid("Loading\r\nTraceback (most recent call last):\n  File \"/tmp/x/a.py\", line 1\nKeyError: 'x'\n\n") ==
+          "Traceback (most recent call last): ... KeyError: 'x'");
+    CHECK(OotrrSaid("error: cannot open '/run/media/deck/My Card/games/a.pack' (denied)") ==
+          "error: cannot open '<path>/a.pack' (denied)");
+    CHECK(OotrrSaid("cannot read D:\\Stuff\\seed.bin and/or x") == "cannot read <path>/seed.bin and/or x");
+    CHECK(OotrrSaid("cannot open C:\\Users\\John Smith\\a.bin") == "cannot open <path>/a.bin");
+    CHECK(OotrrSaid("no space left in /home/john") == "no space left in <path>/<user>");
+    CHECK(OotrrSaid("thread 'main' panicked at src/a.rs:1:2:\nindex out of bounds\nnote: run with `RUST_BACKTRACE=1`") ==
+          "thread 'main' panicked at src/a.rs:1:2: ... index out of bounds");
+    CHECK(OotrrSaid(std::string(500, 'a') + " error\n" + std::string(500, 'b')).size() <= 200);
     // OOTRR 0.8.2 (owner 11-29): a seed with Silver Rupee shuffle is made, but its build fails.
     CHECK(BuildFailureHint("error: chest 'IC Push Block' Silver Rupee not found in the scenes") == kSilverRupeesLine);
     World w;
@@ -1177,6 +1247,7 @@ TEST_CASE("rando: game files of another version than 1.1.1 say what to do") {
     Rando rando(loader, w.Hooks());
     rando.Start();
     w.Settings(loader);
+    REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
     REQUIRE(loader.Set(kFolder, "on", "1"));
     rando.Wait();
     CHECK(rando.Status().find("not version 1.1.1") != std::string::npos);
@@ -1641,6 +1712,7 @@ TEST_CASE("rando: a build ended by the game's close is no failure, and the next 
             Rando rando(loader, hooks);
             rando.Start();
             w.Settings(loader);
+            REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
             REQUIRE(loader.Set(kFolder, "on", "1"));
             rando.Wait();
             folder = FolderFor(loader.Value(kId, "seed"), "default");
@@ -1954,6 +2026,7 @@ TEST_CASE("rando: a host's failed build is said in its own chat") {
     Rando rando(loader, w.Hooks());
     rando.Start();
     REQUIRE(loader.Set(kFolder, "ootrr", CoopMods::ToUtf8(w.base / "missing.exe")));
+    REQUIRE(loader.Set(kFolder, "seed", "STORED1"));
     REQUIRE(loader.Set(kFolder, "on", "1"));
     rando.Wait();
     const auto lines = rando.TakeLines();
@@ -2227,6 +2300,22 @@ TEST_CASE("rando: a settings string from OOTRR's page is known, named short, and
     CHECK(SettingsName("keysanity") == "keysanity");
     CHECK(SettingsName("") == "default");
     CHECK(SettingsName("OOTRR1-EYAQCTABAHIHE") == "settings OOTRR1-EYAQCTABA...");
+    // rando-log-full-settings-0153: the log has the whole string, a long one in parts that make it again.
+    CHECK(SettingsLogLines("AB12", "") == std::vector<std::string>{"seed AB12 is made from the preset default"});
+    CHECK(SettingsLogLines("AB12", "OOTRR1-EYAQCTABAHIHE") ==
+          std::vector<std::string>{"seed AB12 is made from the settings string: OOTRR1-EYAQCTABAHIHE"});
+    std::string whole = "OOTRR1-";
+    while (whole.size() < 2 * kSettingsLogPart + 5) whole += static_cast<char>('A' + whole.size() % 26);
+    const auto parts = SettingsLogLines("AB12", whole);
+    REQUIRE(parts.size() == 3);
+    std::string again;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const std::string head = "seed AB12 is made from the settings string (" + std::to_string(i + 1) + "/3): ";
+        CHECK(parts[i].rfind(head, 0) == 0);
+        again += parts[i].substr(head.size());
+    }
+    CHECK(again == whole);
+    CHECK(SettingsLogLines("AB12", whole.substr(0, kSettingsLogPart)).size() == 1);
     const std::string folder = FolderFor("AB12", "OOTRR1-EYAQCTABAHIHE");
     CHECK(folder.rfind("randomizer-AB12-s", 0) == 0);
     CHECK(folder.size() == std::string("randomizer-AB12-s").size() + 8);
@@ -2238,7 +2327,14 @@ TEST_CASE("rando: the host's settings string is built in place of the preset, in
     World w;
     CoopMods::Loader loader(w.mods, {nullptr, 1, nullptr, nullptr});
     loader.Start();
-    Rando rando(loader, w.Hooks());
+    std::mutex log_mutex;
+    std::vector<std::string> log;
+    auto hooks = w.Hooks();
+    hooks.log = [&](const std::string& l) {
+        const std::lock_guard lock(log_mutex);
+        log.push_back(l);
+    };
+    Rando rando(loader, hooks);
     rando.Start();
     w.Settings(loader);
     loader.SetHostValues(std::vector<CoopMods::SharedValue>{{kId, "on", "1"},
@@ -2257,6 +2353,9 @@ TEST_CASE("rando: the host's settings string is built in place of the preset, in
     rando.Recheck();
     rando.Wait();
     CHECK(w.runs.size() == 2);
+    const std::lock_guard lock(log_mutex);
+    CHECK(std::count(log.begin(), log.end(),
+                     "randomizer: seed SITE1 is made from the settings string: OOTRR1-EYAQCTABAHIHE") == 1);
 }
 
 TEST_CASE("rando: a Settings string that is not one is said once and the preset is used") {
@@ -2521,6 +2620,33 @@ TEST_CASE("rando: a mod whose actor table wins without the pack's rows is found 
     // No pack table of that kind: nothing to carry.
     fs::remove(w.mods / kPackFolder / kActors);
     CHECK_FALSE(OutsideActorRows(w.mods, {}, &seed_last));
+}
+
+TEST_CASE("rando: a seed's own Tag or UIScreen table without the pack's rows holds no puppet (row 1994)") {
+    // fix-rando-tag-table-rows-check: the pack's Tag table carries only its _Pvp actors' LockOnCursorAsEnemy and its
+    // UIScreen table its menus' screens; the game creates the puppets without either. A seed that wins them with no
+    // coop-rows.txt held every puppet as a fairy ("RSDB/Tag.Product.111... the game would refuse every puppet").
+    World w;
+    const fs::path tags = fs::path("romfs") / "RSDB" / "Tag.Product.111.rstbl.byml.zs";
+    const fs::path screens = fs::path("romfs") / "RSDB" / "UIScreen.Product.111.rstbl.byml.zs";
+    const fs::path game_actors = fs::path("romfs") / "RSDB" / "GameActorInfo.Product.111.rstbl.byml.zs";
+    for (const fs::path& t : {kActors, tags, screens, game_actors}) Put(w.mods / kPackFolder / t, "pack rows");
+    CHECK(GatesPuppetCreate(kActors.filename().string()));
+    CHECK(GatesPuppetCreate(game_actors.filename().string()));
+    CHECK_FALSE(GatesPuppetCreate(tags.filename().string()));
+    CHECK_FALSE(GatesPuppetCreate(screens.filename().string()));
+    CHECK(PackActorTables(w.mods) ==
+          std::vector<std::string>{kActors.filename().string(), game_actors.filename().string()});
+    const std::vector<std::string> seed_last{"contents\\0400486024DEC000\\coop-puppet", "randomizer-S1"};
+    Put(w.mods / "randomizer-S1" / tags, "the seed's own tags");
+    Put(w.mods / "randomizer-S1" / screens, "the seed's own screens");
+    CHECK_FALSE(fs::exists(w.mods / "randomizer-S1" / kRowsFile));
+    CHECK_FALSE(OutsideActorRows(w.mods, {}, &seed_last));
+    // The real case still holds: its GameActorInfo (or ActorInfo) without the rows.
+    Put(w.mods / "randomizer-S1" / game_actors, "the seed's own actors");
+    const auto missing = OutsideActorRows(w.mods, {}, &seed_last);
+    REQUIRE(missing);
+    CHECK(missing->second == game_actors.filename().string());
 }
 
 TEST_CASE("rando: a run whose actor table lacks the pack's rows holds the pack and says why in the chat") {
@@ -3271,6 +3397,64 @@ TEST_CASE("rando: a seed's co-op hash leaves out its size table and reads the ki
     CHECK(ShareStandIn(base / "f" / "OoT Character Select" / "", f / "Event" / "x", "event/x") == f / "Event" / "x");
 }
 
+// design-mods-in-multiplayer-0152 phase 3: the kit's start gives a mod's Link model co-op's own tunic names
+// (merge_tables.py merge_self_models); the mod's own copy stands for it, so the mod is the same with and without that.
+TEST_CASE("rando: a mod whose Link model the kit rewrote hashes as the mod shipped it") {
+    const fs::path base = ModTestDir("coop-rando-share-models");
+    const fs::path model = fs::path("Model") / "Player_Child.Player_Child.bfres.zs";
+    const auto mod = [&](const fs::path& folder, const std::string& bytes) {
+        Put(folder / "romfs" / model, bytes);
+        Put(folder / "romfs" / "RSDB" / "Tag.Product.110.rstbl.byml.zs", "rows");
+        return folder;
+    };
+    const auto rewrite = [&](const fs::path& mods, const std::string& name) {
+        const fs::path folder = mods / name;
+        Put(folder / "_coop-models" / model, Get(folder / "romfs" / model));
+        const std::string bytes = "with co-op's tunic names";
+        Put(folder / "romfs" / model, bytes);
+        fs::path stamp = folder / "_coop-models" / model;
+        Put(stamp += ".txt", "coop-models 1\nout " + name + "/romfs/" + model.generic_string() + " " +
+                                 std::to_string(bytes.size()) + " " + Fnv64Hex(bytes) + "\n");
+    };
+    const auto hash = [](const fs::path& folder) {
+        CoopMods::Mod m;
+        m.folder = folder;
+        m.has_romfs = true;
+        const CoopMods::StandIn pick = [&](const fs::path& file, const std::string& key) {
+            return ShareStandIn(folder, file, key);
+        };
+        return CoopMods::HashMod(m, nullptr, &pick).value().game_files;
+    };
+    const auto shipped = hash(mod(base / "a" / "Tall Link", "the mod's model"));
+    const fs::path b = mod(base / "b" / "Tall Link", "the mod's model");
+    rewrite(base / "b", "Tall Link");
+    CHECK(hash(b) == shipped);
+    CHECK(hash(b / "") == shipped);
+    // Under another folder name, below contents/<title id>/ (the stamp names the file from the mods folder).
+    const std::string deep = "contents/0400486024DEC000/tall-link-v2";
+    const fs::path c = mod(base / "c" / deep, "the mod's model");
+    rewrite(base / "c", deep);
+    CHECK(hash(c) == shipped);
+    // A new copy of the mod put in since: the stamp names another file, the model itself counts.
+    Put(b / "romfs" / model, "a newer model");
+    CHECK(hash(b) == hash(mod(base / "d" / "Tall Link", "a newer model")));
+    CHECK(hash(b) != shipped);
+
+    // The mark: another way for each mod with such a model, rewritten here or not; seeds and Character Select as before.
+    namespace proto = coop::protocol;
+    CHECK(ShareHashWay(base / "a" / "Tall Link") == proto::kHashWayModels);
+    CHECK(ShareHashWay(c) == proto::kHashWayModels);
+    CHECK(ShareHashWay(c / "") == proto::kHashWayModels);
+    const fs::path rows = base / "e" / "Rows";
+    Put(rows / "romfs" / "RSDB" / "Tag.Product.110.rstbl.byml.zs", "rows");
+    CHECK(ShareHashWay(rows) == proto::kHashWay);
+    const fs::path seed = mod(base / "e" / "randomizer-abc", "the mod's model");
+    rewrite(base / "e", "randomizer-abc");
+    CHECK(ShareHashWay(seed) == proto::kHashWay);
+    CHECK(ShareStandIn(seed, seed / "romfs" / model, "model/player_child.player_child.bfres.zs") == seed / "romfs" / model);
+    CHECK(ShareHashWay(mod(base / "e" / "OoT Character Select", "x")) == proto::kHashWay);
+}
+
 // A #98 (row 274's related case): Character Select's look files are each player's own (its NPC part is an opt-in
 // download; its looks differ per PC), so two players with it are not told 'your files differ'; what changes the game
 // (its menus, saved values, actor tables, text, packs) still counts. Other mods' look files still count.
@@ -3351,10 +3535,13 @@ namespace {
 const fs::path kLayouts = fs::path("UI") / "Layout2Archive" / "Common.Product.100.Nin_Ounce_NVN2.blarc.zs";
 
 // The kit's merge of the winner's layout archive: its own copy kept, and the stamp naming the file as it is now.
-void MarkLayouts(const fs::path& mods, const std::string& mod) {
+void MarkLayouts(const fs::path& mods, const std::string& mod, const std::string& more = "") {
     Put(mods / mod / "_coop-archives" / kLayouts, "the mod's own copy");
-    fs::path stamp = fs::path("_coop-archives") / kLayouts;
-    PutKeptStamp(mods / mod, stamp += ".txt", "coop-archive 1", kLayouts);
+    fs::path stamp = mods / mod / "_coop-archives" / kLayouts;
+    // (`out` is the path from the mods folder, as merge_tables.py writes it: the pack's own folder is two levels down)
+    const std::string bytes = Get(mods / mod / "romfs" / kLayouts);
+    Put(stamp += ".txt", "coop-members 8\nout " + mod + "/romfs/" + kLayouts.generic_string() + " " +
+                             std::to_string(bytes.size()) + " " + Fnv64Hex(bytes) + "\n" + more);
 }
 }  // namespace
 
@@ -3404,6 +3591,83 @@ TEST_CASE("rando (row 288): a layout archive that wins without the Characters pa
     const Order renamed_last{pack, "randomizer-S1", "CS"};
     CHECK_FALSE(OutsideLayouts(w.mods, {}, &renamed_last, Code::character_select));
     CHECK(LayoutsLine(std::string(80, 'x')).size() <= 300);
+}
+
+TEST_CASE("rando: a - menu without co-op's tabs where they should be holds the Characters page") {
+    World w;
+    const std::string pack = "contents\\0400486024DEC000\\coop-puppet";
+    Put(w.mods / kPackFolder / "romfs" / kLayouts, "game layouts + co-op's");
+    Put(w.mods / "OoT Character Select" / "romfs" / kLayouts, "game layouts + the Characters page's");
+    using Order = std::vector<std::string>;
+    using Code = CharactersCode;
+    const Order pack_last{pack}, charsel_last{pack, "OoT Character Select"};
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &pack_last, Code::pack));   // (a pack that does not say it has the tabs)
+    Put(w.mods / kPackFolder / "coop_puppet.json", "{\"pause_menu\": [\"x\"], \"minus_tabs\": false}");
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &pack_last, Code::pack));   // (made without the tab)
+    Put(w.mods / kPackFolder / "coop_puppet.json", "{\n \"minus_tabs\": true,\n \"coop_screen\": false}");
+    CHECK(LayoutsWithOurs(w.mods, {}, &pack_last, Code::pack) == std::optional<std::string>(pack));
+    MarkLayouts(w.mods, kPackFolder);   // (merged by the kit over the pack, its strip edit failed: the stamp counts)
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &pack_last, Code::pack));
+    MarkLayouts(w.mods, kPackFolder, "fit x 1\ntabs co-op\n");
+    CHECK(LayoutsWithOurs(w.mods, {}, &pack_last, Code::pack) == std::optional<std::string>(pack));
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &pack_last, Code::none));
+    // His own copy, not merged (the game started without the kit): no tabs of ours expected, his page works.
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &charsel_last, Code::character_select));
+    const auto run = [&](bool expect_held) {
+        CoopMods::Loader loader(w.mods, {nullptr, 7, nullptr, nullptr});
+        loader.Start();
+        Rando::Hooks h = w.Hooks();
+        h.characters_code = [] { return Code::character_select; };
+        Rando rando(loader, h);
+        rando.Start();
+        rando.Wait();
+        CHECK_FALSE(rando.LayoutsMissing());
+        CHECK(rando.StripWithoutOurs() == expect_held);
+        CHECK(rando.LayoutsMissing() == expect_held);
+        CHECK_FALSE(rando.StripWithoutOurs());   // (once)
+    };
+    run(false);
+    // Merged by the kit without our tabs (the pack off or without the tab, or a strip edit that failed): not held.
+    MarkLayouts(w.mods, "OoT Character Select", "fit x 1\n");
+    CHECK_FALSE(LayoutsWithOurs(w.mods, {}, &charsel_last, Code::character_select));
+    run(false);
+    // Merged with ours in it; the game showing none reads some other file (a seed that loads last).
+    MarkLayouts(w.mods, "OoT Character Select", "fit x 1\ntabs co-op\n");
+    CHECK(LayoutsWithOurs(w.mods, {}, &charsel_last, Code::character_select) ==
+          std::optional<std::string>("OoT Character Select"));
+    run(true);
+}
+
+TEST_CASE("rando (fix-ootrr-menu-3): a - menu without the way to the Characters page holds the page and says so") {
+    World w;
+    const fs::path menu = fs::path("Sequence") / "MinusMenu.module.ainb";
+    using Code = CharactersCode;
+    PlaysSeed(w, "randomizer-S1", 7);
+    const auto held = [&](Code code, std::vector<std::string>& said) {
+        CoopMods::Loader loader(w.mods, {nullptr, 7, nullptr, nullptr});
+        loader.Start();
+        Rando::Hooks h = w.Hooks();
+        h.characters_code = [code] { return code; };
+        Rando rando(loader, h);
+        rando.Start();
+        rando.Wait();
+        rando.TakeLines();
+        rando.SayLayouts();   // (the page asked for)
+        said = rando.TakeLines();
+        return rando.LayoutsMissing();
+    };
+    std::vector<std::string> said;
+    const std::string line = ChatSafe(MenuWithoutPageLine("randomizer-S1"), 300);
+    CHECK(line.find("Start Squadala") != std::string::npos);   // (not cut off)
+    Put(w.mods / kPackFolder / "romfs" / menu, "nodes, CharacterMenu.module, nodes");
+    CHECK_FALSE(held(Code::pack, said));                       // only the pack's own: the way is there
+    Put(w.mods / "randomizer-S1" / "romfs" / menu, "the seed's nodes");
+    CHECK(held(Code::pack, said));
+    CHECK(Count(said, line) == 1);
+    CHECK_FALSE(held(Code::none, said));                       // (no Characters code in the game: no page)
+    Put(w.mods / "randomizer-S1" / "romfs" / menu, "the seed's nodes, CharacterMenu.module");   // merged by the kit
+    CHECK_FALSE(held(Code::pack, said));
+    CHECK(Count(said, line) == 0);
 }
 
 TEST_CASE("rando (row 288): a run without the Characters page's layouts says so and holds the page") {
@@ -3462,7 +3726,7 @@ TEST_CASE("rando: row 470 - a joined guest keeps the seed its run plays, the con
         Rando rando(loader, w.Hooks());
         rando.Start();
         w.Settings(loader);
-        REQUIRE(loader.Set(kFolder, "on", "1"));
+        Press(loader, rando);
         rando.Wait();
         seed = loader.Value(kId, "seed");
     }
@@ -3948,3 +4212,185 @@ TEST_CASE("rando: a seed folder held open by another program names the held file
     CHECK(b.status.find("exit 0") == std::string::npos);
 }
 #endif
+
+TEST_CASE("rando: nothing is made, stored or sent before Generate, and then once") {
+    World w;
+    CoopMods::Loader loader(w.mods, {nullptr, 1, nullptr, nullptr});
+    loader.Start();
+    Rando rando(loader, w.Hooks());
+    rando.Start();
+    w.Settings(loader);
+    CHECK(rando.State().kind == State::Kind::none);
+    REQUIRE(loader.Set(kFolder, "on", "1"));   // (a switch with no seed: nothing to make)
+    REQUIRE(loader.Set(kFolder, "on", "0"));
+    rando.Wait();
+    CHECK(w.runs.empty());
+    CHECK(loader.Value(kId, "seed").empty());
+
+    std::atomic<int> told{0};
+    loader.OnSetting([&](const std::string& id, const std::string&, const std::string&) {
+        if (id == kId) ++told;
+    });
+    std::string why;
+    CHECK_FALSE(rando.Make({"default", "hello there", ""}, &why));
+    CHECK(why.find("settings string") != std::string::npos);
+    CHECK_FALSE(rando.Make({"no-such-preset", "", ""}, &why));
+    CHECK(told == 0);
+    CHECK(w.runs.empty());
+    REQUIRE(rando.Make({"easy", "", " KOKIRI "}, &why));
+    rando.Wait();
+    CHECK(told == 1);
+    CHECK(w.runs.size() == 2);
+    CHECK(loader.Value(kId, "seed") == "KOKIRI");
+    CHECK(loader.Value(kId, "preset") == "easy");
+    CHECK(loader.Value(kId, "on") == "1");
+    CHECK(On(loader, FolderFor("KOKIRI", "easy")));
+    State s = rando.State();
+    CHECK(s.kind == State::Kind::ready);
+    CHECK(s.seed == "KOKIRI");
+    CHECK(s.preset == "easy");
+    // The same again: it is there.
+    REQUIRE(rando.Make({"easy", "", "KOKIRI"}));
+    rando.Wait();
+    CHECK(w.runs.size() == 2);
+    // Another one: the first goes off, its folder stays.
+    REQUIRE(rando.Make({"default", "", "SARIA"}));
+    rando.Wait();
+    CHECK(On(loader, FolderFor("SARIA", "default")));
+    CHECK_FALSE(On(loader, FolderFor("KOKIRI", "easy")));
+    CHECK(fs::exists(w.mods / FolderFor("KOKIRI", "easy")));
+    REQUIRE(loader.Set(kFolder, "on", "0"));
+    rando.Wait();
+    CHECK(rando.State().kind == State::Kind::off);
+}
+
+TEST_CASE("rando: a failed, cancelled or cut off Generate leaves the settings and the seed before it") {
+    for (const std::string how : {"generate fails", "build fails", "cancel", "close"}) {
+        CAPTURE(how);
+        World w;
+        CoopMods::Loader loader(w.mods, {nullptr, 1, nullptr, nullptr});
+        loader.Start();
+        auto hooks = w.Hooks();
+        std::atomic<bool> hold{false};
+        hooks.run = [&hold, run = hooks.run, cancel = hooks.cancel](const fs::path& p, const std::vector<std::string>& a,
+                                                                    const fs::path& log) {
+            while (hold && !cancel->load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return cancel->load() ? kStopped : run(p, a, log);
+        };
+        Rando rando(loader, hooks);
+        rando.Start();
+        w.Settings(loader);
+        Press(loader, rando, "OLD1");
+        const std::string store = Get(w.mods / CoopMods::kSettingsFile);
+        rando.TakeLines();
+        CHECK_FALSE(rando.Cancel());   // (nothing is being made)
+        if (how == "generate fails") w.fail_at = 2;
+        if (how == "build fails") w.fail_at = 3;
+        if (how == "close") w.stop_at = 3;
+        hold = how == "cancel";
+        REQUIRE(rando.Make({"keysanity", "", "NEW2"}));
+        if (how == "cancel") {
+            std::string why;
+            CHECK_FALSE(rando.Make({"easy", "", "NEW3"}, &why));   // (two presses)
+            CHECK(rando.State().kind == State::Kind::making);
+            CHECK(rando.State().seed == "NEW2");
+            CHECK(rando.State().can_cancel);
+            CHECK(rando.Cancel());
+        }
+        rando.Wait();
+        hold = false;
+        CHECK(Get(w.mods / CoopMods::kSettingsFile) == store);
+        CHECK(On(loader, FolderFor("OLD1", "default")));
+        CHECK_FALSE(fs::exists(w.mods / FolderFor("NEW2", "keysanity")));
+        CHECK_FALSE(fs::exists(w.mods / kFolder / "_seed-build"));
+        CHECK_FALSE(rando.Building());
+        const State s = rando.State();
+        if (how == "generate fails" || how == "build fails") {
+            CHECK(s.kind == State::Kind::failed);
+            CHECK(s.reason.find("OOTRR could not") != std::string::npos);
+            // Try again works, and the failure is gone.
+            w.fail_at = -1;
+            REQUIRE(rando.Make({"keysanity", "", "NEW2"}));
+            rando.Wait();
+            CHECK(rando.State().kind == State::Kind::ready);
+        } else {
+            CHECK(s.kind == State::Kind::ready);
+            CHECK(s.seed == "OLD1");
+        }
+        if (how == "cancel") {
+            CHECK(rando.TakeLines().empty());
+            REQUIRE(rando.Make({"easy", "", "NEW3"}));   // (a later one is not stopped by it)
+            rando.Wait();
+            CHECK(rando.State().seed == "NEW3");
+        }
+    }
+}
+
+TEST_CASE("rando: our own Generate cut off by joining a host says nothing about the host's seed") {
+    for (const bool seed : {false, true}) {
+        CAPTURE(seed);
+        World w;
+        CoopMods::Loader loader(w.mods, {nullptr, 1, nullptr, nullptr});
+        loader.Start();
+        auto hooks = w.Hooks();
+        std::atomic<bool> join{false};
+        hooks.run = [&](const fs::path& p, const std::vector<std::string>& a, const fs::path& log) {
+            if (join.exchange(false)) {
+                loader.SetHostValues(seed ? std::vector<CoopMods::SharedValue>{{kId, "on", "1"}, {kId, "seed", "HOST9"}}
+                                          : std::vector<CoopMods::SharedValue>{});
+            }
+            return w.Hooks().run(p, a, log);
+        };
+        Rando rando(loader, hooks);
+        rando.Start();
+        w.Settings(loader);
+        Press(loader, rando, "OLD1");
+        join = true;
+        REQUIRE(rando.Make({"keysanity", "", "NEW2"}));
+        rando.Wait();
+        const State s = rando.State();
+        CHECK(s.kind == (seed ? State::Kind::guest : State::Kind::guest_none));
+        CHECK(s.reason.empty());
+        CHECK_FALSE(On(loader, FolderFor("NEW2", "keysanity")));   // (the host's world counts)
+        CHECK(On(loader, FolderFor("HOST9", "default")) == seed);
+        // Refused by the host's locked rows (a guest's saved rows are the host's: Loader::SetHostValues), or kept as our
+        // own when the host sends none: whole, never mixed.
+        CHECK(loader.Saved(kId, "seed").value_or("") == (seed ? "HOST9" : "NEW2"));
+        CHECK(loader.Saved(kId, "preset").value_or("default") == (seed ? "default" : "keysanity"));
+        CHECK(fs::exists(w.mods / FolderFor("NEW2", "keysanity")) == !seed);
+        loader.SetHostValues(std::nullopt);   // left: the saved rows' seed is on
+        rando.Recheck();
+        rando.Wait();
+        CHECK(On(loader, seed ? FolderFor("HOST9", "default") : FolderFor("NEW2", "keysanity")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));   // (State is kept for half a second)
+        CHECK(rando.State().kind == State::Kind::ready);
+    }
+}
+
+TEST_CASE("rando: the page's state") {
+    using Kind = State::Kind;
+    const auto kind = [](const StateIn& in) { return StateFrom(in).kind; };
+    StateIn in;
+    CHECK(kind(in) == Kind::none);
+    in.seed = "A";
+    in.on = in.built = true;
+    CHECK(kind(in) == Kind::ready);
+    in.plays = in.plays_any = true;
+    CHECK(kind(in) == Kind::playing);
+    in.on = false;
+    CHECK(kind(in) == Kind::turning_off);
+    in.plays = in.plays_any = false;
+    CHECK(kind(in) == Kind::off);
+    in.hand = "OOTRR-X";
+    CHECK(kind(in) == Kind::hand);
+    in.failed = "why";
+    CHECK(kind(in) == Kind::failed);
+    in.guest = true;
+    CHECK(kind(in) == Kind::guest_none);
+    in.on = true;
+    CHECK(kind(in) == Kind::guest);
+    CHECK(StateFrom(in).reason == "why");   // (this game could not make the host's seed)
+    CHECK(StateFrom(in).built);
+    in.making = true;
+    CHECK(kind(in) == Kind::making);
+}

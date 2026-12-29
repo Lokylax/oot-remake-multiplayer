@@ -110,6 +110,30 @@ struct SampleTime {
   bool operator==(const SampleTime&) const = default;
 };
 
+// design-sync-smoothness-0152 P2: a stamp (server time) older than the newest one taken for the same stream, and at
+// most kLateStampUs behind it: a packet that came late (sent order-free, messages.hpp order_free), never to be taken
+// as the newest. Further behind is the sender's clock set back, and taken. 0 (no stamp) is never late.
+inline constexpr std::uint64_t kLateStampUs = 2'000'000;
+constexpr bool late_stamp(std::uint64_t stamp, std::uint64_t newest) {
+  return stamp != 0 && stamp < newest && newest - stamp <= kLateStampUs;
+}
+// The same for a stream that counts its sends (PLAYER_SAMPLE, Link's body PLAYER_POSE): an older stamp with a newer
+// sequence is the sender's clock moved back a little, not a late packet, and is taken. Sequence 0: by stamp alone.
+constexpr bool late_stamp(const SampleTime& t, const SampleTime& newest) {
+  return late_stamp(t.server_time_us, newest.server_time_us) &&
+         (t.sequence == 0 || newest.sequence == 0 || static_cast<std::int32_t>(t.sequence - newest.sequence) < 0);
+}
+
+// design-sync-all-0152 SW: the server time a one-off event (NAVI_SAMPLE, LINK_SOUND, LINK_EFFECT, ROGUE_WAVE, WORLD_BREAK,
+// WORLD_HIT, GRASS_CUT, DOOR_PLAY, ENEMY_SOUND) happened at in the sender's game, by the stamp its samples of that frame
+// carry. 0: play at once (what the server kept for a later player, a sender with no clock). A time further from now than
+// this is no time of ours (another server's clock, a lying game) and is read as 0.
+inline constexpr std::uint64_t kEventTimeRangeUs = 5'000'000;
+constexpr std::uint64_t sane_event_time(std::uint64_t time_us, std::uint64_t server_now_us) {
+  const std::uint64_t apart = time_us > server_now_us ? time_us - server_now_us : server_now_us - time_us;
+  return apart > kEventTimeRangeUs ? 0 : time_us;
+}
+
 using Vec3 = std::array<float, 3>;
 using Quat = std::array<float, 4>;  // x, y, z, w
 

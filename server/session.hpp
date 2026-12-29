@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "coop/net/link_end.hpp"
 #include "coop/protocol/codec.hpp"
 #include "boss_parts.hpp"
 #include "coop/protocol/messages.hpp"
@@ -134,6 +135,9 @@ struct SessionConfig {
   // Wait for the party (docs/party-wait.md): the host's setting at its start; the host may change it in the session
   // (PARTY_WAIT_MODE). Off by default.
   bool party_wait = false;
+  // The fights' multiplayer changes (docs/protocol.md, "Multiplayer fights"): the host's setting at its start; the host
+  // may change it in the session (ENHANCE_MODE). Off by default; every caller sets it.
+  bool enhance = false;
   // Down but not out (coop_server --dbno; docs/protocol.md "Down but not
   // out"): a player at no hearts is downed and can be revived. On unless the
   // server or the host turns it off; every player gets the value at join.
@@ -249,6 +253,9 @@ struct SessionConfig {
   bool mods_gate = false;
   std::uint64_t mods_grace_us = 20'000'000;
   std::uint64_t silence_timeout_us = 10'000'000;  // nothing heard from a player
+  // design-player-left-hold-0153: a dropped player's number and Heroes vs Villains place wait this long for its rejoin
+  // (as long as the others' chats wait with "X left"). 0: free at once.
+  std::uint64_t seat_hold_us = net::kSeatHoldMs * 1000;
   // fix-net-stall-drop-0143: the same for a player whose game says it is loading (status::loading): a load may hold
   // its game's network thread, so it gets 30 s (the transport's time-out follows: transport_timeout_ms).
   std::uint64_t silence_loading_timeout_us = 30'000'000;
@@ -292,6 +299,12 @@ struct SessionConfig {
   // this is only the longest wait for a FLAG_LOAD that never comes (= silence_timeout_us: a guest silent that long is
   // dropped anyway). 0: off (no fence at all).
   std::uint64_t reset_fence_us = 10'000'000;
+  // design-boss-copies-0152 P5: OBJECT_POSE (channel 4) has a budget of its own, so a boss's bones never take the
+  // object samples': messages a second, and the bytes a second one owner's bones may take of this server's upload, all
+  // receivers together (the owner's game sizes its stream by them: CoopBossBones::kRelayBytes). A pose over it is left
+  // out whole.
+  std::uint32_t object_poses_per_second = 400;
+  std::uint32_t object_pose_relay_bytes_per_second = 180'000;
   // VOICE_FRAME (channel 5) has a budget of its own, so talking never takes
   // the poses' and samples' messages: 50 frames a second, bursts of twice.
   std::uint32_t voice_per_second = 60;
@@ -385,8 +398,12 @@ struct SessionConfig {
   // hit record (an older game, a weak-point hit that moved no hit id). Its DAMAGE 0 still goes to the owner; there is
   // nothing to replay, so that one stun is lost, but the hand-over it used to make gave the stunner a boss mid-move in
   // another game's state (the owner's 'broken boss' of rc-0151-2). The leave, pause, down and death hand-overs and
-  // Twinrova's and Bongo Bongo's turns are untouched. false (LICHII_COOP_BOSS_STUN_HANDOVER=1 in the host's
-  // environment): the way back (review-0144-ca: such a stun hands the boss to the stunner).
+  // Twinrova's and Bongo Bongo's turns are untouched.
+  // design-boss-takeover-stuck-0153 P1: with boss_one_owner the same holds for EVERY boss and mini-boss once its fight
+  // began (Object::one_owner_fight): a Lizalfos or a Flare Dancer no longer goes to whoever stuns its copy. Before its
+  // fight began (or once it ended or stood still for the fight's hold) such a stun still hands an unsteered one over.
+  // false (LICHII_COOP_BOSS_STUN_HANDOVER=1 in the host's environment): the way back for all of them (review-0144-ca:
+  // such a stun hands the boss to the stunner).
   bool boss_steered_stun_stays = true;
   // Issue 101: a game that is not the owner says its copy chases its own
   // Link (OBJECT_PRESENT flag targeting). Its game is the only one whose
@@ -399,6 +416,21 @@ struct SessionConfig {
   // near-player rule or a hit) until this long after the change. A frozen owner, a group's root,
   // a fish and a boss follow their own rules. 0: off.
   std::uint64_t handover_back_us = 15'000'000;
+  // design-sync-all-0152 S5: a player who comes to an object gets its owner's newest state inside OBJECT_OWNER, a boss
+  // and its parts too (place, life and animation only). false (LICHII_COOP_ENTRY_STATE=0 in the host's environment): in
+  // an OBJECT_SAMPLE of its own after it, none for a boss, as before.
+  bool entry_state = true;
+  // A failed hand-over: the new owner lists a plain enemy and its game runs, not busy and in no cutscene, its Link
+  // within handover_chase_m of it (farther off a healthy game stops running it), but no sample of it came for this
+  // long. It goes to another fit game whose Link is within handover_chase_m too. A standing enemy is
+  // sampled every second (kStillEveryUs), so silence is not normal. The hook's logs count first samples up to 10 s after a copy is seen, so not sooner. 0: off.
+  std::uint64_t handover_failed_us = 10'000'000;
+  // The game that failed is not given that object again for this long, unless nobody else is fit and near or the
+  // owner's game failed too.
+  std::uint64_t handover_bar_us = 120'000'000;
+  // Listings of the owner further apart than this: its game stood still, the time above starts again (a list comes
+  // every 2 s, kPresentEveryUs).
+  std::uint64_t handover_list_gap_us = 5'000'000;
   // design-boss-softlocks-0144 4a: how long a boss row 303 gave to an unready finder stays there, its intro running
   // in that game, against the unready rule (which would hand her back to a ready game on the next tick). 0: off.
   std::uint64_t boss_finder_intro_us = 30'000'000;
@@ -612,9 +644,13 @@ struct SendAction {
   std::vector<std::uint8_t> bytes;
 };
 
-// Close the connection once what was queued for it has gone out.
+// Close the connection once what was queued for it has gone out. `now` (fix-progress-loss-count-drops-0152): at once
+// instead, with nothing more sent to it (no notice either): a link its own game has left for a new one. Left open it
+// would send its unacked messages again and again to the socket the new connection uses, and ENet's 2-bit session
+// number does not keep more than a few old links apart, so one of them can take the place of a message of the new one.
 struct DisconnectAction {
   ConnectionId who = 0;
+  bool now = false;
 };
 
 // From now on, seal what goes to this connection and open what comes from
@@ -633,6 +669,9 @@ using Action = std::variant<SendAction, DisconnectAction, EncryptAction>;
 // the games refuse the next with a notice, the server drops one that comes anyway: Stats::chat_limited).
 inline constexpr std::size_t kChatLines = 5;
 inline constexpr std::uint64_t kChatWindowUs = 5'000'000;
+// REPORT_OFFER, per player: one a minute. A game sends one report every 2 minutes at most, but the offer goes only once
+// the upload is through, so two may come closer together than that.
+inline constexpr std::uint64_t kReportOfferApartUs = 60'000'000;
 
 struct Stats {
   // Packets refused by decode or check_received, by error. unknown_type is
@@ -654,6 +693,13 @@ struct Stats {
   std::uint64_t load_acks = 0;
   std::uint64_t load_ack_refused = 0;
   std::uint64_t reset_fence_timed_out = 0;
+  // design-progress-loss-0152 phase 3: FLAG_DELTAs settled by the host's ack or by the server itself; sent again after
+  // that (answered here, never added twice); made before a host save load that set the count (not added); not passed on
+  // as the host's table was not in yet (sent again by their player).
+  std::uint64_t count_acks = 0;
+  std::uint64_t count_repeats = 0;
+  std::uint64_t count_fenced = 0;
+  std::uint64_t count_early = 0;
   // Proximity voice. Relayed ones count in relayed too.
   std::uint64_t voice_relayed = 0;      // VOICE_FRAME passed on (once per frame)
   std::uint64_t voice_out_of_range = 0; // a listener left out: too far from the speaker
@@ -668,6 +714,7 @@ struct Stats {
   std::uint64_t pvp_hits_relayed = 0;   // PVP_HIT passed on to its victim
   std::uint64_t pvp_hits_dropped = 0;   // PVP_HIT while PvP is off, or to nobody
   std::uint64_t party_wait_mode_refused = 0;   // PARTY_WAIT_MODE from a player who does not host
+  std::uint64_t enhance_mode_refused = 0;   // ENHANCE_MODE from a player who does not host
   std::uint64_t pvp_mode_refused = 0;   // PVP_MODE from a player who does not host
   // Down but not out (docs/protocol.md, "Down but not out").
   std::uint64_t dbno_mode_refused = 0;  // DBNO_MODE from a player who does not host
@@ -700,6 +747,7 @@ struct Stats {
   std::uint64_t new_players_asked = 0;   // joins held for the host after a ban: a player it does not know
   std::uint64_t old_games_asked = 0;     // ... of them, an old game (no PLAYER_ID: never known)
   std::uint64_t joins_known = 0;         // let in without asking: a player the host knows (coop-known.txt)
+  std::uint64_t version_refused_again = 0;  // refused for their version again: counted, not logged or told
   std::uint64_t old_games_refused = 0;   // a dedicated server with a ban: an old game refused (wrong_coop_version)
   std::uint64_t newcomers_refused = 0;   // a dedicated server's newcomers door closed: a newcomer refused
   std::uint64_t newcomers_closed = 0;    // times the door closed by itself (auto_close)
@@ -733,6 +781,7 @@ struct Stats {
   std::uint64_t join_answers_stray = 0;  // JOIN_ALLOW not from the host, or for no open knock
   std::uint64_t chat_muted = 0;      // CHAT or WHISPER from a player the host muted: dropped
   std::uint64_t chat_limited = 0;    // CHAT or WHISPER past kChatLines in kChatWindowUs: dropped
+  std::uint64_t report_offers_dropped = 0;  // REPORT_OFFER within kReportOfferApartUs of the last, or its sender's chat muted
   std::uint64_t whispers_relayed = 0;  // WHISPER handed to its target's game
   std::uint64_t whisper_dropped = 0;   // WHISPER muted, to nobody, to the sender, or to a seat of the sender's game
   std::uint64_t voice_muted = 0;     // VOICE_FRAME from a player the host muted: dropped
@@ -814,6 +863,11 @@ struct Stats {
   std::uint64_t save_asks = 0;
   std::uint64_t save_parts = 0;
   std::uint64_t save_refused = 0;
+  // A guest's newer save (design-rehost-newer-save-0153): SAVE_OFFERs and the host's answers passed on, and the parts
+  // of the saves it took. Refused ones (a third offer, no take, too late) count in save_refused.
+  std::uint64_t save_offers = 0;
+  std::uint64_t save_offer_answers = 0;
+  std::uint64_t save_offer_parts = 0;
   std::uint64_t origins_sent = 0;  // FLAG_ORIGIN: who asked, to the others (chat notices)
   std::uint64_t flag_refused = 0;     // FLAG_STATE or FLAG_SNAPSHOT not from the host
   std::uint64_t snapshot_parts = 0;   // host snapshot parts merged in (not relayed)
@@ -839,7 +893,7 @@ struct Stats {
   std::uint64_t boss_kept_mid_roll = 0;  // row 361: ticks a rolling boss stayed with an unfit owner whose game runs it
   std::uint64_t boss_kept_mid_stun = 0;  // fix-kd-down-stall-0144: ticks a stunned boss stayed with such an owner
   std::uint64_t boss_kept_mid_attack = 0;  // boss_one_owner: ticks an attacking boss stayed with such an owner
-  std::uint64_t boss_kept_from_unready = 0;  // row 189: ticks a ready, unfit owner's boss was not asked to an unready game
+  std::uint64_t boss_kept_from_unready = 0;  // row 189: ticks a ready, unfit owner's boss (or Ganon's helper) was not asked to an unready game
   std::uint64_t boss_finish_kept = 0;  // row 215: hand-overs of a boss in its finish not made (asked or answered)
   std::uint64_t kept_by_logic = 0;      // row 212: a hand-over to a game whose logic did not make it, refused
   std::uint64_t back_to_logic = 0;      // row 212: asked back to a game whose logic made it
@@ -890,6 +944,9 @@ struct Stats {
   std::uint64_t hv_start_refused = 0;     // HV_SETUP Start while the preflight fails (design-hv-setup-menu-0144)
   std::uint64_t hv_takes = 0;
   std::uint64_t hv_take_refused = 0;
+  std::uint64_t hv_raises = 0;            // RAISE_ASK allowed and paid
+  std::uint64_t hv_raise_refused = 0;     // answered with a reason
+  std::uint64_t hv_raise_dropped = 0;     // within a second of that player's last one: no answer
   std::uint64_t kept_by_possession = 0;   // a hand-over refused: a Villain holds the enemy
   std::uint64_t horse_hits_relayed = 0;   // HORSE_HIT passed on to the horse's player
   std::uint64_t horse_hits_dropped = 0;   // no fresh ride, other scene, ridden with PvP off, to itself
@@ -898,8 +955,11 @@ struct Stats {
   std::uint64_t pvp_results_dropped = 0;  // no strike in flight with that attacker and seq
   std::uint64_t handover_chased = 0;      // asked because a copy chased its player
   std::uint64_t handover_back_held = 0;    // not handed back so soon (handover_back_us)
+  std::uint64_t handover_failed = 0;       // asked on: the new owner never sampled it (handover_failed_us)
   std::uint64_t fish_to_lure = 0;         // a fish asked over to the nearest lure (issue 151)
   std::uint64_t spawns_replayed = 0;      // OBJECT_SPAWN sent again to a player entering
+  std::uint64_t samples_replayed = 0;     // an object's newest state given to a player who came to it (P6, S5)
+  std::uint64_t same_scene_reloads = 0;   // a load that ended in the scene it began in: spawns replayed (0152)
   std::uint64_t owners_refreshed = 0;     // OBJECT_OWNER repeated (owner_refresh_us)
   std::uint64_t owners_held = 0;          // objects given their first owner after owner_hold_us
   std::uint64_t ownerless_taken = 0;      // an object left with no owner, given one again (adopt_ownerless)
@@ -928,6 +988,12 @@ struct Stats {
   std::uint64_t placed_announce_refused = 0;
   std::uint64_t dead_reset = 0;           // a respawn found the killed object still kept (a slower game's dying copy)
   std::uint64_t stale_scenes = 0;
+  // design-sync-smoothness-0152 P2: an order-free PLAYER_SAMPLE or OBJECT_SAMPLE older than its stream's newest (late):
+  // a player's relayed but not taken as where it is; an object's not taken nor relayed.
+  std::uint64_t late_samples = 0;
+  // design-boss-copies-0152 P5: OBJECT_POSEs passed on, and those left out over object_pose_relay_bytes_per_second.
+  std::uint64_t object_poses_relayed = 0;
+  std::uint64_t object_poses_capped = 0;
   // fix-scene-relay-order-0143: a DUNGEON_EVENT, SWITCH_STATE, PLATFORM_CLOCK or PLATFORM_COUNTER naming a scene its
   // sender had left when it came (late), so dropped; and one sent again to a player who came into its scene within
   // scene_relay_late_us of it.
@@ -1029,7 +1095,10 @@ class Session {
   // the others as left, or as timed out when nothing was heard from them for
   // half the silence timeout or more (ENet does not say which it was).
   // `link` (the transport's view: round trip, loss) goes into the log line.
-  void disconnected(ConnectionId id, std::uint64_t now_us, const std::string& link = {});
+  // `drop` (net::is_drop_code): the transport does know that it was no leave (the server dropped it, or its game said it
+  // joins again by itself): timed out however recently it was heard, so all that waits for a lost connection's rejoin
+  // (old password, a missed host load, its room, its Steam way) waits for this one too.
+  void disconnected(ConnectionId id, std::uint64_t now_us, const std::string& link = {}, bool drop = false);
 
   // Timeouts and the server's own PINGs. Call often (every few ms).
   // stood_still_us (fix-net-stall-drop-0143): how late this round began (the server's thread stood still: a long load,
@@ -1086,17 +1155,18 @@ class Session {
   bool pvp() const { return pvp_; }
   // Whether players are told to wait for the party now (config.party_wait, then the host's PARTY_WAIT_MODE).
   bool party_wait() const { return party_wait_; }
+  // Whether the fights' multiplayer changes are on now, and the fights whose values are fixed.
+  bool enhance() const { return enhance_; }
+  std::size_t enhance_fights() const { return enhance_fights_.size(); }
   // Down but not out now (config.dbno, then the host's DBNO_MODE).
   const protocol::DbnoMode& dbno() const { return dbno_; }
   // The difficulty in force now, as every player has been told (DIFFICULTY).
   protocol::Difficulty difficulty() const;
   // The session's choice now (the room list's listing shows it: protocol/difficulty.hpp with_listed_difficulty).
   const protocol::DifficultyChoice& difficulty_choice() const { return difficulty_; }
-  // (Navi) New Game+: the hosting game's level (protocol/difficulty.hpp
-  // ngplus_difficulty), on top of the difficulty in force; a change is told
-  // to everyone at once. 0: none. Only the in-game host's server sets it.
-  void set_ngplus(std::uint8_t level);
-  std::uint8_t ngplus() const { return ngplus_; }
+  // (Navi) New Game+: the host's level, its MOD_DATA "coop" "ngplus" (protocol/difficulty.hpp ngplus_difficulty), on
+  // top of the difficulty in force. 0: none, no host, or a server with no hosting game (nobody holds a host's powers).
+  std::uint8_t ngplus_now() const;
   // The join password from now on: a player who joins after this needs the new
   // one; players already in keep their keys and stay in. A player who was in at
   // the change and drops keeps a way back: its game still knows the password it
@@ -1157,6 +1227,9 @@ class Session {
     double object_budget = 0;  // row 405: channel 4's own (object_samples_per_second)
     double voice_budget = 0;
     double cosmetic_budget = 0;  // LINK_SOUND, LINK_EFFECT, EMOTE (cosmetic_per_second)
+    double object_pose_budget = 0;        // OBJECT_POSE messages (object_poses_per_second)
+    double object_pose_relay_budget = 0;  // the bytes its OBJECT_POSEs may still take of our upload
+    std::uint64_t object_pose_relay_us = 0;
     // Proximity voice: the speakers this player hears now, by number, and
     // when each one's last frame was passed on (voice_max_speakers).
     std::map<std::uint8_t, std::uint64_t> voices_heard;
@@ -1202,6 +1275,17 @@ class Session {
     std::uint8_t bans_sent_flags = 0;
     // A kept ban found it after it joined (its proven Steam way): taken out at the next tick (run_auto_kicks).
     bool ban_out = false;
+    // design-rehost-newer-save-0153: the saves it offered the host (SAVE_OFFER, kMaxSaveOffers), and for each what the
+    // host's Take lets it send (on_offered_part): that save's parts, in order, until `open_until`.
+    struct SaveOffered {
+      std::uint32_t id = 0;
+      std::uint32_t size = 0;
+      std::uint32_t crc = 0;
+      std::uint8_t takes = 0;         // the host's takes so far (kMaxSaveTakes)
+      std::uint64_t open_until = 0;   // 0: nothing may be sent
+      std::uint16_t next = 0;         // the part that comes next
+    };
+    std::vector<SaveOffered> save_offers;
     // While awaiting_proof or held: the HELLO to admit; the nonce it was sent.
     std::optional<protocol::Hello> pending_hello;
     // While held: its knock (JOIN_KNOCK) and since when it waits.
@@ -1221,6 +1305,17 @@ class Session {
     // HELLO: the token its REJOIN_CLAIM showed, if any.
     protocol::RejoinTokenBytes rejoin_token{};
     std::optional<protocol::RejoinTokenBytes> rejoin_claim;
+    // fix-rejoin-token-half-join-0153: the token this rejoin showed. Its game may never get the WELCOME and REJOIN_TOKEN
+    // sent to it and then shows this one again, so both stand for this player until the game is known to have them
+    // (note_got_in): its own PING (sent only after its WELCOME) and a PONG (our PINGs start after the token, on the same
+    // ordered channel). Either alone is no proof. None: a first join, or known.
+    std::optional<protocol::RejoinTokenBytes> shown_token;
+    bool ping_seen = false;
+    bool pong_seen = false;
+    // While shown_token is set: since when its game may have missed the group's state, and the last host load it had
+    // then (what the rejoin before this one, or this one, found).
+    std::uint64_t missing_since = 0;
+    std::uint32_t missing_acked = 0;
     // Once joined: the join password its game proved (the session's, or an old
     // one on a rejoin): what that game tries again when it drops.
     std::string proved_password;
@@ -1235,6 +1330,8 @@ class Session {
     std::uint64_t active_at = 0;
     std::optional<protocol::Vec3> active_place;
     std::string nickname;
+    // The enemy files its HELLO named (protocol 31); the host's are what a joiner's are checked against.
+    std::optional<protocol::EnemyFiles> enemies{};
     // Its last MOD_LIST, with its number (docs/protocol.md, "Mods").
     std::optional<protocol::ModList> mods;
     std::uint64_t mods_differ_since = 0;  // mods gate: when its list was first seen to differ from the host's; 0 none
@@ -1257,13 +1354,17 @@ class Session {
     protocol::spawn_guard::Budget spawn_budget;
     std::uint64_t spawn_refused_logged_us = 0;
     std::uint64_t spawn_refused_unlogged = 0;
-    // Item 3: its DROP_SPAWNs' and its room events' (DUNGEON_EVENT, SWITCH_STATE, STORY_END) rates, and every refusal
+    std::uint64_t made_clash_logged_us = 0;  // its last 'made spawn refused:' line (note_made_clash)
+    // Item 3: its DROP_SPAWNs' and its room events' (DUNGEON_EVENT, SWITCH_STATE, STORY_END, STORY_RUNS) rates, and every refusal
     // of the guard it took (spawns, drops, floods, unkept boss deaths), for moderation (guard_refusals).
     protocol::spawn_guard::Rate drop_rate;
     protocol::spawn_guard::Rate room_event_rate;
     protocol::spawn_guard::Rate world_rate;
     protocol::spawn_guard::MoveBudget world_moves;  // fix-regress-hookshot-0144: per moving object
     protocol::spawn_guard::Rate placed_announce_rate;
+    // fix-placed-announce-residual-0152: the placed objects it listed since it entered its scene (at most
+    // kPlacedVisitMax), each with the name its announce was taken with ("" none yet).
+    std::map<protocol::ObjectId, std::string> placed_visit;
     std::uint64_t guard_refused = 0;
     std::deque<std::pair<std::string, std::string>> mod_data_held;
     // The scene the player is in, from its latest OBJECT_PRESENT or
@@ -1271,6 +1372,10 @@ class Session {
     std::string scene;
     // The scene each of its two streams said last (see stale_scene).
     std::string sample_scene;
+    // design-sync-smoothness-0152 P2: its newest PLAYER_SAMPLE taken (protocol::late_stamp).
+    protocol::SampleTime newest_sample;
+    // fix-late-stamp-title-0152: when its game last said it is on the title (an empty OBJECT_PRESENT; 0: never).
+    std::uint64_t title_us = 0;
     std::string present_scene;
     // fix-scene-relay-order-0143: the newest scene it has named in any message (a sample, OBJECT_PRESENT, a scene
     // relay), as they came, and the one before it. A scene relay naming the newest is its own even before the first
@@ -1315,6 +1420,7 @@ class Session {
     std::deque<std::uint64_t> horse_hit_times;
     // CHAT and WHISPER: when its last lines came (the last kChatWindowUs).
     std::deque<std::uint64_t> chat_times;
+    std::optional<std::uint64_t> report_offer_us{};  // when its last REPORT_OFFER was relayed
     // As a victim: strikes relayed to it and not answered yet. A PVP_RESULT
     // is relayed only for one of these, once.
     struct PvpPending {
@@ -1344,6 +1450,15 @@ class Session {
     protocol::DbnoState dbno = protocol::DbnoState::up;
     // It entered a scene and has not been sent that scene's spawns yet.
     bool replay_due = false;
+    // design-sync-smoothness-0152 P6 (replay_sample): when its current window began (0: none) and the samples in it.
+    std::uint64_t replay_window_at = 0;
+    std::size_t replay_window_sent = 0;
+    // fix-trial-down-adult-0152: the scene it was in when its PLAYER_STATUS loading began ("" while not loading). A
+    // load that ends in that same scene (a reload: the Trial's Adult Link pick, Character Select, a save load) made
+    // its game forget every copy, but no scene change tells the server: its spawns are replayed as for an entry.
+    std::string load_scene;
+    bool loading_seen = false;
+    bool reload_pending = false;  // its load ended; set_scene judges the first scene it names after it
     std::uint64_t owners_told_at = 0;
     // Its latest FISH_LURE (issue 151): each fish it has loaded and how near
     // its own lure is; lures_at 0: none yet.
@@ -1360,12 +1475,22 @@ class Session {
     // Phase 2: 0 at join, raised by its claim (the number its game had in this room) and its ack after the snapshot;
     // joined_us: when it joined, the start of reset_fence_us for loads made before (a guest's game only acks then).
     std::uint32_t load_acked = 0;
+    bool room_wait = false;  // its FLAG_LOAD and snapshot wait for the host's game id (Session::judge_game)
+    bool load_resent = false;  // given a load it missed (resync_rejoiner), under a number its snapshot's ack covers too
     std::uint64_t joined_us = 0;
+    std::uint32_t resets_in = 0;  // as host: its FLAG_RESETs the server took on this connection (FlagDelta::load)
     // The boss room its game says it is in (BOSS_ROOM; coop_boss.h's index),
     // and the BOSS_DIFFICULTY it was last told. boss_room_of: that room's scene (BOSS_ROOM's), so a scene change
     // into it keeps the room (issue 402: a load into the boss room sends BOSS_ROOM before the first sample).
     std::optional<std::uint8_t> boss_room;
     std::string boss_room_of;
+    // The fights its game says it is in (ENHANCE_FIGHT, from start to over). A start can come before the server knows
+    // where the player is: it waits here for the place.
+    struct EnhanceAsk {
+      protocol::EnhanceFight start;
+      bool hurt = false;
+    };
+    std::map<std::pair<protocol::EnhanceKind, std::uint64_t>, EnhanceAsk> enhance_asks;
     protocol::BossDifficulty boss_told;
     // The Lobby: the player key its HELLO had (none: an old build). While
     // held: the one it came with.
@@ -1391,6 +1516,11 @@ class Session {
     // Every player who gave it up, and when (report 138: with 3 or 4 players
     // an enemy went round P2, P3, P4, P2 ... when only the last one was kept).
     std::map<ConnectionId, std::uint64_t> gave_up;
+    // Failed hand-overs: who was given it and never sampled it, and until when it is not given back (handover_bar_us).
+    // One that samples it later is taken out; one still in it is never tried again by the failed hand-over rule.
+    std::map<ConnectionId, std::uint64_t> barred;
+    std::uint64_t runs_since = 0;   // the owner's game lists it, is not busy and is near since; 0: not known (failed_handover)
+    std::uint64_t listed_at = 0;    // the owner's last OBJECT_PRESENT with it since the hand-over; 0: none
     // fix-lost-kill-split-0143: the last DAMAGE each player sent on it, passed on to its owner (kill_claim_us).
     std::map<ConnectionId, std::uint64_t> hit_by;
     std::uint64_t changed_at = 0;  // the last change of owner; 0: never
@@ -1470,6 +1600,12 @@ class Session {
     std::uint64_t hit_at = 0;
     std::uint64_t hero_hit_at = 0;  // a Hero's DAMAGE on it while a Villain is in it; 0: none
     std::uint64_t owner_hit_at = 0;  // the owner's own hit (its samples' life fell); 0: none
+    // design-sync-smoothness-0152 P2: the newest OBJECT_SAMPLE taken, its epoch and stamp (protocol::late_stamp).
+    std::uint16_t sample_epoch = 0;
+    std::uint64_t sample_us = 0;
+    // The same for its newest OBJECT_POSE.
+    std::uint16_t pose_epoch = 0;
+    std::uint64_t pose_us = 0;
     std::uint64_t orphan_since = 0;  // a made enemy its owner stopped listing
     std::uint64_t first_at = 0;      // when it was first listed or spawned (part_fresh_us)
     // Row 149 (boss_stall_us): the owner's move in its samples (animation,
@@ -1513,6 +1649,7 @@ class Session {
       // fix-dodongo-roll-0144: stuns by a copy kept with the owner by its row (TurnRule::stun_stays): the owner's game
       // replays them. one_owner_said: its log line said this fight.
       std::uint32_t kept_one_owner = 0;
+      std::uint32_t kept_unreplayed = 0;  // of those, with no hit record: nothing to replay, that stun is lost
       bool one_owner_said = false;
       std::uint64_t said_at = 0;
       bool changed = false;  // since its last line
@@ -1593,6 +1730,8 @@ class Session {
   void on_flag_set(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t received_us);
   void on_flag_state(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
   void on_flag_load(Connection& c, const protocol::FlagLoad& load);
+  void on_flag_delta(ConnectionId id, Connection& c, protocol::FlagDelta delta);
+  void on_flag_delta_ack(ConnectionId id, protocol::FlagDeltaAck ack);
   void on_flag_snapshot(ConnectionId id, Connection& c, const protocol::FlagSnapshot& part);
   // The host loaded a save (its FLAG_RESET; docs/flags.md, "Saves"). Every
   // session-wide state kept outside the flag table that the host's save
@@ -1600,6 +1739,12 @@ class Session {
   // breaks, the kills-late dead list, ...). Called once per FLAG_RESET.
   void on_host_reset(const std::vector<protocol::FlagEntry>& flags, std::uint32_t load, std::uint64_t now_us);
   void on_save(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
+  // A guest's newer save (design-rehost-newer-save-0153): what one connection may offer, and send once it is taken.
+  static constexpr std::size_t kMaxSaveOffers = 2;
+  static constexpr std::uint8_t kMaxSaveTakes = 2;   // (the second: the first did not arrive whole)
+  static constexpr std::uint64_t kSaveTakeWindowUs = 60'000'000;
+  void on_save_offer(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
+  Connection::SaveOffered* offered_part(Connection& c, const protocol::SavePart& part, std::uint64_t now_us);
   // Keeps an entry in the table; false when it is new and the table is full.
   bool keep_flag(const protocol::FlagEntry& e);
   void send_snapshot(ConnectionId to);
@@ -1610,6 +1755,11 @@ class Session {
   void on_damage(ConnectionId id, Connection& c, protocol::Damage& d, std::uint64_t now_us);
   void on_pvp_mode(ConnectionId id, Connection& c, const protocol::PvpMode& m);
   void on_party_wait_mode(ConnectionId id, Connection& c, const protocol::PartyWaitMode& m);
+  void on_enhance_mode(ConnectionId id, Connection& c, const protocol::EnhanceMode& m);
+  void on_enhance_fight(ConnectionId id, Connection& c, const protocol::EnhanceFight& m);
+  void judge_enhance_fight(ConnectionId id, const Connection& c, const protocol::EnhanceFight& m, bool hurt);
+  void judge_enhance_asks(ConnectionId id, const Connection& c);  // its place changed: the fights it waits for
+  void prune_enhance_fights();
   void on_difficulty(ConnectionId id, Connection& c, const protocol::Difficulty& m);
   // After a join or a leave: the automatic scaler's new values, to everyone
   // but `except` (the joiner, told already; the leaver). Nothing when the
@@ -1625,6 +1775,10 @@ class Session {
   std::size_t counted_players(std::uint8_t boss_room) const;
   void on_boss_hit(const Connection& c);
   void tell_boss_difficulty();
+  // A scene's enemy count, one for every game in it (docs/protocol.md, "Difficulty", SCENE_ENEMIES).
+  bool fix_scene_enemies(const std::string& scene);
+  void fix_all_scene_enemies();
+  void tell_scene_enemies(ConnectionId id, const Connection& c);
   void on_mods(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
   // Seed gate (SessionConfig::seed_gate): the gate for a joiner against the host now; what REFUSED wrong_world says of
   // the host; the joiners who wait for the host's seed check, admitted or refused again (after the host's MOD_LIST,
@@ -1653,6 +1807,12 @@ class Session {
   std::string lobby_id(const std::string& nickname, const std::optional<protocol::PlayerKey>& key,
                        std::optional<ConnectionId> parent, std::uint8_t seat) const;
   std::string lobby_id(const Connection& c) const;
+  // Heroes vs Villains: what proves this player on a rejoin, as the rejoin itself does: its player key and `token` (its
+  // connection's rejoin token when it leaves, with the one it showed if its game may still hold that; the one it claims
+  // when it joins).
+  static HvWho hv_who(const std::optional<protocol::PlayerKey>& key,
+                      const std::optional<protocol::RejoinTokenBytes>& token,
+                      const std::optional<protocol::RejoinTokenBytes>& shown = {});
   // Whether this player may use the host's powers over the session (SessionConfig::dedicated: nobody may).
   bool hosts_rules(ConnectionId id) const { return !config_.dedicated && host_ && *host_ == id; }
   // fix-public-automod-0144: whether the server moderates by itself (auto-kick, /votekick): a public or dedicated game.
@@ -1739,7 +1899,13 @@ class Session {
   void on_pvp_hit(ConnectionId id, Connection& c, protocol::Message& message, std::uint64_t now_us);
   // Heroes vs Villains (docs/heroes-villains.md): sides, takes and rounds in hv_.
   void on_possess_ask(ConnectionId id, Connection& c, const protocol::PossessAsk& m, std::uint64_t now_us);
-  void hv_send(const HvResult& r);
+  void on_raise_ask(Connection& c, const protocol::RaiseAsk& m, std::uint64_t now_us);
+  // Its own game's BOSS_ROOM says it is in a boss room of its scene now.
+  static bool in_boss_room(const Connection& c, std::uint64_t now_us);
+  // Then the difficulty, when the number of Villains changed (hv_tell_count). `count` false: the caller tells it after
+  // the stage, since each game counts the Heroes by the stage it knows.
+  void hv_send(const HvResult& r, bool count = true);
+  void hv_tell_count();
   // Heroes vs Villains setup (design-hv-setup-menu-0144): the preflight from what the server holds, sent to all on a
   // change while staged or started (at most once a second); the stage to all when it changed; the host's HV_SETUP.
   protocol::HvPreflight hv_check() const;
@@ -1782,6 +1948,7 @@ class Session {
                 std::uint64_t now_us);
   void forget_empty_world(const std::string& scene);
   void forget_empty_dead(const std::string& scene);
+  void forget_empty_enemies(const std::string& scene);
   // A scene a player dropped from: kept until drop_kept_ says (scene_kept), even if the others walk out.
   void keep_dropped_scene(const std::string& scene, std::uint64_t now_us);
   void forget_dropped_scene(const std::string& scene);
@@ -1800,6 +1967,15 @@ class Session {
                  std::uint64_t now_us);
   // Sends a player who entered a scene the OBJECT_SPAWNs still alive in it.
   void replay_spawns(ConnectionId id, const Connection& c);
+  // The state of `o` for a player whose game just listed it (design-sync-all-0152 S5): its owner's newest sample of this
+  // ownership, without what was said once; of a boss or its part only where it is, its life and its animation. None: not
+  // sampled yet, dying, or that player had kSampleReplaysMax of them in this window.
+  std::optional<protocol::ObjectState> entry_state(Connection& c, const Object& o, std::uint64_t now_us);
+  // It is a boss or a battle manager, or a part of one.
+  bool boss_or_part(const Object& o) const;
+  // That state in an OBJECT_SAMPLE of its own (design-sync-smoothness-0152 P6; only with SessionConfig::entry_state off).
+  void replay_sample(ConnectionId id, Connection& c, const protocol::ObjectId& oid, const Object& o,
+                     std::uint64_t now_us);
   // The player no longer has the object loaded (unload, scene change, leave):
   // what it owns goes to another player who has it; a made object nobody
   // else has is removed, a placed one forgotten.
@@ -1825,6 +2001,7 @@ class Session {
   // owner is kept while fit (even out: not with 2+ while a fit player holds none); at the part's own attack end,
   // after its root's turn_rule count and time, it goes round; unfit or no owner: the fewest held, nearest, lowest
   // number; nobody fit: the root's owner. Never tied to the root's owner otherwise. to: none when no root.
+  bool group_wait(const Object& o) const;
   boss_parts::Pick part_owner(const Object& o, ConnectionId owner, std::uint64_t now_us) const;
   // Its probe line: `boss part: <root actor> part <member actor> -> player <n> (<why>)`, one per hand-over asked.
   void log_part_move(const Object& o, ConnectionId to, const std::string& why);
@@ -1920,6 +2097,8 @@ class Session {
   bool keeps_busy(Object& o, const Connection& owner, bool owner_cut, std::uint64_t now_us);
   // boss_one_owner: whether a boss root's fight began (marks Object::one_owner_fight); false with the key off.
   bool one_owner_fight(Object& o, ConnectionId owner, std::uint64_t now_us);
+  // The same as the last tick left it, marking nothing: a boss root in a begun fight keeps its owner through a stun.
+  bool begun_fight(const Object& root) const;
   // fix-boss-sync-0144: a refused boss stun asked again (Object::stun_retry, boss_stun_retry_us); true: asked now.
   bool retry_boss_stun(const protocol::ObjectId& oid, Object& o, std::uint64_t now_us);
   // The same for the owner of a boss or of an enemy in its fight, sooner (fight_owner_dead_us, fight_owner_paused_us).
@@ -1937,6 +2116,9 @@ class Session {
   // Row 306: a game whose own Link holds this non-boss object (object_presence::grabbed_here on it: a carried Cucco
   // or child Ruto) while its owner's does not. None while its owner holds it too.
   std::optional<ConnectionId> carry_owner(const Object& o, ConnectionId owner) const;
+  // fix-trial-props-host-reload-0152: the player a Trial run's chest or pot belongs to: the host, whose run it is (a
+  // new host takes the run over with it). None: no such prop, or no host is in.
+  std::optional<ConnectionId> prop_keeper(const Object& o) const;
   bool unfit_fight_owner(const Connection& c, std::uint64_t now_us) const;
   // A boss's owner in a cutscene of its own for fight_owner_cutscene_us while the boss plays none of its own, is in
   // no attack, holds no Link of that game and has held one move that long (its AI stands in that event).
@@ -1965,6 +2147,10 @@ class Session {
   // owner that lately and its owner still stands within handover_chase_m of
   // it (the sticky target, report 138 / row 71).
   bool hands_back_soon(const Object& o, ConnectionId to, std::uint64_t now_us);
+  // `id` was given `o` lately and never sampled it (handover_bar_us). Not while the owner failed too: nobody runs it.
+  static bool barred(const Object& o, ConnectionId id, std::uint64_t now_us);
+  // Its owner got it by a hand-over, its game runs and lists it, and no sample came for handover_failed_us.
+  bool failed_handover(Object& o, const Connection& owner, std::uint64_t now_us) const;
   // The game that has said longest (at least handover_chased_us) that its
   // copy of `o`, or of one of its members, chases its Link; not the owner.
   // with_unready: a game whose intro has not played counts too (row 303's pre-battle wait only).
@@ -1984,16 +2170,40 @@ class Session {
                      std::uint8_t channel, const protocol::Message& m);
   std::optional<ConnectionId> connection_of(std::uint8_t number) const;
   // cosmetic: LINK_SOUND, LINK_EFFECT, EMOTE (cosmetic_per_second's budget).
-  bool within_rate(Connection& c, std::uint8_t channel, std::size_t bytes, std::uint64_t now_us, bool cosmetic = false);
+  bool within_rate(Connection& c, std::uint8_t channel, std::size_t bytes, std::uint64_t now_us, bool cosmetic = false,
+                   bool object_pose = false);
+  void on_object_pose(ConnectionId id, Connection& c, std::uint8_t channel, protocol::ObjectPose& pose,
+                      std::uint64_t now_us);
   void count_rate_limited(const Connection& c, const protocol::Message& message);  // row 405: stats_.rate_limited(_by)
   // why: more for the server's log (which version is older), or empty.
   void refuse(ConnectionId id, Connection& c, protocol::RefuseReason reason,
               std::uint64_t now_us, const std::string& why = {},
-              std::optional<protocol::JoinWorld> world = std::nullopt);
+              std::optional<protocol::JoinWorld> world = std::nullopt, bool logged = true);
+  // fix-version-mismatch-told-0152: a game refused for its version (or its game build) may knock again and again, and
+  // joining again cannot help. The log says it once per player name and version, with a count of the rest; the hosting
+  // player's chat says `line` ("" nothing) once. A dedicated server has no host to tell: its log, once per
+  // kVersionToldUs. `name` came before any password: checked, and the chat lines are capped.
+  struct VersionTold {
+    std::uint64_t since = 0;
+    std::uint32_t again = 0;  // refusals since the last log line
+    bool said = false;        // the host's chat has it
+    protocol::RefuseReason reason{};
+  };
+  // True the first time (the log line is due).
+  bool tell_version_once(protocol::RefuseReason reason, const std::string& name, const std::string& version,
+                         const std::string& line, std::uint64_t now_us);
+  void refuse_version(ConnectionId id, Connection& c, protocol::RefuseReason reason, std::uint64_t now_us,
+                      const std::string& why, const protocol::Hello& hello);
+  // The counts due (`all`: every one now, the session is empty).
+  void count_version_refusals(std::uint64_t now_us, bool all = false);
+  std::map<std::string, VersionTold> version_told_;
+  std::uint64_t version_chats_since_ = 0;
+  std::uint32_t version_chats_ = 0;
   // `why` goes into the log line: every drop says its reason.
   void remove_player(ConnectionId id, protocol::LeaveReason reason, std::uint64_t now_us,
                      const std::string& why = {});
   std::optional<ConnectionId> holder_of(const std::string& nickname) const;
+  // `preferred` when free, else the lowest; a held seat's number only when no other is free (the caller ends the hold).
   std::uint8_t free_number(std::uint8_t preferred = 0) const;
   std::uint8_t max_players() const;  // config_.max_players, 1 to kMaxPlayers
 
@@ -2010,7 +2220,9 @@ class Session {
   void log(const std::string& line) const;
   // fix-spawn-grief-0144: whether the host's Trial of Courage run is on (its MOD_DATA "coop" "trial_run").
   bool trial_run_on() const;
+  void log_ngplus();   // (Navi) New Game+: a log line when ngplus_now() moved
   // fix-spawn-grief-0144: a made OBJECT_SPAWN's check (spawn_guard): false = refused, counted, logged once a minute.
+  void note_made_clash(Connection& c, const protocol::ObjectSpawn& spawn, const std::string& scene, std::uint64_t now_us);
   bool spawn_allowed(Connection& c, const protocol::ObjectSpawn& spawn, protocol::spawn_guard::Kind kind,
                      std::uint64_t now_us);
   // One refusal of the guard: counted on the player (guard_refusals) and logged once a minute per player.
@@ -2036,6 +2248,10 @@ class Session {
   // The client a joiner runs, for the server's log (docs/crossplay.md): its HELLO's build_id, printable ASCII only, at
   // most 48 characters; "unnamed" when none.
   static std::string client_label(const std::string& build_id);
+  // Version refusals (tell_version_once):
+  static constexpr std::uint64_t kVersionToldUs = 600'000'000;  // 10 minutes
+  static constexpr std::size_t kMaxVersionTold = 32;            // names kept; those past it share one entry, untold
+  static constexpr std::uint32_t kMaxVersionChats = 4;          // host chat lines per kVersionToldUs
 
  private:
   SessionConfig config_;
@@ -2154,6 +2370,9 @@ class Session {
   // Wait for the party now, as pvp_ (docs/party-wait.md).
   bool party_wait_ = false;
   std::uint8_t party_wait_set_by_ = 0;
+  // The fights' multiplayer changes now, as party_wait_.
+  bool enhance_ = false;
+  std::uint8_t enhance_set_by_ = 0;
   // Down but not out now: config_.dbno until the host changes it; back to
   // it when the session empties.
   protocol::DbnoMode dbno_;
@@ -2174,7 +2393,7 @@ class Session {
   // fight closes kLedgerAfterEndUs after the first outro_end (at most kLedgerOutroMaxUs after the death) with one
   // "boss end:" line and a "missing" line per player that lacks one, when 2+ players were in it. Intro and beaten are
   // judged only where a BOSS_ROOM of it came (Ganondorf and Ganon have no room: their death alone). A player who
-  // leaves is dropped from it. Closed bosses take nothing more until the host loads a save or the session empties.
+  // leaves is dropped from it (ledger_left: with its "missing" line when the fight was only kept open for its scene). Closed bosses take nothing more until the host loads a save or the session empties.
   // bsc-scenes-fix-close-0144: in a fight with a room, a player is judged only when in the fight at its death: its
   // last BOSS_ROOM before the death was not "left" (it walked out, died out of it, or never came past the dungeon's
   // other rooms), or its game ran the death (outro). The others are counted "away" on the end line, no missing line
@@ -2183,20 +2402,32 @@ class Session {
     struct Mark {
       bool intro = false, outro = false, beaten = false;
       bool room = false;  // a BOSS_ROOM of it came from this player
-      bool away = false;  // its last BOSS_ROOM before the death was "left"
+      bool away = false;  // its last BOSS_ROOM before the death was "left", or its first came after the death
+      std::uint64_t scene_us = 0;  // its longest in_cutscene since the death (a talk or an item get sets it too)
     };
     std::string scene;          // BOSS_ROOM's dungeon, else BOSS_SCENE's scene
     bool room = false;          // a BOSS_ROOM of it came
     std::uint64_t close_at = 0;  // 0: no proven death yet
+    std::uint64_t death_at = 0;  // the first outro_start (or outro_end) heard
+    std::uint64_t wait_until = 0;  // not closed before this either: a player's scene still runs
     std::map<std::uint8_t, Mark> players;  // by player number
   };
   static constexpr std::uint64_t kLedgerAfterEndUs = 30'000'000;
   static constexpr std::uint64_t kLedgerOutroMaxUs = 120'000'000;
+  // fix-deku-tree-missing-outro-0152: a player's game says its end when its own death scene is over, so the fight is
+  // not closed while a player with something missing is still in a cutscene (PLAYER_STATUS), nor in the settle time
+  // after it (its messages are on their way; kGoneSettleUs of the hook is 2 s), at most kLedgerSceneMaxUs.
+  static constexpr std::uint64_t kLedgerSettleUs = 5'000'000;
+  static constexpr std::uint64_t kLedgerSceneMaxUs = 300'000'000;
   static constexpr std::size_t kMaxLedgers = 16;
   static constexpr std::uint8_t kLedgerRooms = 8;  // BOSS_ROOM rooms that are BOSS_SCENE's boss index
   void ledger_take(const Connection& c, const protocol::Message& message, std::uint64_t now_us);
   void ledger_close(std::uint64_t now_us);
   void ledger_forget();
+  void ledger_left(const Connection& c, std::uint64_t now_us);
+  static bool ledger_in_fight(const BossLedger& l, const BossLedger::Mark& m);
+  void ledger_missing(std::uint8_t boss, const BossLedger& l, std::uint8_t number, const BossLedger::Mark& m,
+                      std::uint8_t says, bool left);
   std::map<std::uint8_t, BossLedger> boss_ledger_;
   std::set<std::uint8_t> boss_ledger_closed_;
   // Difficulty (protocol/difficulty.hpp): the lobby's (SessionConfig::difficulty, automatic by default) until the
@@ -2208,7 +2439,24 @@ class Session {
   protocol::DifficultyValues difficulty_told_;
   // The boss fights on now: boss room -> the players counted at its first hit.
   std::map<std::uint8_t, std::size_t> boss_fights_;
-  std::uint8_t ngplus_ = 0;  // (Navi) New Game+ level (set_ngplus)
+  // The fights on now with their multiplayer values (ENHANCE_FIGHT): made by the first game that asked, kept until
+  // every game that asked has said it is over, left the place or left the session.
+  struct EnhanceKey {
+    std::string scene;  // empty for a boss room
+    protocol::EnhanceKind kind{};
+    std::uint64_t id = 0;
+    auto operator<=>(const EnhanceKey&) const = default;
+  };
+  struct EnhanceValues {
+    bool on = false;
+    std::uint8_t players = 1;
+    bool open = false;  // the option is on, one player so far, no life lost yet: the next one in turns the changes on
+    std::set<ConnectionId> games;
+  };
+  static constexpr std::size_t kMaxEnhanceFights = 256;
+  static constexpr std::size_t kMaxEnhanceAsks = 64;  // of one game
+  std::map<EnhanceKey, EnhanceValues> enhance_fights_;
+  std::uint8_t ngplus_logged_ = 0;  // (Navi) the New Game+ level the log said last (log_ngplus)
   // The host's last MOD_SETTINGS (docs/protocol.md, "Mods"): kept when the
   // host leaves until the new host sends its own; forgotten when the session
   // empties.
@@ -2234,6 +2482,33 @@ class Session {
   std::map<protocol::FlagKey, ResetFence> reset_fence_;
   std::uint32_t room_id_ = 0;   // this session's random id (FLAG_LOAD's room), never 0
   std::uint32_t load_seq_ = 0;  // the last load number given (one per relayed FLAG_RESET message)
+  // fix-owed-counts-next-group-0152: the game id the last host named (MOD_SETTINGS, coop / game), "" none; kept over an
+  // emptied session. game_wait_: the first host after one has not named its game yet. Another id than last_game_: a new
+  // room, with the load numbers, the fence and count_seen_ started again (new_room).
+  std::string last_game_;
+  bool game_wait_ = false;
+  static constexpr std::uint64_t kRoomWaitUs = 5'000'000;  // a guest waits at most this long for it
+  void judge_game(const std::string& game);
+  void new_room();
+  void send_room(ConnectionId id);  // FLAG_LOAD (not to a split-screen player) and the join snapshot
+  // design-progress-loss-0152 phase 3: each game's changes of each count (FlagDelta stream, key): the last one settled,
+  // and the last one the others were told of (FLAG_ORIGIN). Kept over a host change and an emptied session, so a change
+  // sent again is never added twice; the oldest go past kMaxCountStreams.
+  struct CountSeen {
+    std::uint32_t settled = 0;
+    std::uint32_t told = 0;
+  };
+  using CountStream = std::pair<std::uint64_t, protocol::FlagKey>;
+  static constexpr std::size_t kMaxCountStreams = 4096;
+  std::map<CountStream, CountSeen> count_seen_;
+  std::deque<CountStream> count_order_;
+  CountSeen& count_seen(std::uint64_t stream, const protocol::FlagKey& key);
+  // The host's whole table is in (its snapshot or a FLAG_RESET since it hosts): only then is a player's count change
+  // passed to it. One that came before would be overwritten by the server's answer to that table.
+  bool host_table_in_ = false;
+  void set_host(std::optional<ConnectionId> id);
+  // The count's total as the server has it, as an ack's entry.
+  protocol::FlagEntry count_total(const protocol::FlagKey& key) const;
   std::set<std::uint8_t> reset_fence_logged_;  // players whose refusal was logged since the last reset
   std::set<std::uint8_t> reset_fence_timeout_logged_;  // players whose timed-out fence was logged since then
   // Shared objects, by id. Forgotten when no game has them loaded.
@@ -2252,7 +2527,7 @@ class Session {
   // sourced DROP_SPAWN (its roller); forgotten with the grass (forget_empty_grass), at most kMaxDropSources a scene.
   std::map<std::string, std::map<protocol::ObjectId, std::uint8_t>> drop_sources_;
   static constexpr std::size_t kMaxDropSources = 1024;
-  // fix-scene-relay-order-0143: DUNGEON_EVENT and SWITCH_STATE relayed in the last scene_relay_late_us, oldest first,
+  // fix-scene-relay-order-0143: DUNGEON_EVENT, SWITCH_STATE and STORY_RUNS relayed in the last scene_relay_late_us, oldest first,
   // with the players that had them (relay_to_scene, replay_scene_relays).
   struct SceneRelay {
     std::string scene;
@@ -2276,10 +2551,16 @@ class Session {
   };
   std::map<std::string, std::map<protocol::ObjectId, Dead>> dead_;
   static constexpr std::size_t kMaxDeadPerScene = 1024;
+  // The enemy count every game in a scene plans its extra enemies with (fix_scene_enemies). Kept as dead_: until
+  // nobody is in the scene. Not save state: a host's save load leaves it.
+  std::map<std::string, std::uint16_t> scene_enemies_;
   // Scenes whose last player dropped, and until when their breaks, grass and kills are kept for its rejoin
   // (drop_keep_us). At most kMaxDropKept: the one ending first goes.
   std::map<std::string, std::uint64_t> drop_kept_;
   static constexpr std::size_t kMaxDropKept = 32;
+  // P6: at most this many samples replayed to one player in a window (a full room is under 100 objects).
+  static constexpr std::size_t kSampleReplaysMax = 256;
+  static constexpr std::uint64_t kSampleReplayWindowUs = 1'000'000;
   static constexpr std::size_t kHeldHitsMax = 16;  // per object, through the owner hold
   WorldStore world_;
   std::vector<Action> actions_;
@@ -2294,7 +2575,8 @@ class Session {
   };
   std::map<std::string, WrongGuesses> wrong_guesses_;  // by guess_key
   // The host changed the join password (set_join_password): for each player in
-  // then (by its rejoin token), the password its game knows. Taken only with
+  // then, or dropped and not back yet (departed_), by its rejoin token (both,
+  // Connection::shown_token), the password its game knows. Taken only with
   // that token; a player that left or was kicked loses it; at most
   // kMaxOldPasswords, the oldest go first.
   struct OldPassword {
@@ -2311,9 +2593,28 @@ class Session {
   // when it was last heard; at most kMaxDeparted, the oldest go first; forgotten when the session empties.
   struct Departed {
     protocol::RejoinTokenBytes token{};
-    std::uint64_t last_heard = 0;
+    std::optional<protocol::RejoinTokenBytes> shown_token{};  // as Connection's: its game may still hold this one
+    std::string proved_password{};                            // as Connection's, for set_join_password
+    std::uint64_t last_heard = 0;   // (dropped with shown_token set: its missing_since)
     std::uint64_t in_since = 0;
+    std::uint32_t load_acked = 0;  // the last host load its game said it has; 0: not known
+    // design-player-left-hold-0153: its seat waits for it until then. number 0: no more (back, given away, time over);
+    // the rest of the record stays for a later return. A restarted game has no token: it is known by name, key and
+    // address together (as in admit), and gets the seat only.
+    std::uint8_t number = 0;
+    std::uint64_t until = 0;
+    std::string nickname{};
+    std::optional<protocol::PlayerKey> player_key{};
+    std::optional<std::uint32_t> address{};
+    std::string source{};   // as Connection's
   };
+  // The seat kept for this joiner, taken out of its record; 0: none.
+  std::uint8_t take_seat(const Connection& c, const std::string& nickname,
+                         const std::optional<protocol::PlayerKey>& player_key);
+  bool seat_held(std::uint8_t number) const;
+  // The hold on `number` ends without its player: the Heroes vs Villains place goes. Nothing when it is not held.
+  void end_seat_hold(std::uint8_t number, std::uint64_t now_us, const char* why);
+  void end_seat_holds(std::uint64_t now_us);  // the times that are over
   std::vector<Departed> departed_;
   static constexpr std::size_t kMaxDeparted = 64;
   // The host's last save load (its last FLAG_RESET), 0: none this session; and the BOSS_ALIVE that followed it.
@@ -2321,11 +2622,19 @@ class Session {
   std::optional<protocol::BossAlive> last_boss_alive_;
   // The host's last save sent to every guest for its load (SAVE_PART host_load), a kept load's too (row 360).
   std::uint64_t last_host_save_us_ = 0;
-  // A load this close before the player was last heard may still have been lost with its connection: made up too
-  // (all of it is the group's present state, so twice does no harm).
+  // A load this close before the player was last heard may still have been lost with its connection: made up too, unless
+  // its game said it has it (resync_rejoiner, `acked`). All of it is the group's present state.
   static constexpr std::uint64_t kLoadMissedMarginUs = 2'000'000;
-  void resync_rejoiner(ConnectionId id, const Connection& c, std::uint64_t away_since);
+  // `acked`: the last load its old connection said it has; that load is not reset a second time (a reset drops the
+  // count changes its game still owes), the rest of it is still sent.
+  void resync_rejoiner(ConnectionId id, Connection& c, std::uint64_t away_since, std::uint32_t acked);
   void forget_old_password(const protocol::RejoinTokenBytes& token);
+  void keep_old_password(const protocol::RejoinTokenBytes& token, const std::string& password);
+  // `c` left or was kicked: what it left behind at an earlier drop (it came back without that token) is no way back with
+  // an old password either. Known by its player key, or by address and name; for a kick by the address alone (a new name
+  // and key cost nothing), so someone else who dropped from there needs the new password too.
+  void forget_dropped_passwords(const Connection& c, bool kicked);
+  void note_got_in(Connection& c);  // its PING or PONG came: with both, the token it showed is spent
   static constexpr std::size_t kMaxWrongGuessAddresses = 4096;
   // Counts a wrong proof from `address`; blocks it at the limit.
   void note_wrong_password(const Connection& c, std::uint64_t now_us);

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <tuple>
 #include <utility>
 
 #include "common/logging.h"
@@ -30,7 +31,9 @@
 #include "coop_weapon_look.h"
 #include "coop_puppet.h"
 #include "coop_pvp_native.h"
+#include "coop_rogue_effects.h"
 #include "coop_rogue_effects_game.h"
+#include "coop_rogue_effects_link_game.h"
 #include "coop_rogue_items.h"
 #include "coop_rogue_items_owner.h"
 #include "coop_rogue_level.h"
@@ -137,6 +140,7 @@ struct Probe {
 struct State {
     std::mutex mutex;
     ri::Loadout loadout;
+    std::uint32_t kit_carry = 0;   // (ri::Scale's: what our kit's bonus left over of our last hit)
     std::uint64_t seed = 0;
     // What the calc thread's walk read (for the Life step).
     std::uint64_t main = 0;   // the game's main base (design-rogue-stun-burn-0145 B1: the burn look's calls)
@@ -294,7 +298,12 @@ void Walk(State& s, CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t 
         }
         if (made.count(a) == 0) {
             if (const auto* info = CoopProjectiles::Find(name)) {
-                if (s.solo) s.shots[a] = {static_cast<std::uint8_t>(CoopProjectiles::CauseOf(info->kind)), now_ms};
+                // The element is not read here: an item row knows only the bow, whatever the arrow (ItemOfCause).
+                if (s.solo) {
+                    s.shots[a] = {static_cast<std::uint8_t>(
+                                      CoopProjectiles::CauseOf(info->kind, CoopProjectiles::Element::none)),
+                                  now_ms};
+                }
                 // design-trial-weapon-looks-0144 P5: our own shot or thrown thing wears its item's look (keys started
                 // once on its own user). In a session OwnShots names ours; another player's copy never.
                 if (s.solo || CoopProjectiles::TheOwnShots().Find(a, CoopEvery::NowUs())) {
@@ -396,10 +405,9 @@ void Probes(State& s, CoopPuppet::Guest& guest) {
 
 // (s.mutex held) design-rogue-conditions-0144 CondFor: the type a cond row asks of 'actor' by its own setting; a
 // refusal (it takes neither) is logged (counted) and asks nothing.
-std::optional<int> Asked(State& s, CoopPuppet::Guest& guest, std::uint64_t actor, const ri::Strike::Cond& c,
-                         bool say = true) {
+std::optional<int> Asked(State& s, CoopPuppet::Guest& guest, std::uint64_t actor, const ri::Strike::Cond& c) {
     const auto type = ri::CondFor(c.type, [&](int t) { return CoopStatus::Takes(guest, actor, t); });
-    if (!type && say && Said(++s.cond_lines)) {
+    if (!type && Said(++s.cond_lines)) {
         LOG_INFO(Core, "coop: rogue: item {} cond {}: {} takes {}: nothing asked", c.row->id, c.type,
                  NameOf(guest, actor),
                  c.type == CoopCondProofs::kFrozen && CoopCondProofs::Live(CoopCondProofs::kStun) ? "neither it nor the stun"
@@ -408,17 +416,35 @@ std::optional<int> Asked(State& s, CoopPuppet::Guest& guest, std::uint64_t actor
     return type;
 }
 
+// (s.mutex held) The ONE start rule on our own game's enemy ('life', 'actor') for 'row' (an item row's cond, an area's:
+// ours, solo, or another player's on our enemy): the type its own setting takes (CondFor: frozen falls back to the
+// stun; before the Gate, a refusal costs no cooldown), never while on or within the Gate's cooldown. The type: what was
+// started or refused (nullopt: it takes none).
+std::pair<ro::Outcome, std::optional<int>> StartOn(State& s, CoopPuppet::Guest& guest, std::uint64_t life,
+                                                   std::uint64_t actor, int type, std::string_view row,
+                                                   std::uint64_t now_ms) {
+    const auto t = ri::CondFor(type, [&](int k) { return CoopStatus::Takes(guest, actor, k); });
+    if (!t) return {ro::Outcome::takes_neither, t};
+    const auto cond = CoopStatus::Read(guest, actor);
+    if (!cond) return {ro::Outcome::no_component, t};
+    if ((cond->active & (1u << *t)) != 0) return {ro::Outcome::already_on, t};
+    if (!s.gate.Cond(life, false, now_ms)) return {ro::Outcome::cooldown, t};
+    return {StartCond(s, guest, actor, *t, row) ? ro::Outcome::started : ro::Outcome::no_component, t};
+}
+
+// (s.mutex held) The Life component of the walk's living enemy 'actor' (0: none).
+std::uint64_t LifeOfEnemy(const State& s, std::uint64_t actor) {
+    for (const auto& [life, a] : s.enemies) {
+        if (a == actor) return life;
+    }
+    return 0;
+}
+
 // (s.mutex held) P2: one hit on an enemy we own by a player's item: that player's cond rows (ours: our loadout; another
 // player's: its picks in MOD_DATA coop/rogue, live rows only), rolled, started on the real enemy (a living enemy of
 // the walk: never a player, a form or a body Difficulty does not count; the Gate: never while active, kCondCooldownMs).
 void OwnerCond(State& s, CoopPuppet::Guest& guest, const ro::Due& d, std::uint64_t now_ms) {
-    std::uint64_t life = 0;
-    for (const auto& [l, a] : s.enemies) {
-        if (a == d.actor) {
-            life = l;
-            break;
-        }
-    }
+    const std::uint64_t life = LifeOfEnemy(s, d.actor);
     // rca-frost-real-hit-0144 3: one counted line per due hit, always (a dead enemy's name is never read).
     char who[48];
     std::snprintf(who, sizeof who, "P%u cause %u", static_cast<unsigned>(d.player), static_cast<unsigned>(d.cause));
@@ -457,17 +483,7 @@ void OwnerCond(State& s, CoopPuppet::Guest& guest, const ro::Due& d, std::uint64
         ro::Outcome o = ro::Outcome::miss;
         std::optional<int> type;
         if (r.hit) {
-            // design-rogue-conditions-0144: what this enemy's own setting takes, before the Gate (a refusal costs no
-            // cooldown)
-            type = Asked(s, guest, d.actor, c, false);
-            const auto cond = type ? CoopStatus::Read(guest, d.actor) : std::nullopt;
-            const bool active = cond && (cond->active & (1u << *type)) != 0;
-            o = !type                                         ? ro::Outcome::takes_neither
-                : !cond                                       ? ro::Outcome::no_component
-                : active                                      ? ro::Outcome::already_on
-                : !s.gate.Cond(life, false, now_ms)           ? ro::Outcome::cooldown
-                : StartCond(s, guest, d.actor, *type, c.row->id) ? ro::Outcome::started
-                                                              : ro::Outcome::no_component;
+            std::tie(o, type) = StartOn(s, guest, life, d.actor, c.type, c.row->id, now_ms);
         }
         if (!text.empty()) text += "; ";
         text += std::string(c.row->id) + " " + std::to_string(r.chance) + "% " + (r.hit ? "hit" : "miss");
@@ -480,9 +496,112 @@ void OwnerCond(State& s, CoopPuppet::Guest& guest, const ro::Due& d, std::uint64
     say(name, text);
 }
 
+// (s.mutex held) design-cool-abilities-owner-request-0152: another player's area ability reached its copy of our enemy
+// (DAMAGE's area cause): the condition is started on the real one by StartOn's rule, when that player's picks hold a live
+// row whose area starts that type. One counted line per ask.
+void OwnerArea(State& s, CoopPuppet::Guest& guest, const ro::Due& d, std::uint64_t now_ms) {
+    const std::uint64_t life = LifeOfEnemy(s, d.actor);
+    ro::Outcome o = ro::Outcome::not_living;
+    std::string_view row;
+    if (life != 0) {
+        const auto value = CoopModData::Get(d.player, CoopModData::kCoopModId, CoopRogueLevel::kModKey);
+        const auto picks = value ? CoopRogueLevel::UnpackPicks(*value) : std::nullopt;
+        const auto theirs = picks ? ro::AllOwnedOf(*picks) : std::vector<ri::Owned>{};
+        const ra::Row* const starts = ro::AreaCondRow(theirs, d.area);
+        if (starts != nullptr) row = starts->id;
+        o = !picks              ? ro::Outcome::no_picks
+            : starts == nullptr ? ro::Outcome::no_row
+                                : StartOn(s, guest, life, d.actor, d.area, row, now_ms).first;
+    }
+    if (Said(++s.owner_lines)) {
+        LOG_INFO(Core, "coop: rogue: owner area: P{} cond {}{}{} on {}: {}", static_cast<unsigned>(d.player),
+                 static_cast<int>(d.area), row.empty() ? "" : " of ", row,
+                 life != 0 ? NameOf(guest, d.actor) : std::string("an enemy gone"), ro::OutcomeWord(o));
+    }
+}
+
+// (s.mutex held) design-trial-cool-abilities-0152 P1: the AREA carrier's condition 'type' on the enemies 'area' (their
+// (life, actor), nearest first) for 'row', as an item row's cond (StartOn). In a session an enemy another player owns
+// is its owner's to start (design-cool-abilities-owner-request-0152: CoopObjects::AskAreaCond, under the same Gate: at
+// most one ask per enemy per kCondCooldownMs, none while it shows on our copy); 'asked': those. The copy's look follows
+// its owner's. An enemy the sync does not share is nobody else's: started here (fix-area-ability-unshared-enemy-0152).
+std::size_t AreaStart(State& s, CoopPuppet::Guest& guest, std::span<const std::pair<std::uint64_t, std::uint64_t>> area,
+                      int type, std::string_view row, std::uint64_t now_ms, std::size_t& asked) {
+    std::size_t started = 0;
+    for (const auto& [life, actor] : area) {
+        if (!s.solo && CoopObjects::IsAnothersEnemy(actor)) {
+            const int shown = ri::CondFor(type, [&](int k) { return CoopStatus::Takes(guest, actor, k); }).value_or(type);
+            const auto cond = CoopStatus::Read(guest, actor);
+            if (s.gate.Cond(life, cond && (cond->active & (1u << shown)) != 0, now_ms) &&
+                CoopObjects::AskAreaCond(actor, type)) {
+                ++asked;
+            }
+            continue;
+        }
+        if (StartOn(s, guest, life, actor, type, row, now_ms).first == ro::Outcome::started) ++started;
+    }
+    return started;
+}
+
+// (s.mutex held) P1: the living enemies of the walk (s.enemies) within 'radius_dm' of 'at', nearest first, at most
+// 'most': (life, actor) and their places.
+void AreaOf(State& s, CoopPuppet::Guest& guest, const Vec3& at, std::uint32_t radius_dm, std::uint32_t most,
+            std::vector<std::pair<std::uint64_t, std::uint64_t>>& area, std::vector<Vec3>& places) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> who;
+    std::vector<Vec3> where;
+    for (const auto& [life, actor] : s.enemies) {
+        Vec3 p{};
+        if (guest.Read(actor + CoopPuppet::addr::kActorPosition, p.data(), sizeof p)) {
+            who.emplace_back(life, actor);
+            where.push_back(p);
+        }
+    }
+    for (const int i : CoopRogueEffects::AreaTargets(at, where, static_cast<float>(radius_dm) / 10.0f, most)) {
+        area.push_back(who[static_cast<std::size_t>(i)]);
+        places.push_back(where[static_cast<std::size_t>(i)]);
+    }
+}
+
 }  // namespace
 
 bool Armed() { return g_armed.load(std::memory_order_acquire); }
+
+std::size_t AreaCond(CoopPuppet::Guest& guest, std::uint64_t main, std::uint64_t link,
+                     std::span<const std::uint64_t> actors, int type, std::string_view row, std::size_t players,
+                     std::uint64_t now_ms) {
+    State& s = TheState();
+    std::lock_guard lock(s.mutex);
+    if (s.seed == 0) s.seed = SteadyMs() | 1;
+    if (main != 0) s.main = main;   // (StartCond's burn look names the scene's main)
+    s.link = link;
+    s.solo = players <= 1;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> area;
+    for (const std::uint64_t actor : actors) {
+        if (const auto life = LifeOf(guest, actor); life && life->second > 0) area.emplace_back(life->first, actor);
+    }
+    std::size_t asked = 0;
+    const std::size_t started = AreaStart(s, guest, area, type, row, now_ms, asked);
+    if (asked != 0 && Said(++s.cond_lines)) {
+        Line(s, "rogue: area " + std::string(row) + " cond " + std::to_string(type) + ": asked the owners of " +
+                    std::to_string(asked) + " enemies");
+    }
+    g_busy.store(!s.probes.empty() || s.cond_ask.has_value(), std::memory_order_release);   // (the probes' lines: Step)
+    return started + asked;
+}
+
+std::optional<ri::SwordWave> WaveOf(std::uint32_t weapon) {
+    if (!g_armed.load(std::memory_order_acquire)) return std::nullopt;
+    State& s = TheState();
+    std::lock_guard lock(s.mutex);
+    return ri::WaveOf(s.loadout.All(), weapon);
+}
+
+std::uint32_t OfPct(std::string_view of) {
+    if (!g_armed.load(std::memory_order_acquire)) return 100;
+    State& s = TheState();
+    std::lock_guard lock(s.mutex);
+    return ri::OfPct(s.loadout.All(), of);
+}
 
 std::uint8_t LookBits(ra::Item item) {
     const auto at = static_cast<std::size_t>(item);
@@ -494,7 +613,17 @@ std::uint8_t MadeLookBits(std::string_view parent) {
     }
     return 0;
 }
-bool Busy() { return g_busy.load(std::memory_order_acquire) || ro::Pending(); }
+bool Busy() {
+    return g_busy.load(std::memory_order_acquire) || ro::Pending() || CoopRogueEffectsLinkGame::RaisesHits();
+}
+
+bool IsOurs(std::uint64_t attacker) {
+    if (attacker == 0) return false;
+    if (CoopProjectiles::TheOwnShots().Find(attacker, CoopEvery::NowUs())) return true;
+    State& s = TheState();
+    std::lock_guard lock(s.mutex);
+    return s.pieces.contains(attacker) || (s.solo && s.shots.contains(attacker));
+}
 
 std::string Arm(std::string_view id, int level, bool dev) {
     State& s = TheState();
@@ -524,6 +653,7 @@ void Disarm() {
     std::lock_guard lock(s.mutex);
     if (s.loadout.Any()) LOG_INFO(Core, "coop: rogue: item rows off ({})", s.loadout.Show());
     s.loadout.Disarm();
+    s.kit_carry = 0;
     s.strikes.clear();
     s.causes.clear();
     s.zero.Clear();
@@ -618,7 +748,7 @@ std::int32_t OnHit(std::uint64_t life, std::int32_t sum, std::uint64_t attacker,
         SayWord(s, blow.weapon, *read);
     }
     std::vector<const ra::Row*> said;
-    const std::int32_t out = ri::Scale(s.loadout.All(), item, sum, &said, blow);
+    const std::int32_t out = ri::Scale(s.loadout.All(), item, sum, &said, blow, &s.kit_carry);
     for (const ra::Row* r : said) {
         if (Said(++s.scale_lines)) {
             Line(s, "rogue: item " + std::string(r->id) + " sum " + std::to_string(sum) + " -> " + std::to_string(out));
@@ -661,7 +791,7 @@ std::int32_t OnMadeHit(std::uint64_t life, std::int32_t sum, std::uint64_t attac
     std::lock_guard lock(s.mutex);
     const ri::Blow blow{ri::kWeaponNone, 0, of};
     std::vector<const ra::Row*> said;
-    const std::int32_t out = ri::Scale(s.loadout.All(), ri::Item::effect, sum, &said, blow);
+    const std::int32_t out = ri::Scale(s.loadout.All(), ri::Item::effect, sum, &said, blow, &s.kit_carry);
     for (const ra::Row* r : said) {
         if (Said(++s.scale_lines)) {
             Line(s, "rogue: item " + std::string(r->id) + " (" + std::string(of) + ") sum " + std::to_string(sum) +
@@ -860,7 +990,11 @@ std::vector<MakeOrder> Step(CoopPuppet::Guest& guest, std::uint64_t main, std::u
     // walk above read its living enemies, so a due hit of an old scene finds none and never touches a dead actor.
     if (ro::TakesDue(main)) {
         for (const ro::Due& d : ro::Take(now_ms)) {
-            OwnerCond(s, guest, d, now_ms);
+            if (d.area >= 0) {
+                OwnerArea(s, guest, d, now_ms);   // (another player's area ability on its copy)
+            } else {
+                OwnerCond(s, guest, d, now_ms);
+            }
         }
     } else {
         ro::Expire(now_ms);
@@ -908,31 +1042,64 @@ std::vector<MakeOrder> Step(CoopPuppet::Guest& guest, std::uint64_t main, std::u
             const std::uint32_t limit = h.spin_only ? m.count : 1;
             const std::uint32_t count = h.spin_only ? 1 : m.count;
             if (!s.gate.Make(m.row->id, shot, limit, ra::At(*m.row, h.cooldown_ms, m.level), now_ms)) continue;
-            if (count > room) {
+            // design-trial-cool-abilities-0152 P1: the make through its carrier (quake_hammer's wave: bombs at the
+            // enemies round the hit + the stun; dins_echo's dome: the burn on them); the area centred on the hit.
+            const ra::Carried carried = ra::CarrierOf(h.thing, h.set_off);
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> area;
+            std::vector<Vec3> area_at;
+            if (carried.radius_dm != 0) {
+                AreaOf(s, guest, at, carried.radius_dm, count * ra::kAreaFoesPerActor, area, area_at);
+            }
+            const auto made = static_cast<std::uint32_t>(carried.thing.empty() ? 0 : carried.at_foes ? area.size() : count);
+            if (made > room) {
                 if (Said(++s.blast_lines)) {
                     LOG_INFO(Core, "coop: rogue: item {} blast at {}: over LiveCap ({} made actors live)", m.row->id,
                              Place(at), room);
                 }
-                continue;
+            } else if (made != 0) {
+                room -= made;
+                if (carried.at_foes) {
+                    for (const Vec3& foe : area_at) {   // (one on each enemy of the area)
+                        out.push_back(MakeOrder{m.row->id, m.level, carried.thing, carried.set_off, foe, h.delay_ms});
+                    }
+                } else {
+                    for (const Vec3& p : ri::Places(at, count, h.ring_dm)) {
+                        out.push_back(MakeOrder{m.row->id, m.level, carried.thing, carried.set_off, p, h.delay_ms});
+                    }
+                }
+                if (Said(++s.blast_lines)) {
+                    LOG_INFO(Core, "coop: rogue: item {} blast at {} ({} {}{}{})", m.row->id, Place(at), made,
+                             carried.thing, carried.thing != h.thing ? " carrying " + std::string(h.thing) : "",
+                             spin ? ", spin" : finisher ? ", finisher" : "");
+                }
             }
-            room -= count;
-            for (const Vec3& p : ri::Places(at, count, h.ring_dm)) {
-                out.push_back(MakeOrder{m.row->id, m.level, h.thing, h.set_off, p, h.delay_ms});
-            }
-            if (Said(++s.blast_lines)) {
-                LOG_INFO(Core, "coop: rogue: item {} blast at {} ({} {}{})", m.row->id, Place(at), count, h.thing,
-                         spin ? ", spin" : finisher ? ", finisher" : "");
+            if (carried.cond >= 0) {
+                std::size_t asked = 0;
+                const std::size_t started = AreaStart(s, guest, area, carried.cond, m.row->id, now_ms, asked);
+                if (Said(++s.blast_lines)) {
+                    LOG_INFO(Core, "coop: rogue: item {} area at {} ({} m): cond {} started on {} of {} enemies{}",
+                             m.row->id, Place(at), carried.radius_dm / 10.0f, carried.cond, started, area.size(),
+                             asked != 0 ? " (asked the owners of " + std::to_string(asked) + ")" : std::string{});
+                }
             }
         }
         for (const ri::Strike::Cond& c : plan.conds) {
             if (c.row->on_hit.on_attacker != k.guarded) {
                 continue;   // (frost_guard / nayrus_rebuke: only on a guarded strike, whose 'life' is the striker's)
             }
-            if (!s.solo) {   // (P2: the enemy owner's game rolls and starts it: OnHit's "sent with the hit" line)
-                continue;
-            }
             const auto e = s.enemies.find(k.life);
             if (e == s.enemies.end()) continue;   // (gone, or no enemy the walk counts)
+            if (!s.solo) {   // (P2: the enemy owner's game rolls and starts it: OnHit's "sent with the hit" line)
+                if (!ro::HitterStarts(k.item, CoopObjects::IsAnothersEnemy(e->second))) continue;
+                const std::pair<std::uint64_t, std::uint64_t> struck{k.life, e->second};
+                std::size_t asked = 0;
+                const std::size_t started = AreaStart(s, guest, {&struck, 1}, c.type, c.row->id, now_ms, asked);
+                if ((started != 0 || asked != 0) && Said(++s.cond_lines)) {
+                    LOG_INFO(Core, "coop: rogue: item {} cond {} on {}: {}", c.row->id, c.type,
+                             NameOf(guest, e->second), asked != 0 ? "asked its owner" : "started");
+                }
+                continue;
+            }
             const auto type = Asked(s, guest, e->second, c);   // (before the Gate: a refusal costs no cooldown)
             if (!type) continue;
             const auto cond = CoopStatus::Read(guest, e->second);

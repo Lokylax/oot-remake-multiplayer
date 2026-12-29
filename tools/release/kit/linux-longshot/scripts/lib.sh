@@ -21,6 +21,47 @@ say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
 warn() { printf 'Note: %s\n' "$*" >&2; }
 
+# --- Helper programs' environment (fix-linux-child-env-steam-0152, row 2098) ---------------------------------------
+# Started from Steam (a non-Steam game shortcut, Game Mode) the kit gets Steam's LD_PRELOAD (its 32- and 64-bit overlay:
+# each 64-bit helper's ld.so logged "ERROR: ld.so: object '.../steamrt32/gameoverlayrenderer.so' from LD_PRELOAD cannot
+# be preloaded (wrong ELF class: ELFCLASS32): ignored."), Steam runtime folders in LD_LIBRARY_PATH (its libssl, libcurl,
+# libpython for programs that are not Steam's) and PYTHON* values. kit_helper_env (run below, so by every script that
+# sources lib.sh, before any helper): the scripts' python3, curl/wget, tar, zstd, unzip, xdg-open... get none of it.
+# Steam's LD_PRELOAD is kept in KIT_GAME_LD_PRELOAD for the game alone (kit_game, kit_game_preload): the overlay and
+# Steam Input in the game are wanted. A start outside Steam has none of these: nothing changes. The module's helpers
+# get the same rules from hookshot/src/coop_child_env.h (the same Steam folder words).
+kit_steam_runtime_dir() {   # DIR: a folder of Steam's runtime or client
+    case $1 in *steamrt* | *steam-runtime* | *ubuntu12_32* | *ubuntu12_64* | *pressure-vessel* | */.steam/* | */Steam/*) return 0 ;; esac
+    return 1
+}
+kit_helper_env() {
+    if [[ -n ${LD_PRELOAD+x} ]]; then
+        [[ -n ${KIT_GAME_LD_PRELOAD+x} ]] || export KIT_GAME_LD_PRELOAD=$LD_PRELOAD
+        unset LD_PRELOAD
+    fi
+    if [[ -n ${LD_LIBRARY_PATH+x} ]]; then
+        local d kept='' parts=()
+        IFS=: read -r -a parts <<<"$LD_LIBRARY_PATH" || true
+        for d in ${parts[@]+"${parts[@]}"}; do
+            [[ -z $d ]] || kit_steam_runtime_dir "$d" || kept+=${kept:+:}$d
+        done
+        if [[ -n $kept ]]; then export LD_LIBRARY_PATH=$kept; else unset LD_LIBRARY_PATH; fi
+    fi
+    local v
+    for v in $(compgen -v PYTHON); do unset "$v"; done
+    return 0
+}
+# kit_game COMMAND...: runs the game with Steam's LD_PRELOAD back (none kept: as it is). kit_game_preload: the same in a
+# subshell that execs the game (local co-op's games).
+kit_game() {
+    if [[ -n ${KIT_GAME_LD_PRELOAD-} ]]; then LD_PRELOAD=$KIT_GAME_LD_PRELOAD "$@"; else "$@"; fi
+}
+kit_game_preload() {
+    if [[ -n ${KIT_GAME_LD_PRELOAD-} ]]; then export LD_PRELOAD=$KIT_GAME_LD_PRELOAD; fi
+    return 0
+}
+kit_helper_env
+
 # --- Free memory --------------------------------------------------------------------------------
 # What one game takes (docs/play-lan.md: "Each copy takes about 10 GB of RAM"; start-checks.ps1 on Windows).
 KIT_GAME_GB=10
@@ -391,6 +432,79 @@ fetch_verified() {
     return 1
 }
 
+# squadala_last_line TEXT: a tool's last word for a "why" line: its last line that is not empty, no control characters,
+# the home folder as ~, 120 characters at most.
+squadala_last_line() {
+    local l last=''
+    while IFS= read -r l || [[ -n $l ]]; do
+        l=${l//[[:cntrl:]]/ }
+        [[ $l == *[![:space:]]* ]] && last=$l
+    done <<<"${1//$'\r'/$'\n'}"
+    [[ -z ${HOME-} || $HOME == / ]] || last=${last//"$HOME"/\~}
+    printf '%s' "${last:0:120}"
+}
+
+# squadala_appimage_unpack FILE DIR (fix-linux-appimage-python-0152, row 2133): FILE, an AppImage, unpacked into
+# DIR/squashfs-root by its own runtime (--appimage-extract: no FUSE, no root). Fails with SQUADALA_UNPACK_WHY.
+# The runtime is a static program, so it runs on every x86-64 Linux, NixOS too; but where the system has a handler for
+# AppImages (binfmt_misc: NixOS's programs.appimage.binfmt = appimage-run, AppImageLauncher), the kernel gives the FILE to
+# that handler by the three bytes "AI\x02" at offset 8, and appimage-run starts the program inside with
+# --appimage-extract as ITS argument: exit 0 or not, nothing unpacked. So those bytes are 0 while it runs (the runtime does
+# not read them) and put back after it: a file kept for a retry has its pinned SHA-256 again.
+SQUADALA_UNPACK_WHY=''
+squadala_appimage_unpack() {
+    local f=$1 dir=$2 err rc=0 magic=''
+    SQUADALA_UNPACK_WHY=''
+    f=$(cd "$(dirname "$f")" && pwd)/${f##*/}
+    if [[ $(dd if="$f" bs=1 skip=8 count=3 2>/dev/null | tr -d '\0') == $'AI\x02' ]]; then
+        magic=1
+        printf '\0\0\0' | dd of="$f" bs=1 seek=8 conv=notrunc 2>/dev/null || true
+    fi
+    err=$( { cd "$dir" && "$f" --appimage-extract 2>&1 >/dev/null </dev/null; } 2>&1 ) || rc=$?
+    [[ -z $magic ]] || printf 'AI\002' | dd of="$f" bs=1 seek=8 conv=notrunc 2>/dev/null || true
+    ((rc != 0)) || [[ ! -d $dir/squashfs-root ]] || return 0
+    err=$(squadala_last_line "$err")
+    SQUADALA_UNPACK_WHY=${err:-it said nothing, code $rc}
+    return 1
+}
+
+# squadala_python_fit PY (row 2133): the unpacked builder Python (.../usr/python/bin/python3) made to run on this PC, or 1
+# with SQUADALA_FIT_WHY. It is a common Linux program: it asks for /lib64/ld-linux-x86-64.so.2, which NixOS without nix-ld
+# does not have (or has as a stub that only prints a message). There python3 (a link to python3.12) becomes a small script
+# that starts the same program with the loader and C library this PC's bash runs on, found anew at each start (a system
+# update moves them). The path stays, so everything that runs it is served: the pack, Character Select's tool, the
+# module's merge, problem reports. Where the Python runs as it is, nothing is changed.
+SQUADALA_FIT_WHY=''
+squadala_python_fit() {
+    local py=$1 real err
+    SQUADALA_FIT_WHY=''
+    err=$("$py" -I -c '' 2>&1 </dev/null) && return 0
+    if [[ -L $py ]] && real=$(readlink -f -- "$py") && [[ -f $real ]]; then
+        real=${real##*/}
+        sed "s|@REAL@|$real|" >"$py.new" <<'WRAP' && chmod +x "$py.new" && mv -fT -- "$py.new" "$py"
+#!/usr/bin/env bash
+# Made by Squadala's start (lib.sh squadala_python_fit): this PC has no /lib64/ld-linux-x86-64.so.2 that runs common Linux
+# programs (NixOS), so Longshot's builder Python is started with the loader this bash runs on. The gcc and zlib folders:
+# numpy and Character Select's tool need libstdc++ and libz (32-bit ones are passed over by the loader).
+ld=''
+while read -r _ _ _ _ _ f; do
+    if [[ $f == */ld-linux-x86-64.so.2 ]]; then ld=$f; break; fi
+done </proc/$$/maps
+if [[ -z $ld ]]; then echo "no glibc loader found for Longshot's builder Python" >&2; exit 127; fi
+libs=${ld%/*}
+for f in /nix/store/*-gcc-*-lib/lib/libstdc++.so.6 /nix/store/*-zlib-*/lib/libz.so.1; do
+    [[ ! -e $f ]] || libs+=:${f%/*}
+done
+exec "$ld" --library-path "$libs" --argv0 "$0" "${0%/*}/@REAL@" "$@"
+WRAP
+        err=$("$py" -I -c '' 2>&1 </dev/null) && return 0
+        rm -f "$py.new"; ln -sfn -- "$real" "$py" || true   # (no use here: the link back as it was)
+    fi
+    err=$(squadala_last_line "$err")
+    SQUADALA_FIT_WHY="it does not run on this PC${err:+: $err}"
+    return 1
+}
+
 # fetch_fail_text FILE TEST_URL HAD_MIRROR: what a player reads when fetch_verified failed everywhere.
 fetch_fail_text() {
     local tried="Longshot's servers"
@@ -426,7 +540,7 @@ kit_offline() {
 # merge_tables.py merges it so it cannot abort the game), never removed.
 kit_rebuild_stale_seeds() {
     local mods=$1 ootrr=$2 src=$3 pack_table=$4 KIT_SEED_MODS=$1
-    local seed_tables_now seed_dir seed_name seed_table control stage old ootrr_bin ok why had_file seed_word seed_settings n t keep
+    local seed_tables_now seed_dir seed_name seed_table control stage old ootrr_bin ok why had_file seed_word seed_settings n t keep extra
     seed_tables_now=''
     for seed_dir in "$mods"/randomizer-*/; do
         # (only seeds the game built, coop-rando.txt: one put in by hand gets the pack's entries from merge_tables.py)
@@ -480,7 +594,9 @@ kit_rebuild_stale_seeds() {
                     [[ -n $t ]] || continue
                     mkdir -p "$stage/$n/romfs/System/Resource" && cp "$t" "$stage/$n/romfs/System/Resource/" && n=$((n + 1))
                 done < <(rando_tables)
+                extra=$(kit_extra_behaviors "$ootrr_bin")
                 if "$ootrr_bin" build "$control/$seed_name.ootrr" "$src" "$stage" "$seed_name" --host hookshot \
+                    ${extra:+--extra-behaviors "$extra"} \
                     >"$control/last-build.txt" 2>&1 && [[ -f $stage/$seed_name/coop-seed.txt ]]; then
                     # the game's own files OOTRR's build does not write: the preset, and the spoiler log and settings
                     # string the players share. A seed made here just now takes them from that generate (proven the same
@@ -518,6 +634,54 @@ kit_rebuild_stale_seeds() {
     done
 }
 
+# kit_extra_behaviors OOTRR: the folder of extra enemy files beside that program (extra-behaviors: enemies/extra in the
+# repository), nothing when there is none or it holds no enemy file (a .json that is not one of the builder's two own
+# names). There: every seed build with that program gets --extra-behaviors <it> (coop_rando.cpp ExtraBehaviors,
+# kit-paths.ps1 Get-KitExtraBehaviors: one rule).
+kit_extra_behaviors() {
+    local d f
+    d=$(dirname "$1")/extra-behaviors
+    for f in "$d"/*.json; do
+        [[ -f $f && ${f##*/} != fight_cards.json && ${f##*/} != multiplayer.schema.json ]] || continue
+        printf '%s\n' "$d"
+        return 0
+    done
+    return 0
+}
+
+# kit_folder_text DIR: its files, one "<path> <sha256>" line each in order (nothing for no folder).
+kit_folder_text() {
+    local f
+    [[ -d $1 ]] || return 0
+    while IFS= read -r f; do printf '%s %s\n' "${f#"$1/"}" "$(sha256_of "$f")"; done < <(find "$1" -type f | LC_ALL=C sort)
+}
+
+# kit_put_extra_behaviors FROM OOTRR_DIR ON: the kit's extra enemy files (FROM, data/longshot/enemies-extra) into
+# OOTRR_DIR/extra-behaviors, or that folder away: they go in only when ON is 1 (the pin's extra_behaviors=1: its release
+# knows the option) and hold an enemy file. Fails when they could not be put in place (the folder is then as it was).
+kit_put_extra_behaviors() {
+    local from=$1 to=$2/extra-behaviors new=$2/extra-behaviors.new old=$2/extra-behaviors.old on=$3 want=''
+    # (a swap stopped between its two moves: the old folder goes back first)
+    if [[ ! -e $to && -d $old ]]; then mv "$old" "$to" || return 1; fi
+    rm -rf "$new" "$old" || return 1
+    if [[ $on == 1 && -d $from ]]; then
+        cp -R "$from" "$new" || { rm -rf "$new"; return 1; }
+        # (the same rule as the builds', asked of the copy)
+        if [[ -n $(find "$new" -maxdepth 1 -type f -name '*.json' ! -name fight_cards.json ! -name multiplayer.schema.json) ]]; then
+            want=$(kit_folder_text "$new")
+        fi
+    fi
+    if [[ $want != "$(kit_folder_text "$to")" || ( -z $want && -e $to ) ]]; then
+        if [[ -e $to ]]; then mv "$to" "$old" || { rm -rf "$new"; return 1; }; fi
+        if [[ -n $want ]] && ! mv "$new" "$to"; then
+            [[ -d $old ]] && mv "$old" "$to"
+            rm -rf "$new"
+            return 1
+        fi
+    fi
+    rm -rf "$new" "$old"
+}
+
 # kit_ootrr_install PIN HOME DOWNLOADS [OFFLINE] [FETCH_LOCAL]: the randomizer the kit pins (PIN, data/longshot/OOTRR.txt:
 # its release and SHA-256) into HOME/tools/ootrr, where the co-op module finds it with no setting (coop_rando.cpp
 # FindOotrr): HOME is the game folder on 0.13 (build.sh), the Squadala home on Longshot 4 (longshot-install.sh
@@ -526,11 +690,14 @@ kit_rebuild_stale_seeds() {
 # so a failure keeps the OOTRR that was there (the old way deleted it first, player report 2026-11-19). How it went goes
 # into HOME/tools/ootrr-setup.txt (the game's chat and collect-logs read it). A failed download only warns: co-op plays
 # without it, and the next start tries again. OFFLINE: OOT_COOP_OFFLINE as kit_offline reads it; FETCH_LOCAL: tests.
+# With the pinned OOTRR in place, the kit's extra enemy files beside PIN (enemies-extra) go in with it
+# (kit_put_extra_behaviors); KIT_OOTRR_EXTRA is 1 when they are others than before (its seeds are then built again).
 # Leaves KIT_OOTRR_REL (the pinned release), KIT_OOTRR_HAD (the stamp there before, "<release> <sha>", '' for none) and
 # KIT_OOTRR_WHY ('' when the pinned OOTRR is in place, 'offline', else why not). 0 when it is in place (or no PIN).
 kit_ootrr_install() {
     local pin=$1 home=$2 dl=$3 offline=${4-} fetch_local=${5-} url file sha dir want tgz get=0 new old why=''
-    KIT_OOTRR_REL='' KIT_OOTRR_HAD='' KIT_OOTRR_WHY=''
+    local extra_had extra_on
+    KIT_OOTRR_REL='' KIT_OOTRR_HAD='' KIT_OOTRR_WHY='' KIT_OOTRR_EXTRA=''
     [[ -f $pin ]] || return 0
     KIT_OOTRR_REL=$(pin_get "$pin" release || true) url=$(pin_get "$pin" url || true)
     file=$(pin_get "$pin" linux || true) sha=$(pin_get "$pin" linux_sha256 || true)
@@ -544,10 +711,14 @@ kit_ootrr_install() {
     # (a swap stopped between its two moves: the old folder goes back first)
     [[ ! -d $dir && -f $old/ootrr ]] && mv "$old" "$dir"
     KIT_OOTRR_HAD=$(cat "$dir/coop-ootrr.txt" 2>/dev/null || true)
+    extra_had=$(kit_folder_text "$dir/extra-behaviors") extra_on=$(pin_get "$pin" extra_behaviors || true)
     mkdir -p "$home/tools"
     if [[ -x $dir/ootrr && $KIT_OOTRR_HAD == "$want" ]]; then
         printf 'ok %s\n' "$KIT_OOTRR_REL" >"$home/tools/ootrr-setup.txt"
         say "  randomizer: OOTRR $KIT_OOTRR_REL -> $dir (there already)"
+        kit_put_extra_behaviors "$(dirname "$pin")/enemies-extra" "$dir" "$extra_on" ||
+            warn 'the extra enemy files could not be put in place: close the game and start again.'
+        [[ $(kit_folder_text "$dir/extra-behaviors") == "$extra_had" ]] || KIT_OOTRR_EXTRA=1
         return 0
     fi
     mkdir -p "$dl"
@@ -596,6 +767,9 @@ kit_ootrr_install() {
     fi
     printf 'ok %s\n' "$KIT_OOTRR_REL" >"$home/tools/ootrr-setup.txt"
     say "  randomizer: OOTRR $KIT_OOTRR_REL -> $dir"
+    kit_put_extra_behaviors "$(dirname "$pin")/enemies-extra" "$dir" "$extra_on" ||
+        warn 'the extra enemy files could not be put in place: close the game and start again.'
+    [[ $(kit_folder_text "$dir/extra-behaviors") == "$extra_had" ]] || KIT_OOTRR_EXTRA=1
     return 0
 }
 

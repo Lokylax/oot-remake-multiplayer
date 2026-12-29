@@ -23,12 +23,14 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "coop_mods_edits.h"
+#include "coop_player_report.h"
 #include "hos_coop_menu.h"
 #include "hos_coop_menu_picture.h"
 
@@ -92,10 +94,17 @@ struct PageExtra {
     std::vector<std::uint8_t> tint;              // each row's colour (coop_menu_tint.h); a row past the end: 0
     std::array<std::uint32_t, 16> player_rgb{};  // tint 1..16's colour, 0xRRGGBB (the player's name colour)
     bool end = false;                            // open at the rows' end and follow it (the chat)
+    // The typing row's whole text (CoopPauseMenu::View::field): the page's `field`. nullopt: the row's value less
+    // its "_" cursor.
+    std::optional<std::string> field;
 };
 // A page with `end` over this many bytes loses its OLDEST history first (design-menu-ux 3.3): its leading HEADING and
 // NOTE rows, a message at a time (a name row and the untinted text rows under it), never a row that can be selected.
 inline constexpr std::size_t kPageBudget = 50000;
+// The window's text field takes a value of at most this many bytes (Longshot v4's ui caps, TEXT_BYTES) and refuses the
+// whole update over it. A longer `field` goes as "": the row's value is its hint, what is typed or pasted replaces the
+// text, Enter alone keeps it. What the field sends back is not limited by it.
+inline constexpr std::size_t kFieldMax = 4096;
 
 // The `page` message for a tab's page (strings copied at once, as hos_coop_menu.h asks). Rows carry `tint` when it is
 // not 0; the page carries `end` 1, and `tint_rgb` (16 "#rrggbb") when a row has a player's tint, and `cut` (the
@@ -159,6 +168,12 @@ struct MenuCalls {
     std::function<RestartAsk()> restart_ask;
     // The window's answer to `want restart`: true = restart now (the module through the kit's start file).
     std::function<void(bool yes)> restart;
+    // design-ingame-bug-report-0153: the window's `report` (its Report a problem key was pressed in play): the picture
+    // Longshot saved, nothing when none could be taken.
+    std::function<void(std::optional<std::string> picture)> report;
+    // The small picture beside the tab's page (the Report a problem page's), nullptr none: sent as `preview` when its
+    // rev changes, and once with w 0 when it goes.
+    std::function<std::shared_ptr<const CoopPlayerReport::Preview>(int tab)> preview;
 };
 
 // The live picture's place as the window said it last (`rect`): fractions of the game's picture (y down) and its
@@ -196,6 +211,7 @@ private:
     void SendTabs(bool force, const char* type);
     void SendPage(int tab, bool force);
     void SendPicture(int tab, std::uint64_t now_ms);
+    void SendPreview(int tab);
     void Show(int tab);
     void Hide(int tab);
 
@@ -215,6 +231,7 @@ private:
     std::uint64_t picture_ms_ = 0;
     bool picture_sent_ = false;   // (picture_ms_ holds a time)
     std::uint64_t picture_rev_ = 0;
+    std::uint64_t preview_rev_ = 0;   // the preview the window has (0 none)
 };
 
 }  // namespace CoopUiIpc

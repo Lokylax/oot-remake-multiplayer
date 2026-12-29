@@ -7,6 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <sstream>
+#include <string>
 #include <thread>
 
 #include "coop_playtest_core.h"
@@ -49,7 +52,31 @@ std::string ParseError(std::string_view line) {
     return error;
 }
 
+// Waits here end on what they wait for, never on a time a loaded PC's scheduler can pass (fix-flaky-ctest-trio-0152): a
+// hold that never comes is the test runner's limit to say.
+constexpr std::chrono::milliseconds kUntilHeld = 1h;
+template <typename Done>
+void Until(Done done) {
+    while (!done()) std::this_thread::sleep_for(1ms);
+}
+
+// The idle time's clock: stands still until the test passes time, so no hold ends on it before the test has seen it.
+std::atomic<std::int64_t> g_idle_ms{1000};
+Gate::Clock::time_point IdleNow() { return Gate::Clock::time_point(std::chrono::milliseconds(g_idle_ms.load())); }
+
 }  // namespace
+
+TEST_CASE("playtest: a web page's request ends the connection at its first line, a tester's mistake does not") {
+    CHECK(NotOurs("POST / HTTP/1.1"));
+    CHECK(NotOurs("GET /?q={\"cmd\":\"resume\"} HTTP/1.1"));
+    CHECK(NotOurs("Host: 127.0.0.1:5001"));
+    CHECK(NotOurs("[{\"cmd\":\"resume\"}]"));
+    CHECK(NotOurs("{\"cmd\":\"resume\"} x"));
+    CHECK(NotOurs("{\"cmd\":\"" + std::string(kMaxLine, 'a') + "\"}"));
+    CHECK_FALSE(NotOurs("{\"cmd\":\"resume\"}"));
+    CHECK_FALSE(NotOurs("{\"cmd\":\"no such command\"}"));
+    CHECK_FALSE(NotOurs("{\"id\":1}"));
+}
 
 TEST_CASE("playtest: the port and idle switches: off unless a real port is given") {
     CHECK_FALSE(PortFrom(""));
@@ -70,7 +97,7 @@ TEST_CASE("playtest: the port and idle switches: off unless a real port is given
 TEST_CASE("playtest: pause holds the game still, resume lets it run") {
     Gate gate(0);
     FakeGame game(gate);
-    REQUIRE(gate.Pause(2s));
+    REQUIRE(gate.Pause(kUntilHeld));
     CHECK(gate.Held());
     const auto frame = gate.Frame();
     const auto updates = game.updates.load();
@@ -78,8 +105,7 @@ TEST_CASE("playtest: pause holds the game still, resume lets it run") {
     CHECK(gate.Frame() == frame);          // no frame hook passed
     CHECK(game.updates.load() == updates);  // no update ran
     gate.Resume();
-    std::this_thread::sleep_for(50ms);
-    CHECK(gate.Frame() > frame);
+    Until([&] { return gate.Frame() > frame; });   // (it runs again)
     CHECK_FALSE(gate.Held());
 }
 
@@ -87,8 +113,8 @@ TEST_CASE("playtest: a hold's span is kept once it ends (the module's 'bridge ho
     Gate gate(0);
     FakeGame game(gate);
     CHECK_FALSE(gate.TakeHoldEnd());          // no hold yet
-    REQUIRE(gate.Pause(2s));
-    REQUIRE(gate.Step(3, 2s));                // a step inside the hold: one hold, its frames counted
+    REQUIRE(gate.Pause(kUntilHeld));
+    REQUIRE(gate.Step(3, kUntilHeld));                // a step inside the hold: one hold, its frames counted
     std::this_thread::sleep_for(60ms);
     CHECK_FALSE(gate.TakeHoldEnd());          // still held: nothing to say yet
     gate.Resume();
@@ -102,10 +128,11 @@ TEST_CASE("playtest: a hold's span is kept once it ends (the module's 'bridge ho
 }
 
 TEST_CASE("playtest: a hold the idle time ended keeps its span too") {
-    Gate gate(0.05);
+    Gate gate(0.05, &IdleNow);
     FakeGame game(gate);
-    REQUIRE(gate.Pause(2s));
-    std::this_thread::sleep_for(300ms);
+    REQUIRE(gate.Pause(kUntilHeld));
+    g_idle_ms += 51;
+    Until([&] { return !gate.Held(); });
     CHECK(gate.TakeEndNote() == "idle");
     const auto span = gate.TakeHoldEnd();
     REQUIRE(span);
@@ -121,12 +148,12 @@ TEST_CASE("playtest: the hold is told when it starts and when it ends (co-op kee
         (h ? starts : ends).fetch_add(1);
     });
     FakeGame game(gate);
-    REQUIRE(gate.Pause(2s));
+    REQUIRE(gate.Pause(kUntilHeld));
     CHECK(held.load());
     CHECK(starts.load() == 1);
     CHECK(ends.load() == 0);
     gate.Resume();
-    std::this_thread::sleep_for(50ms);
+    Until([&] { return ends.load() != 0; });
     CHECK_FALSE(held.load());
     CHECK(ends.load() == 1);
 }
@@ -140,29 +167,24 @@ TEST_CASE("playtest: the hold is told it ended on a step, a stop and the idle ti
         Gate gate(0);
         watch(gate);
         FakeGame game(gate);
-        REQUIRE(gate.Pause(2s));
-        REQUIRE(gate.Step(3, 2s));  // the hold ends for 3 frames and starts again
+        REQUIRE(gate.Pause(kUntilHeld));
+        REQUIRE(gate.Step(3, kUntilHeld));  // the hold ends for 3 frames and starts again
         CHECK(ends.load() == 1);
         CHECK(starts.load() == 2);
         // The module's Stop and a client leaving end the hold with Resume (coop_playtest.cpp Stop).
         gate.Resume();
-        std::this_thread::sleep_for(50ms);
+        Until([&] { return !gate.Held(); });
         CHECK(ends.load() == 2);
     }
     starts = 0;
     ends = 0;
     {
-        Gate gate(0.05);  // the idle time runs out
+        Gate gate(0.05, &IdleNow);  // the idle time runs out
         watch(gate);
         FakeGame game(gate);
-        // Not Pause's answer: under load the 0.05 s idle time can end the hold before this thread wakes to see it
-        // (Pause then says false, a flake). The hold's own start and end callbacks are waited for instead.
-        (void)gate.Pause(2s);
-        const auto until = std::chrono::steady_clock::now() + 5s;
-        while ((starts.load() == 0 || starts.load() != ends.load() || gate.Held()) &&
-               std::chrono::steady_clock::now() < until) {
-            std::this_thread::sleep_for(5ms);
-        }
+        REQUIRE(gate.Pause(kUntilHeld));
+        g_idle_ms += 51;
+        Until([&] { return !gate.Held(); });
         CHECK(starts.load() >= 1);  // it was held
         CHECK_FALSE(gate.Held());   // and the idle time ended it
         CHECK(starts.load() == ends.load());
@@ -174,7 +196,7 @@ TEST_CASE("playtest: step N runs exactly N frames and holds again, from a hold o
     FakeGame game(gate);
     for (const std::uint32_t n : {1u, 2u, 7u, 60u}) {
         std::uint64_t from = 0;
-        REQUIRE(gate.Step(n, 2s, &from));
+        REQUIRE(gate.Step(n, kUntilHeld, &from));
         CHECK(gate.Held());
         CHECK(gate.Frame() - from == n);
         // and nothing slips after the step: still there a while later
@@ -187,17 +209,17 @@ TEST_CASE("playtest: step N runs exactly N frames and holds again, from a hold o
     gate.Resume();
     std::this_thread::sleep_for(20ms);
     std::uint64_t from = 0;
-    REQUIRE(gate.Step(5, 2s, &from));  // (from running: held first, then 5)
+    REQUIRE(gate.Step(5, kUntilHeld, &from));  // (from running: held first, then 5)
     CHECK(gate.Frame() - from == 5);
 }
 
 TEST_CASE("playtest: a job runs on the frame thread inside the hold, no frame passing") {
     Gate gate(0);
     FakeGame game(gate);
-    REQUIRE(gate.Pause(2s));
+    REQUIRE(gate.Pause(kUntilHeld));
     const auto frame = gate.Frame();
     std::thread::id ran_on;
-    REQUIRE(gate.RunHeld([&] { ran_on = std::this_thread::get_id(); }, 2s));
+    REQUIRE(gate.RunHeld([&] { ran_on = std::this_thread::get_id(); }, kUntilHeld));
     CHECK(ran_on == game.thread.get_id());
     CHECK(gate.Frame() == frame);
     CHECK(gate.Held());
@@ -207,18 +229,21 @@ TEST_CASE("playtest: the hold ends when the client leaves (Resume) and when the 
     {
         Gate gate(0);
         FakeGame game(gate);
-        REQUIRE(gate.Pause(2s));
+        REQUIRE(gate.Pause(kUntilHeld));
         gate.Resume();  // (what the bridge does when its client closes or crashes)
-        std::this_thread::sleep_for(30ms);
+        Until([&] { return !gate.Held(); });
         CHECK_FALSE(gate.Holding());
         CHECK_FALSE(gate.Held());
     }
     {
-        Gate gate(0.1);
+        Gate gate(0.1, &IdleNow);
         FakeGame game(gate);
-        REQUIRE(gate.Pause(2s));
-        std::this_thread::sleep_for(400ms);
-        CHECK_FALSE(gate.Held());
+        REQUIRE(gate.Pause(kUntilHeld));
+        g_idle_ms += 99;
+        std::this_thread::sleep_for(60ms);   // (the gate looks every 50 ms)
+        CHECK(gate.Held());                  // (0.099 s: not yet)
+        g_idle_ms += 2;
+        Until([&] { return !gate.Held(); });
         CHECK(gate.TakeEndNote() == "idle");
         CHECK(gate.TakeEndNote().empty());
     }
@@ -418,6 +443,19 @@ TEST_CASE("playtest: move parses its world yaw, strength and frames") {
     CHECK(c.find("\"lx\":0.000000,\"ly\":0.000000") != std::string::npos);
 }
 
+TEST_CASE("playtest: each command of the module's list is one the bridge knows") {
+    std::istringstream list{std::string(CoopPlaytest::kHas)};
+    int commands = 0;
+    for (std::string word; list >> word;) {
+        if (word.rfind("cmd:", 0) != 0) continue;
+        ++commands;
+        std::string error;
+        CoopPlaytest::ParseRequest("{\"cmd\":\"" + word.substr(4) + "\"}", error);
+        CHECK_MESSAGE(error.rfind("cmd:", 0) != 0, word);
+    }
+    CHECK(commands == 17);
+}
+
 TEST_CASE("playtest: every command parses, ids come back as given") {
     for (const char* line : {R"({"cmd":"hello"})", R"({"cmd":"state","id":"s1"})", R"({"cmd":"pause"})",
                              R"({"cmd":"resume"})"}) {
@@ -459,6 +497,9 @@ TEST_CASE("playtest: every command parses, ids come back as given") {
     CHECK(Parse(R"({"cmd":"flag","name":"X","value":-3})")->value == "-3");
 
     CHECK(Parse(R"({"cmd":"give","item":"bombs"})")->item == "bombs");
+    CHECK_FALSE(Parse(R"({"cmd":"to_title"})")->report);
+    CHECK(Parse(R"({"cmd":"to_title","report":true})")->report);
+    CHECK(GatedCommand("to_title"));  // it changes the game: a test run with cheats only
     CHECK(Parse(R"({"cmd":"dump","tag":"after_chest-2"})")->tag == "after_chest-2");
     CHECK(Parse(R"({"cmd":"shot"})")->tag.empty());
     CHECK(Parse(R"({"cmd":"shot","name":"door_open"})")->tag == "door_open");
@@ -1277,6 +1318,8 @@ TEST_CASE("playtest: warp arrived needs the scene, no event, no load and a fresh
     CHECK_FALSE(WarpArrived(&loading, "KokiriForest"));
     const auto event = Status(Snap(999, true), 1000, "\"KokiriForest\"");
     CHECK_FALSE(WarpArrived(&event, "KokiriForest"));
+    CHECK(WarpArrived(&event, "KokiriForest", true));   // there, but on its own event (a boss intro, a talk)
+    CHECK_FALSE(WarpArrived(&loading, "KokiriForest", true));
     const auto old = Status(Snap(100), 5000, "\"KokiriForest\"");
     CHECK_FALSE(WarpArrived(&old, "KokiriForest"));        // an old snapshot's event/loading say nothing now
     CHECK_FALSE(WarpArrived(nullptr, "KokiriForest"));
@@ -1294,4 +1337,14 @@ TEST_CASE("playtest: a give or flag write the game's frames put back is said at 
     CHECK(two.find("A written 1") != std::string::npos);
     CHECK(two.find("B written") == std::string::npos);
     CHECK(two.find("; C written 6") != std::string::npos);
+}
+
+TEST_CASE("playtest: flag refuses what it cannot write instead of answering done") {
+    CHECK(FlagSetRefusal("PlayerStatus.Life", "int", true).empty());
+    CHECK(FlagSetRefusal("IsGet.Item_Hammer", "bool", true).empty());
+    CHECK(FlagSetRefusal("Q.Step", "enum", false).empty());
+    CHECK(FlagSetRefusal("Q.Step", "enum", true).find("value's name") != std::string::npos);
+    CHECK(FlagSetRefusal("PlayerStatus.EquipArmor", "unknown", false).find("`wear`") != std::string::npos);
+    CHECK(FlagSetRefusal("A.Count", "uint", true).find("cannot write") != std::string::npos);
+    CHECK_FALSE(FlagSetRefusal("A.Bool", "bool", false).empty());
 }

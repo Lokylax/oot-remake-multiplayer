@@ -19,13 +19,14 @@ import tempfile
 from pathlib import Path
 
 WRAPS = ("hos_romfs_file_read", "MoveFileExA", "DeleteFileA", "CloseHandle", "FlushFileBuffers", "pthread_rwlock_wrlock",
-         "pthread_rwlock_rdlock", "Sleep")
+         "pthread_rwlock_rdlock", "Sleep", "pread", "MessageBoxA", "fdatasync", "fsync")   # (its tests.cmake's sc_wraps, v4.3.0)
 
 CASE = r'''
 #include "%(harness)s"
 extern "C" int hos_coop_fs_save_remount(const char* root);
 extern "C" int hos_coop_fs_save_root(char* out, size_t cap);
 extern "C" void hos_coop_close(void) {}   // (hos_close_finish's call into the module, host/coop_bridge.c: none here)
+extern "C" void hos_close_turn(void) {}   // (its first call on Linux, patches-v4 0110: the harness has a cut of hos_close.c)
 static std::string coop_root() {
   char b[4096];
   REQUIRE(hos_coop_fs_save_root(b, sizeof b) == 1);
@@ -116,7 +117,8 @@ def main():
     if not harness.is_file():
         sys.exit("FAIL: %s is missing (Longshot's nn_fs harness)" % harness)
     inc = ["-I", str(src / "tests/support/a64_stub"), "-I", str(src / "host"), "-I", str(src / "host/posix"),
-           "-I", str(src / "tests/support"), "-I", str(src / "third_party/doctest"), "-D_GNU_SOURCE", "-DA64_WRITE_TRACK"]
+           "-I", str(src / "tests/support"), "-I", str(src / "third_party/doctest"), "-D_GNU_SOURCE", "-DA64_WRITE_TRACK",
+           "-DHOS_SRW_PTHREAD"]   # (v4.3.0: SRW locks are futex words unless this; the harness wraps the pthread rwlocks)
     with tempfile.TemporaryDirectory(prefix="save-remount-v4-") as t:
         t = Path(t)
         (t / "case.cpp").write_text(CASE % {"harness": harness.as_posix()}, encoding="utf-8")

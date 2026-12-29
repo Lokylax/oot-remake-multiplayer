@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop/protocol/mod_world.hpp"
 
+#include <algorithm>
 #include <tuple>
+#include <utility>
 
 namespace coop::protocol {
 
@@ -15,12 +17,30 @@ bool has_id(const ModList& list, const std::string& id) {
   }
   return false;
 }
+
+// The host's mods that `mine` has under another id: same known hash (its last bytes say the way it was made, so the
+// same way too), neither id in the other list, no seed and not the randomizer's control mod. Each mod in one pair.
+using SameMod = std::pair<const ModEntry*, const ModEntry*>;  // the host's, mine
+std::vector<SameMod> same_under_other_id(const ModList& host, const ModList& mine) {
+  const auto by_id = [](const std::string& id) { return is_seed_id(id) || id == kRandoModId; };
+  std::vector<SameMod> out;
+  for (const auto& h : host.mods) {
+    if (h.hash == ModHash{} || by_id(h.id) || has_id(mine, h.id)) continue;
+    for (const auto& m : mine.mods) {
+      if (m.hash != h.hash || by_id(m.id) || has_id(host, m.id)) continue;
+      if (std::any_of(out.begin(), out.end(), [&](const SameMod& p) { return p.second == &m; })) continue;
+      out.emplace_back(&h, &m);
+      break;
+    }
+  }
+  return out;
+}
 }  // namespace
 
-void mark_hash_way(ModHash& hash) {
+void mark_hash_way(ModHash& hash, std::uint8_t way) {
   hash[kWayAt] = 'S';
   hash[kWayAt + 1] = 'Q';
-  hash[kWayAt + 2] = kHashWay;
+  hash[kWayAt + 2] = way;
 }
 
 std::uint8_t hash_way(const ModHash& hash) {
@@ -92,7 +112,13 @@ std::vector<ModEntry> seed_entries(const ModList& list) {
   return out;
 }
 
-JoinCheck join_check(const ModList* host, const std::vector<ModEntry>& joiner_seeds) {
+bool same_enemies(const std::optional<EnemyFiles>& a, const std::optional<EnemyFiles>& b) {
+  if (!a || !b) return a.has_value() == b.has_value();
+  return a->built == b->built && a->extra == b->extra;
+}
+
+JoinCheck join_check(const ModList* host, const std::vector<ModEntry>& joiner_seeds,
+                     const std::optional<EnemyFiles>& host_enemies, const std::optional<EnemyFiles>& joiner_enemies) {
   if (host == nullptr) return {JoinGate::wait, WorldMismatch::missing, {}};
   const std::vector<ModEntry> hs = seed_entries(*host);
   for (const ModEntry& h : hs) {
@@ -113,6 +139,7 @@ JoinCheck join_check(const ModList* host, const std::vector<ModEntry>& joiner_se
     for (const ModEntry& h : hs) hosts = hosts || h.id == j.id;
     if (!hosts) return {JoinGate::refuse, WorldMismatch::extra, seed_word_of(j.id)};
   }
+  if (!same_enemies(host_enemies, joiner_enemies)) return {JoinGate::refuse, WorldMismatch::enemies, {}};
   return {};
 }
 
@@ -165,11 +192,15 @@ std::vector<ModDiff> mod_diffs(const ModList& host, const ModList& mine) {
     }
     return nullptr;
   };
+  const std::vector<SameMod> same = same_under_other_id(host, mine);
+  const auto paired = [&](const ModEntry* e) {
+    return std::any_of(same.begin(), same.end(), [&](const SameMod& p) { return p.first == e || p.second == e; });
+  };
   int kit_other = 0;  // > 0: the host's kit is older (its hashes made an older way), < 0: ours is
   for (const auto& h : host.mods) {
     const ModEntry* m = find(mine, h.id);
     if (m == nullptr) {
-      out.push_back({ModDiffKind::missing, &h, nullptr});
+      if (!paired(&h)) out.push_back({ModDiffKind::missing, &h, nullptr});
     } else if (m->version != h.version) {
       out.push_back({ModDiffKind::version, &h, m});
     } else if (m->hash != h.hash && m->hash != ModHash{} && h.hash != ModHash{}) {
@@ -183,16 +214,71 @@ std::vector<ModDiff> mod_diffs(const ModList& host, const ModList& mine) {
   if (kit_other > 0) out.push_back({ModDiffKind::host_kit_older, nullptr, nullptr});
   if (kit_other < 0) out.push_back({ModDiffKind::own_kit_older, nullptr, nullptr});
   for (const auto& m : mine.mods) {
-    if (find(host, m.id) == nullptr) out.push_back({ModDiffKind::extra, nullptr, &m});
+    if (find(host, m.id) == nullptr && !paired(&m)) out.push_back({ModDiffKind::extra, nullptr, &m});
   }
+  return out;
+}
+
+std::vector<std::string> mod_fix_lines(const ModList& host, const ModList& mine, std::size_t max) {
+  // (a version is the other game's text: nothing that is no printable character goes into a chat line)
+  const auto plain = [](std::string text) {
+    for (char& c : text) {
+      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    }
+    return text;
+  };
+  const auto named = [&](const ModEntry& e) {
+    if (is_seed_id(e.id)) return "randomizer seed " + seed_word_of(e.id);
+    return e.version.empty() ? e.id : e.id + " " + plain(e.version);
+  };
+  const auto version = [&](const ModEntry& e) { return e.version.empty() ? std::string("no version") : plain(e.version); };
+  std::vector<std::string> out;
+  std::size_t more = 0;
+  for (const ModDiff& d : mod_diffs(host, mine)) {
+    std::string line;
+    switch (d.kind) {
+      case ModDiffKind::missing:
+        line = named(*d.host) + (is_seed_id(d.host->id)
+                                     ? ": the host plays it and you do not: join again to get it"
+                                     : ": the host has it on: switch it on, or ask the host for its mod folder");
+        break;
+      case ModDiffKind::version:
+        line = d.host->id + ": you have " + version(*d.mine) + ", the host " + version(*d.host) + ": get the host's";
+        break;
+      case ModDiffKind::files:
+        line = named(*d.host) + ": your files differ from the host's: ask the host for its mod folder";
+        break;
+      case ModDiffKind::extra:
+        line = named(*d.mine) + ": the host does not have it on: switch it off";
+        break;
+      case ModDiffKind::host_kit_older:
+      case ModDiffKind::own_kit_older:
+        continue;
+    }
+    if (out.size() < max) {
+      out.push_back(std::move(line));
+    } else {
+      ++more;
+    }
+  }
+  if (more > 0) out.push_back("and " + std::to_string(more) + " more");
   return out;
 }
 
 MatchPlan match_plan(const ModList& host, const std::vector<InstalledMod>& installed, const ModList* mine) {
   MatchPlan plan;
   const auto seed_gates = [](const std::string& id) { return is_seed_id(id) || id == kRandoModId; };
+  const std::vector<SameMod> same = mine != nullptr ? same_under_other_id(host, *mine) : std::vector<SameMod>{};
   for (const ModEntry& h : host.mods) {
     if (seed_gates(h.id)) continue;
+    const auto pair = std::find_if(same.begin(), same.end(), [&](const SameMod& p) { return p.first == &h; });
+    if (pair != same.end()) {
+      // (on in this run under another id; switched off here for the next start: on again)
+      for (const InstalledMod& m : installed) {
+        if (m.id == pair->second->id && !m.on) plan.on.push_back(m.id);
+      }
+      continue;
+    }
     const InstalledMod* here = nullptr;
     for (const InstalledMod& m : installed) {
       if (m.id == h.id) {
@@ -219,6 +305,7 @@ MatchPlan match_plan(const ModList& host, const std::vector<InstalledMod>& insta
     if (!m.on || seed_gates(m.id)) continue;
     bool hosts = false;
     for (const ModEntry& h : host.mods) hosts = hosts || h.id == m.id;
+    for (const SameMod& p : same) hosts = hosts || p.second->id == m.id;
     if (!hosts) plan.off.push_back(m.id);
   }
   return plan;

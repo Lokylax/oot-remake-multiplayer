@@ -10,7 +10,9 @@
 #include "coop_cheat_give.h"
 #include "coop_rogue_arsenal.h"
 #include "coop_rogue_grants.h"
+#include "coop_rogue_kits.h"
 #include "coop_rogue_level.h"
+#include "coop_rogue_waves.h"
 
 namespace {
 
@@ -32,7 +34,7 @@ constexpr std::array<lv::Row, 9> kTable{{
 
 std::uint32_t Formula(int l, int p) {
     const int b = 6 + 5 * (l - 1) + ((l - 1) * (l - 1)) / 2;
-    return static_cast<std::uint32_t>(b * (10 + 6 * (p - 1)) / 10) * lv::kXpNeedTimes;
+    return static_cast<std::uint32_t>(b * (10 + 6 * (p - 1)) / 10) * lv::NeedTenthsFor(l) / 10;
 }
 
 std::vector<std::uint8_t> Ids(const std::vector<lv::Offer>& o) {
@@ -44,17 +46,24 @@ std::vector<std::uint8_t> Ids(const std::vector<lv::Offer>& o) {
 }  // namespace
 
 TEST_CASE("rogue level: the curve L1..30 for 1, 2, 4 and 16 players") {
-    // build-trial-horde-5x-0144 / review-0144-kw: the curve x 2 (the horde's live caps).
-    CHECK(lv::kXpNeedTimes == 2);
+    // build-trial-xp-strength-0152: the curve x 2 to leave L1-L2 (as before, review-0144-kw), ramping to x 10.9 from L11
+    // (kills give cost x tier x LifePct, which grows with the wave).
+    CHECK(lv::NeedTenthsFor(0) == 20);
+    CHECK(lv::NeedTenthsFor(2) == 20);
+    CHECK(lv::NeedTenthsFor(3) == 24);
+    CHECK(lv::NeedTenthsFor(10) == 96);
+    CHECK(lv::NeedTenthsFor(11) == 109);
+    CHECK(lv::NeedTenthsFor(30) == 109);
+    for (int l = 2; l <= 30; ++l) CHECK(lv::NeedTenthsFor(l) >= lv::NeedTenthsFor(l - 1));
     CHECK(lv::NeedFor(1, 1) == 6 * 2);
     CHECK(lv::NeedFor(2, 1) == 11 * 2);
-    CHECK(lv::NeedFor(3, 1) == 18 * 2);
-    CHECK(lv::NeedFor(10, 1) == 91 * 2);
-    CHECK(lv::NeedFor(30, 1) == 571 * 2);
+    CHECK(lv::NeedFor(3, 1) == 18 * 24 / 10);   // 43
+    CHECK(lv::NeedFor(10, 1) == 91 * 96 / 10);
+    CHECK(lv::NeedFor(30, 1) == 571 * 109 / 10);
     CHECK(lv::NeedFor(1, 2) == 9 * 2);
     CHECK(lv::NeedFor(1, 4) == 16 * 2);
     CHECK(lv::NeedFor(1, 16) == 60 * 2);
-    CHECK(lv::NeedFor(30, 16) == 5710 * 2);
+    CHECK(lv::NeedFor(30, 16) == 5710 * 109 / 10);
     for (int p : {1, 2, 4, 16}) {
         for (int l = 1; l <= 30; ++l) {
             CHECK(lv::NeedFor(l, p) == Formula(l, p));
@@ -70,7 +79,7 @@ TEST_CASE("rogue level: XP carries over and several levels fall due at once") {
     CHECK(lv::AddXp(p, 5, 1) == 0);
     CHECK(p.level == 1);
     CHECK(p.xp_into == 5);
-    CHECK(lv::AddXp(p, 7 + 22 + 36 + 6, 1) == 3);      // 12, 22, 36 needed (x 2, review-0144-kw)
+    CHECK(lv::AddXp(p, 7 + 22 + 43 + 6, 1) == 3);    // 12, 22, 43 needed (x 2, x 2, x 2.4)
     CHECK(p.level == 4);
     CHECK(p.xp_into == 6);
     // the party size taken when a level begins
@@ -216,7 +225,8 @@ TEST_CASE("rogue level P1: the one table is the arsenal's live rows by index + 1
     }
     CHECK(lv::Find(1) != nullptr);                 // bomb_bloom: the first row, live
     CHECK(lv::ArsenalId(1) == "bomb_bloom");
-    CHECK(lv::Find(2) == nullptr);                 // megaton_tremor: a trial row, never offered
+    CHECK(lv::Find(2) != nullptr);                 // megaton_tremor: live by the area carrier (design-trial-cool-abilities-0152 P1)
+    CHECK(lv::ArsenalId(2) == "megaton_tremor");
     CHECK(table[table.size() - 3].id == lv::kFillerHeart);
     CHECK(table[table.size() - 2].id == lv::kFillerMagic);
     CHECK(table[table.size() - 1].id == lv::kFillerAmmo);
@@ -307,6 +317,51 @@ TEST_CASE("rogue level P1: what a player owes: a joiner at most 5 picks, the old
     lv::Ledger edge;
     CHECK(edge.Due(6) == std::vector<int>{2, 3, 4, 5, 6});
     CHECK(edge.Dropped() == 0);
+}
+
+TEST_CASE("trial-midrun P4: a rejoin of the same run keeps my picks and owes only later levels") {
+    lv::Kept kept;
+    CHECK_FALSE(kept.For(0));   // (nothing kept)
+    CHECK_FALSE(kept.For(77));
+    kept.run_id = 77;
+    CHECK(kept.For(77));
+    CHECK_FALSE(kept.For(78));   // (another run)
+    kept.picks.rows = {{lv::kGrantHeart, 2}};
+    CHECK(kept.Began(77));
+    CHECK(kept.Began(77));   // (the first rejoin was given up on its way: the next one still has my picks)
+    CHECK(kept.picks.Level(lv::kGrantHeart) == 2);
+    CHECK_FALSE(kept.Began(78));
+    CHECK_FALSE(kept.For(77));   // (another run began: dropped)
+    CHECK(kept.picks.rows.empty());
+    lv::Ledger same{6};
+    CHECK(same.Due(6).empty());   // (rejoined at the level answered: nothing owed)
+    CHECK(same.Dropped() == 0);
+    CHECK(same.Due(7) == std::vector<int>{7});
+    lv::Ledger later{6};
+    CHECK(later.Due(9) == std::vector<int>{7, 8, 9});
+    CHECK(later.Dropped() == 0);
+    lv::Ledger long_away{6};
+    CHECK(long_away.Due(14) == std::vector<int>{10, 11, 12, 13, 14});   // (the cap of 5 holds)
+    CHECK(long_away.Dropped() == 3);
+    lv::Ledger none{1};   // (left before any pick: as a joiner)
+    CHECK(none.Due(4) == std::vector<int>{2, 3, 4});
+}
+
+TEST_CASE("trial-midrun P4: the gifts my kept picks stand for: every grant level from 1, arsenal rows none") {
+    std::uint8_t ice = 0, other = 0;
+    for (const lv::Row& r : lv::Table()) {
+        if (lv::ArsenalId(r.id) == "ice_arrow") ice = r.id;
+        else if (other == 0 && !lv::ArsenalId(r.id).empty()) other = r.id;
+    }
+    REQUIRE(ice != 0);
+    REQUIRE(other != 0);
+    lv::Picks p;
+    p.rows = {{lv::kGrantHeart, 2}, {other, 3}, {lv::kGrantBombs, 3}, {ice, 2}, {lv::kGrantAdult, 1}};
+    const std::vector<std::pair<std::uint8_t, int>> want{
+        {lv::kGrantHeart, 1}, {lv::kGrantHeart, 2}, {lv::kGrantBombs, 1},    {lv::kGrantBombs, 2},
+        {lv::kGrantBombs, 3}, {lv::kGrantIceArrow, 1}, {lv::kGrantAdult, 1}};
+    CHECK(lv::GiftsOf(p) == want);
+    CHECK(lv::GiftsOf(lv::Picks{}).empty());
 }
 
 TEST_CASE("rogue level P1: the shield takes an enemy's hit on my Link while my pick is open, nothing else") {
@@ -572,7 +627,9 @@ TEST_CASE("rogue level W3: Bomb Bloom's element rows: one element per .of, only 
 TEST_CASE("rogue level W1b: with 30 rows picked no new row is offered, my own still are") {
     const auto table = lv::Table();
     lv::Picks p;
-    for (const auto& r : table) {   // (30 rows of mine, bomb_bloom the first)
+    for (const auto& r : table) {   // (30 rows of mine, bomb_bloom the first; no combo: one replaces its partners)
+        const auto* a = CoopRogueArsenal::Find(lv::ArsenalId(r.id));
+        if (a != nullptr && a->kind == CoopRogueArsenal::Kind::combo) continue;
         if (!r.filler && p.rows.size() < lv::kMaxPickRows) p.rows.emplace_back(r.id, 1);
     }
     REQUIRE(p.rows.size() == lv::kMaxPickRows);
@@ -606,12 +663,13 @@ TEST_CASE("rogue level W2: an effect row is offered only while I own its .of row
     CHECK(powder.of == bomb.id);
     CHECK(echo.of == bomb.id);
     CHECK(powder.max_level == 2);
-    for (const auto& r : table) {   // (the trial weapons' effect rows are never in the table)
-        CHECK(lv::ArsenalId(r.id) != "ember_heart");
-        CHECK(lv::ArsenalId(r.id) != "chu_powder");
-        CHECK(lv::ArsenalId(r.id) != "aftershock");
+    for (const auto& r : table) {   // (design-trial-cool-abilities-0152 P1: their weapons are live, so they are offered)
+        if (r.kit != 0) continue;    // (kit_bombs: never offered)
         if (r.kind != lv::Kind::item || r.item != static_cast<std::uint8_t>(ar::Item::effect)) CHECK(r.of == 0);
     }
+    CHECK(ByArsenal("ember_heart").of == ByArsenal("dins_ember").id);
+    CHECK(ByArsenal("chu_powder").of == ByArsenal("chu_pack").id);
+    CHECK(ByArsenal("aftershock").of == ByArsenal("megaton_tremor").id);
     lv::Me me;
     me.age = lv::kAgeChild;
     me.items = 0xFFFFFFFFu;            // (every item: an effect row never goes by them)
@@ -677,4 +735,251 @@ TEST_CASE("build-trial-child-start-0144: Adult Link is offered to a child once, 
         if (r.ages != lv::kAgeAdult) continue;
         CHECK_MESSAGE(lv::Weight(r, child, lv::Table()) == 0, std::string(r.name));
     }
+}
+
+TEST_CASE("rogue level: the cool-abilities P2 rows are offered (the trial one never) and their cards say the numbers") {
+    namespace ar = CoopRogueArsenal;
+    const auto row = [](std::string_view id) -> const lv::Row* {
+        for (std::size_t i = 0; i < ar::kRows.size(); ++i) {
+            if (ar::kRows[i].id == id) return lv::Find(static_cast<std::uint8_t>(i + 1));
+        }
+        return nullptr;
+    };
+    for (const char* id : {"storm_call", "frost_nova", "fire_trail", "spin_tempest", "farores_step", "boomerang_orbit",
+                           "goron_tumble", "full_stride", "sure_footing"}) {
+        INFO(id);
+        const lv::Row* r = row(id);
+        REQUIRE(r != nullptr);
+        for (int l = 1; l <= 5; ++l) CHECK(lv::AboutOf(*r, l).find('{') == std::string::npos);
+    }
+    CHECK(row("fairy_guardian") == nullptr);
+    // (the card starts with its level)
+    CHECK(lv::AboutOf(*row("storm_call"), 2).find("Stuns up to 3 foes within 4.5 m every 5.5 s") != std::string::npos);
+    CHECK(lv::AboutOf(*row("spin_tempest"), 1).find("Blasts and stuns 1 foe within 3 m every 8 s, 250% power") != std::string::npos);
+    CHECK(lv::AboutOf(*row("avalanche"), 1).find("Freezes 8 foes, 400% blasts every 3.5 s") != std::string::npos);
+    CHECK(lv::AboutOf(*row("thunderclap"), 1).find("Stuns 6 foes, 400% blasts every 2.4 s") != std::string::npos);
+    CHECK(lv::AboutOf(*row("blazing_stride"), 1).find("Moving burns 5 foes; effects fire 35% sooner") != std::string::npos);
+    CHECK(lv::AboutOf(*row("chu_stampede"), 1).find("5 Bombchus every 4 s; effects fire 35% sooner") != std::string::npos);
+    CHECK(lv::AboutOf(*row("goron_tumble"), 5).find("Rolling into a foe stuns it, once every 1.5 s") != std::string::npos);
+    CHECK(lv::AboutOf(*row("full_stride"), 3).find("At full Momentum, weapons make 1 more for 8 s") != std::string::npos);
+    CHECK(lv::AboutOf(*row("sure_footing"), 1).find("A hit costs 4 levels of Momentum, not all") != std::string::npos);
+    CHECK(lv::AboutOf(*row("farores_step"), 5).find("Dodges one hit every 8 s, then a 1.5 s ward") != std::string::npos);
+}
+
+// build-trial-xp-strength-0152 (owner trial-plus 12-20: no slower level ups): the scripted waves 1-10 mix (every
+// planned entry of each wave, bosses on, at most 20 to 40 kills a player a wave as the live caps allow) reaches within
+// 15 % of the levels the old rule (cost only; elite x 5, champion / boss x 3; need x 2) reached, for 1 to 8 players.
+TEST_CASE("build-trial-xp-strength-0152: the pace: every wave 1-20 levels as before, the first level up in wave 1") {
+    // review-build-trial-xp-strength-0152: the new XP grows with the wave (wave 1 ~ the old, wave 10 ~5x), so the pace is
+    // checked after EVERY wave, not only at the end: the average level reached is never really under the old rule's
+    // (cost only, elite x 5, champion/boss x 3; need x 2), at most about one over it, and every seed has its first level up in wave 1.
+    namespace rw = CoopRogueWaves;
+    const auto old_xp = [](const rw::KindRow& k, bool elite) -> std::uint64_t {
+        if (k.tier == rw::Tier::boss || k.tier == rw::Tier::champion) return k.cost * 3u;
+        return k.cost * (elite ? 5u : 1u);
+    };
+    const auto old_levels = [](std::uint64_t xp, int party) {
+        int l = 1;
+        for (;;) {
+            const std::uint64_t need = static_cast<std::uint64_t>(lv::BaseFor(l)) * (10 + 6 * (party - 1)) / 10 * 2;
+            if (xp < need) return l;
+            xp -= need;
+            ++l;
+        }
+    };
+    constexpr unsigned kWaves = 20;
+    constexpr int kSeeds = 100;
+    for (int party : {1, 2, 3, 4, 8}) {
+        for (unsigned cap : {20u, 30u, 40u}) {
+            std::array<double, kWaves + 1> before{}, after{};
+            for (std::uint64_t seed = 1; seed <= kSeeds; ++seed) {
+                std::uint64_t old_total = 0;
+                lv::Progress now;
+                for (unsigned w = 1; w <= kWaves; ++w) {
+                    const auto plan = rw::Plan(seed, w, static_cast<unsigned>(party), rw::PlanOptions{true, 0});
+                    for (std::size_t i = 0; i < plan.size() && i < cap * static_cast<unsigned>(party); ++i) {
+                        const rw::KindRow* row = rw::RowAt(plan[i].kind);
+                        REQUIRE(row != nullptr);
+                        old_total += old_xp(*row, plan[i].elite);
+                        lv::AddXp(now, rw::XpOf(*row, plan[i].elite, w), party);
+                    }
+                    if (w == 1) {
+                        INFO("party " << party << " cap " << cap << " seed " << seed);
+                        CHECK(now.level >= 2);   // the first level up comes in wave 1
+                    }
+                    before[w] += old_levels(old_total, party);
+                    after[w] += now.level;
+                }
+            }
+            for (unsigned w = 1; w <= kWaves; ++w) {
+                INFO("party " << party << " cap " << cap << " wave " << w << " before " << before[w] / kSeeds << " after "
+                              << after[w] / kSeeds);
+                CHECK(after[w] / kSeeds >= before[w] / kSeeds - (w <= 10 ? 0.5 : 0.75));
+                CHECK(after[w] / kSeeds <= before[w] / kSeeds + 1.05);
+            }
+            CHECK(after[10] >= before[10] * 0.85);   // (the end of wave 10 within +-15 %, the brief's line)
+            CHECK(after[10] <= before[10] * 1.15);
+        }
+    }
+}
+
+// ---- design-trial-hero-kits-0153 phase 2: the kits' own rows, the tilt ----
+
+TEST_CASE("rogue kits: each kit's rows are live, of its id, of their age, and its help names its first pick") {
+    namespace kits = CoopRogueKits;
+    CHECK(kits::Of(0).child_rows.start.empty());
+    CHECK(kits::Said(0).empty());
+    CHECK(kits::Said(3) == "Bombs");
+    CHECK(kits::Said(31).empty());   // (a newer version's kit: no name to say)
+    std::set<std::string_view> bonus;
+    for (std::uint8_t id = 1; id < kits::kCount; ++id) {
+        const kits::Kit& k = kits::Of(id);
+        CAPTURE(k.name);
+        CHECK(kits::Known(id) == id);   // (offered)
+        for (const bool grown : {false, true}) {
+            const auto* start = CoopRogueArsenal::Find(k.rows(grown).start);
+            const auto* own = CoopRogueArsenal::Find(k.rows(grown).bonus);
+            REQUIRE(start != nullptr);
+            REQUIRE(own != nullptr);
+            CHECK(start->live);
+            CHECK(start->kit == 0);
+            CHECK(own->live);
+            CHECK(own->kit == id);
+            CHECK(own->max_level == CoopRogueArsenal::kMaxLevel);
+            bonus.insert(own->id);
+            for (const auto* r : {start, own}) {
+                CHECK((r->ages == CoopRogueArsenal::Ages::both ||
+                       r->ages == (grown ? CoopRogueArsenal::Ages::adult : CoopRogueArsenal::Ages::child)));
+            }
+            CHECK(k.help.find(start->name) != std::string_view::npos);
+        }
+    }
+    for (const auto& r : CoopRogueArsenal::kRows) CHECK((r.kit == 0 || bonus.count(r.id) == 1));
+    CHECK(kits::BonusLevel(0) == 1);
+    CHECK(kits::BonusLevel(1) == 1);
+    CHECK(kits::BonusLevel(4) == 1);
+    CHECK(kits::BonusLevel(5) == 2);
+    CHECK(kits::BonusLevel(9) == 3);
+    CHECK(kits::BonusLevel(17) == 5);
+    CHECK(kits::BonusLevel(99) == 5);
+}
+
+TEST_CASE("rogue kits: KitRows: the first pick once, the bonus with the party's level, the adult rows with Adult Link") {
+    using Rows = std::vector<std::pair<std::uint8_t, std::uint8_t>>;
+    const auto id = [](std::string_view row) { return ByArsenal(row).id; };
+    lv::Picks none;
+    CHECK(lv::KitRows(none, 0, 20, true).empty());    // (the Starter kit)
+    CHECK(lv::KitRows(none, 31, 20, true).empty());   // (a kit we do not know)
+    CHECK(none.rows.empty());
+
+    lv::Picks p;
+    const Rows first{{id("hard_seeds"), 1}, {id("kit_seeds"), 1}};
+    CHECK(lv::KitRows(p, 2, 1, false) == first);
+    CHECK(p.rows == first);
+    CHECK(p.answered == 1);                           // (no pick answered: the card counts none)
+    CHECK(lv::KitRows(p, 2, 4, false).empty());
+    CHECK(lv::Take(p, id("hard_seeds")) == 2);        // (its next level is an ordinary pick, never undone)
+    CHECK(lv::KitRows(p, 2, 5, false) == Rows{{id("kit_seeds"), 2}});
+    CHECK(lv::KitRows(p, 2, 1, false).empty());       // (never down)
+    CHECK(p.Level(id("hard_seeds")) == 2);
+    CHECK(p.Level(id("kit_seeds")) == 2);
+    CHECK(lv::KitRows(p, 2, 5, true) == Rows{{id("keen_arrows"), 1}, {id("kit_arrows"), 2}});
+    CHECK(p.Level(id("kit_seeds")) == 2);             // (the child's rows stay and rest)
+    CHECK(lv::KitRows(p, 2, 5, true).empty());        // (a rejoin with these picks: nothing twice)
+
+    // a joiner in a late run: the bonus at the party's level at once; one kit's rows are both ages'
+    lv::Picks late;
+    CHECK(lv::KitRows(late, 3, 18, false) == Rows{{id("bomb_bloom"), 1}, {id("kit_bombs"), 5}});
+    CHECK(lv::KitRows(late, 3, 18, true).empty());
+
+    // no room: nothing put in, nothing said
+    lv::Picks full;
+    for (std::uint8_t i = 0; i < lv::kMaxPickRows; ++i) full.rows.emplace_back(static_cast<std::uint8_t>(200 + i), 1);
+    CHECK(lv::KitRows(full, 5, 1, false).empty());
+    CHECK(full.rows.size() == lv::kMaxPickRows);
+}
+
+TEST_CASE("rogue kits: the roll: a kit's items weigh x2, every other row as before, a bonus row is never offered") {
+    for (std::uint8_t kit = 0; kit < CoopRogueKits::kCount; ++kit) {
+        for (const std::uint8_t age : {lv::kAgeChild, lv::kAgeAdult}) {
+            CAPTURE(int(kit));
+            CAPTURE(int(age));
+            const lv::Me plain = lv::MeOf({}, age, false, {}, 0xFFFFFFFFu);
+            const lv::Me mine = lv::MeOf({}, age, false, {}, 0xFFFFFFFFu, kit);
+            const auto& k = CoopRogueKits::Of(kit);
+            int doubled = 0;
+            for (const lv::Row& r : lv::Table()) {
+                CAPTURE(r.name);
+                const std::uint32_t was = lv::Weight(r, plain, lv::Table()), now = lv::Weight(r, mine, lv::Table());
+                if (r.kit != 0) {
+                    CHECK(was == 0);
+                    CHECK(now == 0);
+                    continue;
+                }
+                bool want = lv::ArsenalId(r.id) != "" &&
+                            (lv::ArsenalId(r.id) == k.child_rows.start || lv::ArsenalId(r.id) == k.adult_rows.start);
+                for (const auto item : k.favours) {
+                    want = want || (item != CoopRogueArsenal::Item::none && r.kind == Kind::item && r.of == 0 &&
+                                    CoopRogueArsenal::FamilyOf(static_cast<CoopRogueArsenal::Item>(r.item)) == item);
+                }
+                CHECK(now == (want ? was * 2 : was));
+                CHECK((now == 0) == (was == 0));      // (no row lost, none added)
+                doubled += want && now > 0 ? 1 : 0;
+            }
+            CHECK((doubled > 0) == (kit != 0));
+        }
+    }
+    // the bonus I own is no row I built with (else its item's rows would weigh x4)
+    lv::Picks p;
+    lv::KitRows(p, 1, 1, false);
+    const std::uint32_t with = lv::Weight(ByArsenal("kokiri_edge"), lv::MeOf(p, lv::kAgeChild, false, {}, 0xFFFFFFFFu, 1),
+                                          lv::Table());
+    std::erase_if(p.rows, [](const auto& r) { return lv::Find(r.first)->kit != 0; });
+    CHECK(with == lv::Weight(ByArsenal("kokiri_edge"), lv::MeOf(p, lv::kAgeChild, false, {}, 0xFFFFFFFFu, 1), lv::Table()));
+}
+
+TEST_CASE("rogue kits: the others hear what I took, never my kit's own rows") {
+    lv::Picks was, now;
+    lv::KitRows(now, 3, 1, false);
+    CHECK(lv::Taken(was, now).empty());               // (the start of the run: nothing taken)
+    was = now;
+    now.answered = 5;
+    lv::Take(now, ByArsenal("might").id);
+    lv::KitRows(now, 3, 5, false);
+    CHECK(lv::Taken(was, now) == std::vector<std::pair<std::uint8_t, std::uint8_t>>{{ByArsenal("might").id, 1}});
+}
+
+TEST_CASE("design-trial-feats-0153: a row that names a feat is offered once the feat is open for me, a row I own goes on") {
+    std::vector<lv::Row> table(4);
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i].id = static_cast<std::uint8_t>(i + 1);
+        table[i].kind = lv::Kind::upgrade;
+        table[i].max_level = 5;
+        table[i].name = "Row";
+    }
+    table[3].feat = 3;
+    lv::Me me;
+    CHECK(lv::Weight(table[3], me, table) == 0);
+    CHECK(lv::Weight(table[0], me, table) > 0);
+    const auto offered = [&](const lv::Me& m) {
+        for (std::uint64_t seed = 1; seed < 200; ++seed) {
+            for (const lv::Offer& o : lv::Roll(seed, 1, 2, 0, m, table)) {
+                if (o.id == 4) return true;
+            }
+        }
+        return false;
+    };
+    CHECK_FALSE(offered(me));
+    std::vector<lv::Offer> offers;
+    CHECK(lv::ForceFirst(offers, 4, me, table) == "its feat is not done");
+    me.opened = 1u << 2;   // (another feat)
+    CHECK(lv::Weight(table[3], me, table) == 0);
+    me.opened = 1u << 3;
+    CHECK(lv::Weight(table[3], me, table) > 0);
+    CHECK(offered(me));
+    me.opened = ~std::uint32_t{0};   // (All open)
+    CHECK(lv::Weight(table[3], me, table) > 0);
+    me.opened = 0;
+    me.owned = {{std::uint8_t{4}, 1}};   // (taken, then the switch turned back)
+    CHECK(lv::Weight(table[3], me, table) > 0);
 }

@@ -88,17 +88,25 @@ TEST_CASE("heroes villains: the host's settings from MOD_SETTINGS, defaults, ran
   CHECK(hv_settings_of(hv_setting_entries(s)) == s);
   CHECK(hv_kind("Enemy_Stalchild"));
   CHECK_FALSE(hv_kind("Enemy_Gohma"));
-  // design-hv-villain-world-0143 V3: the phase 3 kinds and the White Wolfos; never a mini-boss, an Iron Knuckle or the
-  // Like Like (its Foe swings no attack), nor an enemy with no forms row.
+  // design-hv-villain-world-0143 V3: the phase 3 kinds and the White Wolfos; never a mini-boss (Nabooru's Iron Knuckle
+  // is one), nor an enemy with no forms row.
   for (const char* k : {"Enemy_Wolfos_White", "Enemy_TorchSlug", "Enemy_ReDead", "Enemy_Gibdo", "Enemy_Dodongo",
                         "Enemy_BabyDodongo", "Enemy_Freezard", "Enemy_Tektite_Blue", "Enemy_Tektite_Red",
                         // design-form-kinds-families-0143 phases 4-7 (the mini-bosses Dark Link and Meg are not).
-                        "Enemy_Octorok", "Enemy_Dekubaba", "Enemy_Stinger", "Enemy_Skulltula", "Enemy_Poe_Joelle"}) {
+                        "Enemy_Octorok", "Enemy_Dekubaba", "Enemy_Stinger", "Enemy_Skulltula", "Enemy_Poe_Joelle",
+                        // design-forms-missing-kinds-0152 phase 1.
+                        "Enemy_IronKnuckle_Black", "Enemy_IronKnuckle_Silver", "Enemy_IronKnuckle_White",
+                        "Enemy_LikeLike",
+                        // design-forms-missing-kinds-0152 phase 2.
+                        "Enemy_Poe_Sharp", "Enemy_Poe_Flat",
+                        // design-forms-missing-kinds-0152 phase 3.
+                        "Enemy_Bubble_Green_Big", "Enemy_Bari",
+                        // design-forms-missing-kinds-0152 phase 4.
+                        "Enemy_DeadHand"}) {
     CHECK_MESSAGE(hv_kind(k), k);
   }
-  for (const char* k : {"Enemy_MiddleBoss_Lizalfos", "Enemy_MiddleBoss_BigOcto", "Enemy_IronKnuckle_Black",
-                        "Enemy_IronKnuckle_Silver", "Enemy_IronKnuckle_White", "Enemy_LikeLike",
-                        "Enemy_MiddleBoss_DarkLink", "Enemy_MiddleBoss_Poe_Meg", "Enemy_Peahat", "Enemy_DekuBaba", ""}) {
+  for (const char* k : {"Enemy_MiddleBoss_Lizalfos", "Enemy_MiddleBoss_BigOcto", "Enemy_MiddleBoss_IronKnuckle_Nabooru",
+                        "Enemy_MiddleBoss_DarkLink", "Enemy_MiddleBoss_Poe_Meg", "Enemy_Poe_Big", "Enemy_Poe_Hyrule", "Enemy_SkullKid", "Enemy_Scrub_Mad", "Enemy_Peahat", "Enemy_DekuBaba", ""}) {
     CHECK_FALSE_MESSAGE(hv_kind(k), k);
   }
 }
@@ -304,6 +312,258 @@ TEST_CASE("heroes villains: a player joining mid-take is told who is in what") {
   const auto late = all_of<PossessState>(hv.join(5, 0), 5);
   REQUIRE(late.size() == 1);
   CHECK(late[0].revealed);
+}
+
+TEST_CASE("heroes villains: a Villain who leaves and rejoins is a Villain again, a new player a Hero") {
+  HvSettings s = on(2);
+  s.rounds = true;
+  s.villain_lives = 3;
+  HeroesVillains hv = with(3, s);
+  hv.pick(2, 1, 0);
+  hv.pick(3, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  hv.took(3, kEnemy, 1, 0);
+  REQUIRE(hv.from_owner(3, from_game(PossessStatus::died), 10, r));
+  REQUIRE(hv.left(3) == 2);
+  hv.leave(3, 100, {"kvillain", "ttoken"});
+  hv.join(3, 200, {"kother"});  // the same number, another player
+  CHECK(hv.side(3) == HvSide::hero);
+  const auto told = all_of<SideState>(hv.join(4, 300, {"tnew", "kvillain"}));
+  REQUIRE(told.size() == 1);
+  CHECK(entry(told[0], 4)->side == HvSide::villain);
+  CHECK(hv.left(4) == 2);  // no new lives by leaving
+  hv.join(5, 400, {"kvillain"});  // used up
+  CHECK(hv.side(5) == HvSide::hero);
+
+  // Free play: the place went to another player meanwhile.
+  hv.round_from(true, 0, 500, r);
+  hv.leave(4, 600, {"kvillain"});
+  hv.pick(1, 1, 700);
+  REQUIRE(hv.side(1) == HvSide::villain);
+  hv.join(4, 800, {"kvillain"});
+  CHECK(hv.side(4) == HvSide::hero);
+  // The host stopped the mode meanwhile: a new match.
+  hv.leave(1, 900, {"kone"});
+  hv.stop(1000);
+  hv.start(0, 1100);
+  hv.join(1, 1200, {"kone"});
+  CHECK(hv.side(1) == HvSide::hero);
+}
+
+TEST_CASE("heroes villains: a Villain away whose place was taken is no Villain more in the round that starts then") {
+  for (const bool taken : {true, false}) {
+    CAPTURE(taken);
+    HvSettings s = on(2);
+    s.rounds = true;
+    HeroesVillains hv = with(4, s);
+    hv.pick(2, 1, 0);
+    hv.pick(3, 1, 0);
+    hv.leave(3, 100, {"kaway"});
+    if (taken) hv.pick(4, 1, 200);
+    HvResult r;
+    REQUIRE(hv.round_from(true, 1, 300, r));
+    hv.join(3, 400, {"kaway"});
+    CHECK(hv.side(3) == (taken ? HvSide::hero : HvSide::villain));
+    CHECK(hv.side(2) == HvSide::villain);
+  }
+}
+
+TEST_CASE("heroes villains: a Hero who leaves and rejoins keeps the respawns used") {
+  HvSettings s = on(2);
+  s.rounds = true;
+  s.hero_respawns = 2;
+  s.villain_lives = 3;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  const auto spend = [&](std::uint8_t player) {
+    hv.dbno(player, DbnoState::downed, 0);
+    hv.dbno(player, DbnoState::spectating, 0);
+    hv.dbno(player, DbnoState::up, 0);
+  };
+  const auto told_out = [](const HvResult& in, std::uint8_t player) {
+    const auto told = all_of<DbnoStatus>(in, player);
+    return told.size() == 1 && told[0].player_number == player && told[0].state == DbnoState::spectating;
+  };
+  SUBCASE("one used: a quit, the same number for another player, another number for them") {
+    spend(2);
+    REQUIRE(hv.left(2) == 1);
+    hv.leave(2, 10, {"khero", "ttoken"});
+    hv.join(2, 20, {"kother"});
+    CHECK(hv.left(2) == 2);
+    r = hv.join(4, 30, {"khero"});
+    CHECK(hv.left(4) == 1);
+    CHECK_FALSE(told_out(r, 4));
+  }
+  SUBCASE("one used: a lost connection, back in time or not") {
+    spend(2);
+    hv.away(2, 10);
+    hv.back(2, 20, {"khero"});
+    CHECK(hv.left(2) == 1);
+    hv.away(2, 30);
+    hv.leave(2, 40, {"khero"});
+    hv.join(2, 50, {"khero"});
+    CHECK(hv.left(2) == 1);
+  }
+  SUBCASE("out: told to watch again, and that costs nothing more") {
+    spend(2);
+    spend(2);
+    hv.dbno(2, DbnoState::downed, 0);
+    hv.dbno(2, DbnoState::spectating, 0);
+    hv.away(2, 5);
+    CHECK(told_out(hv.back(2, 6, {"khero"}), 2));  // a new game within the hold too
+    hv.leave(2, 10, {"khero"});                    // (gone again before its game told anything)
+    CHECK(told_out(hv.join(2, 20, {"khero"}), 2));
+    CHECK(hv.left(2) == 0);
+    // The other Hero out as well: the round is lost only once its game says it watches.
+    spend(1);
+    spend(1);
+    hv.dbno(1, DbnoState::downed, 30);
+    CHECK(hv.phase() == RoundPhase::running);
+    hv.dbno(2, DbnoState::spectating, 40);
+    CHECK(hv.phase() == RoundPhase::ended);
+  }
+  SUBCASE("left while downed: as not revived, unless the game is still in that down") {
+    hv.dbno(2, DbnoState::downed, 0);
+    hv.leave(2, 10, {"khero"});
+    hv.join(2, 20, {"khero"});
+    CHECK(hv.left(2) == 1);
+    hv.dbno(2, DbnoState::downed, 30);
+    CHECK(hv.left(2) == 2);
+    hv.dbno(2, DbnoState::spectating, 40);
+    CHECK(hv.left(2) == 1);
+    hv.dbno(2, DbnoState::up, 50);
+    spend(2);
+    REQUIRE(hv.left(2) == 0);
+    hv.dbno(2, DbnoState::downed, 60);
+    hv.leave(2, 70, {"khero"});
+    CHECK(told_out(hv.join(2, 80, {"khero"}), 2));
+  }
+  SUBCASE("left while downed, back with a new game: its next down is a new one") {
+    hv.dbno(2, DbnoState::downed, 0);
+    hv.leave(2, 10, {"khero"});
+    hv.join(2, 20, {"khero"});
+    REQUIRE(hv.left(2) == 1);
+    SUBCASE("downed") {
+      hv.dbno(2, DbnoState::downed, 30 * kS);
+      CHECK(hv.left(2) == 1);
+      hv.dbno(2, DbnoState::spectating, 60 * kS);
+    }
+    SUBCASE("nobody near: spectating at once") { hv.dbno(2, DbnoState::spectating, 30 * kS); }
+    CHECK(hv.left(2) == 0);
+  }
+  SUBCASE("dropped while watching, back with a new game: its next down is a new one") {
+    hv.dbno(2, DbnoState::spectating, 0);
+    REQUIRE(hv.left(2) == 1);
+    hv.away(2, 1 * kS);
+    hv.back(2, 20 * kS, {"khero"});
+    SUBCASE("in one go") {}
+    SUBCASE("dropped again later") {
+      hv.away(2, 40 * kS);
+      hv.back(2, 41 * kS, {"khero"});
+    }
+    hv.dbno(2, DbnoState::spectating, 60 * kS);
+    CHECK(hv.left(2) == 0);
+  }
+  SUBCASE("dropped while downed with none left, up with a new game, dropped again much later: not lost") {
+    for (const std::uint8_t n : {1, 1, 2, 2}) spend(n);
+    REQUIRE(hv.left(2) == 0);
+    hv.dbno(2, DbnoState::downed, 0);
+    hv.away(2, 1 * kS);
+    hv.back(2, 10 * kS, {"khero"});
+    hv.dbno(1, DbnoState::spectating, 20 * kS);
+    REQUIRE(hv.phase() == RoundPhase::running);
+    hv.away(2, 60 * kS);
+    CHECK(hv.phase() == RoundPhase::running);
+  }
+  SUBCASE("a new round, a changed setting or a new match: full") {
+    spend(2);
+    hv.leave(2, 10, {"khero"});
+    s.hero_respawns = 3;
+    SUBCASE("round") {
+      REQUIRE(hv.round_from(true, 0, 20, r));
+      hv.join(2, 30, {"khero"});
+      CHECK(hv.left(2) == 2);
+    }
+    SUBCASE("setting") {
+      REQUIRE(hv.round_from(true, 0, 20, r));
+      hv.join(2, 30, {"khero"});
+      spend(2);
+      hv.leave(2, 40, {"khero"});
+      hv.set_settings(s, 50);
+      hv.join(2, 60, {"khero"});
+      CHECK(hv.left(2) == 3);
+    }
+    SUBCASE("match") {
+      hv.stop(20);
+      hv.start(0, 30);
+      hv.join(2, 40, {"khero"});
+      CHECK(hv.left(2) == 2);
+    }
+  }
+}
+
+TEST_CASE("heroes villains: respawns and lives used stay used on the other side after a rejoin") {
+  HvSettings s = on(2);
+  s.hero_respawns = 2;
+  s.villain_lives = 3;
+  HeroesVillains hv = with(3, s);
+  HvResult r;
+  hv.dbno(2, DbnoState::downed, 0);
+  hv.dbno(2, DbnoState::spectating, 0);
+  hv.dbno(2, DbnoState::up, 0);
+  hv.leave(2, 10, {"kboth"});
+  hv.join(2, 20, {"kboth"});
+  hv.pick(2, 1, 30);
+  hv.took(2, kEnemy, 1, 30);
+  REQUIRE(hv.from_owner(2, from_game(PossessStatus::died), 40, r));
+  REQUIRE(hv.left(2) == 2);
+  hv.leave(2, 50, {"kboth"});  // a Villain now
+  hv.join(2, 60, {"kboth"});
+  CHECK(hv.side(2) == HvSide::villain);
+  CHECK(hv.left(2) == 2);
+  hv.pick(2, 0, 70);
+  CHECK(hv.left(2) == 1);  // the Hero respawn from before
+  hv.leave(2, 80, {"kboth"});  // a Hero now
+  hv.join(2, 90, {"kboth"});
+  hv.pick(2, 1, 100);
+  CHECK(hv.left(2) == 2);
+}
+
+TEST_CASE("heroes villains: Infection, a Hero who left while downed for the last time comes back a Villain") {
+  HvSettings s = on(1);
+  s.rounds = s.infection = true;
+  s.hero_respawns = 1;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  hv.dbno(2, DbnoState::spectating, 0);
+  hv.dbno(2, DbnoState::up, 0);
+  hv.dbno(2, DbnoState::downed, 0);
+  hv.leave(2, 10, {"khero"});
+  hv.join(2, 20, {"khero"});
+  CHECK(hv.side(2) == HvSide::villain);
+  REQUIRE(hv.round_from(true, 0, 30, r));
+  CHECK(hv.side(2) == HvSide::hero);
+}
+
+TEST_CASE("heroes villains: a Villain whose place was taken before a round started comes back a Hero") {
+  HvSettings s = on(1);
+  s.rounds = true;
+  HeroesVillains hv = with(3, s);
+  hv.pick(2, 1, 0);
+  REQUIRE(hv.side(2) == HvSide::villain);
+  hv.leave(2, 100, {"kaway"});
+  hv.pick(3, 1, 200);
+  REQUIRE(hv.side(3) == HvSide::villain);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 300, r));
+  hv.join(2, 400, {"kaway"});
+  CHECK(hv.side(2) == HvSide::hero);
+  CHECK(hv.side(3) == HvSide::villain);
 }
 
 TEST_CASE("heroes villains: Show Villain names, the old switch included") {
@@ -617,6 +877,102 @@ TEST_CASE("heroes villains: Infection, back by the host, a Villain asked for, an
   CHECK(hv.side(2) == HvSide::villain);
 }
 
+TEST_CASE("heroes villains: the Malice meter is told to its Villain alone, on a new meter and on each whole raise") {
+  HvSettings s = on();
+  HeroesVillains hv = with(3, s);
+  const auto told = [&](std::uint64_t now) { return all_of<MaliceState>(hv.tick(now), 2); };
+  CHECK(hv.tick(0).out.empty());  // no Villain, nothing to tell
+  hv.pick(2, 1, 0);
+  CHECK(told(0) == std::vector<MaliceState>{{2, 100, 0, PossessReason::none}});
+  CHECK(told(kS).empty());
+  CHECK(told(119 * kS).empty());
+  CHECK(told(120 * kS) == std::vector<MaliceState>{{2, 200, 0, PossessReason::none}});
+  CHECK(all_of<MaliceState>(hv.tick(240 * kS), 0).empty());  // to nobody else (this tick told 2 its third)
+  CHECK(told(1000 * kS).empty());                            // full: no more
+  // A Hero again, then a Villain: a new meter.
+  hv.pick(2, 0, 1000 * kS);
+  CHECK(told(1000 * kS).empty());
+  hv.pick(2, 1, 1001 * kS);
+  CHECK(told(1001 * kS) == std::vector<MaliceState>{{2, 100, 0, PossessReason::none}});
+  // A round's start gives every Villain a new one, told though it is one raise again.
+  s.rounds = true;
+  hv.set_settings(s, 1002 * kS);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 1003 * kS, r));
+  CHECK(told(1003 * kS) == std::vector<MaliceState>{{2, 100, 0, PossessReason::none}});
+  // Malice spawns off: nothing told; on again: told.
+  r = {};
+  REQUIRE(hv.round_from(true, 0, 1004 * kS, r));
+  s.malice = false;
+  hv.set_settings(s, 1004 * kS);
+  CHECK(told(1004 * kS).empty());
+  s.malice = true;
+  hv.set_settings(s, 1005 * kS);
+  CHECK(told(1005 * kS).size() == 1);
+  hv.stop(1006 * kS);
+  CHECK(told(1300 * kS).empty());
+}
+
+TEST_CASE("heroes villains: a raise is refused by each rule and paid only when allowed") {
+  HvSettings s = on();
+  s.villain_lives = 1;
+  HeroesVillains hv = with(3, s);
+  const auto why = [&](const HvTarget& t, std::string_view kind = "Enemy_Moblin", std::uint8_t who = 2,
+                       std::uint64_t now = 0) { return hv.check_raise(who, kind, t, now); };
+  HvTarget here;  // (a raise names no enemy: known and dead are not read)
+  here.in_reach = true;
+  hv.pick(2, 1, 0);
+  hv.tick(0);
+  CHECK(why(here) == PossessReason::none);
+  CHECK(why(here, "Enemy_Moblin", 1) == PossessReason::not_villain);
+  CHECK(why(here, "Enemy_Moblin", 9) == PossessReason::not_villain);
+  CHECK(why(here, "Enemy_DungeonBoss_PhantomGanon") == PossessReason::kind);
+  HvTarget t = here;
+  t.in_reach = false;
+  CHECK(why(t) == PossessReason::range);
+  for (bool HvTarget::* flag : {&HvTarget::outside, &HvTarget::boss_room, &HvTarget::busy}) {
+    t = here;
+    t.*flag = true;
+    CHECK(why(t) == PossessReason::event_or_boss_room);
+  }
+  t = here;
+  t.hero_m = 6.0;
+  CHECK(why(t) == PossessReason::near_hero);
+  t.hero_m = 6.1;
+  CHECK(why(t) == PossessReason::none);
+  t.shielded_m = 5.0;
+  CHECK(why(t) == PossessReason::near_hero);
+
+  // Allowed: 100 points, told by the answer alone.
+  CHECK(all_of<MaliceState>(hv.raise_answer(2, 7, PossessReason::none, 60 * kS), 2) ==
+        std::vector<MaliceState>{{2, 50, 7, PossessReason::none}});
+  CHECK(hv.tick(60 * kS).out.empty());
+  CHECK(why(here, "Enemy_Moblin", 2, 60 * kS) == PossessReason::no_malice);
+  // A refusal costs nothing, and an allowed one with no points left is a refusal.
+  CHECK(all_of<MaliceState>(hv.raise_answer(2, 8, PossessReason::range, 60 * kS), 2) ==
+        std::vector<MaliceState>{{2, 50, 8, PossessReason::range}});
+  CHECK(all_of<MaliceState>(hv.raise_answer(2, 9, PossessReason::none, 60 * kS), 2) ==
+        std::vector<MaliceState>{{2, 50, 9, PossessReason::no_malice}});
+  CHECK(all_of<MaliceState>(hv.tick(120 * kS), 2) == std::vector<MaliceState>{{2, 100, 0, PossessReason::none}});
+
+  // One a second; a dropped one does not push the next back.
+  CHECK(hv.raise_due(2, 130 * kS));
+  CHECK_FALSE(hv.raise_due(2, 130 * kS + kS / 2));
+  CHECK(hv.raise_due(2, 131 * kS));
+  CHECK_FALSE(hv.raise_due(9, 131 * kS));
+
+  hv.took(2, kEnemy, 1, 140 * kS);
+  CHECK(why(here, "Enemy_Moblin", 2, 140 * kS) == PossessReason::taken);
+  HvResult r;
+  REQUIRE(hv.from_owner(2, from_game(PossessStatus::died, 1), 141 * kS, r));
+  CHECK(why(here, "Enemy_Moblin", 2, 200 * kS) == PossessReason::lives_spent);
+  s.malice = false;
+  hv.set_settings(s, 200 * kS);
+  CHECK(why(here, "Enemy_Moblin", 2, 200 * kS) == PossessReason::mode_off);
+  hv.stop(201 * kS);
+  CHECK(why(here, "Enemy_Moblin", 2, 201 * kS) == PossessReason::mode_off);
+}
+
 TEST_CASE("heroes villains: Malice starts with a raise, grows with time, losses and hits, and pays for a raise") {
   HvSettings s = on();
   HeroesVillains hv = with(2, s);
@@ -769,4 +1125,442 @@ TEST_CASE("heroes villains setup: a place is fixed at the Start, its rounds are 
   s.on = false;
   hv.set_settings(s, 0);
   CHECK(hv.place().empty());
+}
+
+TEST_CASE("heroes villains: Open world, the Heroes' win is told once, not after a reload nor to a joiner") {
+  HeroesVillains hv = with(3, on(1));
+  hv.pick(2, 1, 0);
+  HvResult r;
+  CHECK_FALSE(hv.beaten(false, 2, kS, r));  // a Villain's word is not enough
+  CHECK(r.out.empty());
+  REQUIRE(hv.beaten(false, 3, kS, r));
+  auto told = all_of<RoundState>(r);
+  REQUIRE(told.size() == 2);
+  CHECK(told[0].phase == RoundPhase::ended);
+  CHECK(told[0].winner == RoundWinner::heroes);
+  CHECK(told[1].phase == RoundPhase::none);
+  // The host's game saw it too, or the save is loaded and the boss beaten again.
+  r = {};
+  CHECK(hv.beaten(true, 1, 60 * kS, r));
+  CHECK(r.out.empty());
+  // A player who joins after it hears of no win.
+  r = hv.join(4, 61 * kS);
+  for (const auto& o : r.out) {
+    if (const auto* m = std::get_if<RoundState>(&o.message)) CHECK(m->phase == RoundPhase::none);
+  }
+  // A new match tells its own. Rounds and the mode off tell none.
+  hv.stop(70 * kS);
+  r = {};
+  CHECK_FALSE(hv.beaten(true, 1, 71 * kS, r));
+  hv.start(0, 72 * kS);
+  CHECK(hv.beaten(true, 1, 73 * kS, r));
+  CHECK(all_of<RoundState>(r).size() == 2);
+  HvSettings rounds = on(1);
+  rounds.rounds = true;
+  HeroesVillains timed = with(2, rounds);
+  r = {};
+  CHECK_FALSE(timed.beaten(true, 1, 0, r));
+}
+
+TEST_CASE("heroes villains: Open world, the Villains stop the Heroes when no respawn is left, and the match goes on") {
+  HvSettings s = on(1);
+  s.hero_respawns = 0;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  const auto stops = [](const HvResult& r) {
+    int n = 0;
+    for (const RoundState& m : all_of<RoundState>(r)) n += m.phase == RoundPhase::ended && m.winner == RoundWinner::villains;
+    return n;
+  };
+  for (int again = 0; again < 2; ++again) {  // the respawns are full again after it: it can happen again
+    const std::uint64_t t = std::uint64_t(again) * 100 * kS;
+    int n = stops(hv.dbno(1, DbnoState::downed, t));
+    n += stops(hv.dbno(2, DbnoState::downed, t + kS));
+    CHECK(n == 0);  // both down: the Game Over comes first
+    n += stops(hv.dbno(1, DbnoState::out, t + 2 * kS));
+    n += stops(hv.dbno(2, DbnoState::out, t + 2 * kS));
+    CHECK(n == 1);
+    CHECK(stops(hv.dbno(1, DbnoState::up, t + 30 * kS)) == 0);
+    CHECK(stops(hv.dbno(2, DbnoState::up, t + 31 * kS)) == 0);
+    CHECK(hv.phase() == RoundPhase::none);
+  }
+  // Unlimited respawns (the default): never.
+  HeroesVillains free = with(2, on(1));
+  free.pick(2, 1, 0);
+  CHECK(stops(free.dbno(1, DbnoState::downed, 0)) == 0);
+  CHECK(stops(free.dbno(1, DbnoState::out, kS)) == 0);
+}
+
+TEST_CASE("heroes villains: a Villain's lives are unlimited in every preset") {
+  for (int p = 0; p < 3; ++p) CHECK(hv_preset(p, on(1)).villain_lives == kHvUnlimited);
+}
+
+TEST_CASE("heroes villains: Open world, a Hero who drops and rejoins neither hides nor repeats the Villains' win") {
+  HvSettings s = on(1);
+  s.hero_respawns = 0;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  const auto stops = [](const HvResult& r) {
+    int n = 0;
+    for (const RoundState& m : all_of<RoundState>(r)) n += m.phase == RoundPhase::ended && m.winner == RoundWinner::villains;
+    return n;
+  };
+  // Player 2 drops at the Game Over and is back in it: told when its game says so.
+  CHECK(stops(hv.dbno(2, DbnoState::out, 1 * kS)) == 0);
+  hv.away(2, 2 * kS);
+  hv.back(2, 3 * kS);
+  CHECK(stops(hv.dbno(1, DbnoState::out, 4 * kS)) == 0);
+  CHECK(stops(hv.dbno(2, DbnoState::out, 5 * kS)) == 1);
+  // The same again after the win: not told twice.
+  CHECK(stops(hv.away(2, 6 * kS)) == 0);
+  hv.back(2, 7 * kS);
+  CHECK(stops(hv.dbno(2, DbnoState::out, 8 * kS)) == 0);
+  // Back up, which its game does not tell: the next time all are out is a new win.
+  hv.away(2, 9 * kS);
+  hv.back(2, 10 * kS);
+  CHECK(stops(hv.dbno(2, DbnoState::downed, 60 * kS)) == 0);
+  CHECK(stops(hv.dbno(2, DbnoState::out, 61 * kS)) == 1);
+  // A Hero who is up holds it off while its place is kept; the hold's end tells it.
+  hv.dbno(1, DbnoState::up, 100 * kS);
+  hv.away(1, 101 * kS);
+  CHECK(stops(hv.dbno(2, DbnoState::up, 102 * kS)) == 0);
+  CHECK(stops(hv.dbno(2, DbnoState::out, 103 * kS)) == 0);
+  CHECK(stops(hv.leave(1, 131 * kS)) == 1);
+}
+
+TEST_CASE("heroes villains: Open world, the Heroes stopped: a rejoin still in the old down brings no respawns back") {
+  HvSettings s = on(1);
+  s.hero_respawns = 1;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  for (const std::uint8_t p : {1, 2}) {
+    for (const DbnoState d : {DbnoState::downed, DbnoState::spectating, DbnoState::up}) hv.dbno(p, d, 0);
+    REQUIRE(hv.left(p) == 0);
+  }
+  hv.dbno(2, DbnoState::downed, 1 * kS);
+  hv.leave(2, 2 * kS, {"khero", "ttoken"});
+  hv.dbno(1, DbnoState::out, 3 * kS);   // (the Villains' win)
+  hv.join(2, 4 * kS, {"khero", "ttoken"});
+  hv.dbno(2, DbnoState::downed, 5 * kS);   // the same down: never up since
+  CHECK(hv.left(1) == 0);
+  CHECK(hv.left(2) == 0);
+  hv.dbno(1, DbnoState::up, 6 * kS);   // back from the save
+  CHECK(hv.left(1) == 1);
+  CHECK(hv.left(2) == 1);
+}
+
+TEST_CASE("heroes villains: Open world, the respawns are full again before a rejoin tells its old down: not one too many") {
+  HvSettings s = on(1);
+  s.hero_respawns = 1;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  for (const std::uint8_t p : {1, 2}) {
+    for (const DbnoState d : {DbnoState::downed, DbnoState::spectating, DbnoState::up}) hv.dbno(p, d, 0);
+    REQUIRE(hv.left(p) == 0);
+  }
+  hv.dbno(2, DbnoState::downed, 1 * kS);
+  hv.leave(2, 2 * kS, {"khero", "ttoken"});
+  hv.dbno(1, DbnoState::out, 3 * kS);   // (the Villains' win)
+  hv.join(2, 4 * kS, {"khero", "ttoken"});
+  hv.dbno(1, DbnoState::up, 5 * kS);   // back from the save: full again
+  REQUIRE(hv.left(2) == 1);
+  hv.dbno(2, DbnoState::downed, 6 * kS);   // the old down, told only now
+  CHECK(hv.left(2) == 1);
+}
+
+TEST_CASE("heroes villains: Open world, the Heroes stopped: up without a word, then the same state again, is up in between") {
+  HvSettings s = on(1);
+  s.hero_respawns = 0;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  const auto stops = [](const HvResult& r) {
+    int n = 0;
+    for (const RoundState& m : all_of<RoundState>(r)) n += m.phase == RoundPhase::ended && m.winner == RoundWinner::villains;
+    return n;
+  };
+  int n = stops(hv.dbno(2, DbnoState::downed, 1 * kS));
+  n += stops(hv.away(2, 2 * kS));
+  n += stops(hv.dbno(1, DbnoState::out, 3 * kS));
+  CHECK(n == 1);
+  hv.back(2, 4 * kS);
+  CHECK(stops(hv.dbno(2, DbnoState::downed, 60 * kS)) == 0);   // up since its return, down again now
+  CHECK(stops(hv.dbno(2, DbnoState::out, 61 * kS)) == 1);   // all out again: a new win
+  // The same when it drops before it tells anything: up until the drop.
+  hv.away(2, 100 * kS);
+  hv.back(2, 101 * kS);
+  CHECK(stops(hv.away(2, 160 * kS)) == 0);
+  hv.back(2, 161 * kS);
+  CHECK(stops(hv.dbno(2, DbnoState::downed, 162 * kS)) == 0);
+  CHECK(stops(hv.dbno(2, DbnoState::out, 163 * kS)) == 1);
+  // It leaves instead: only the Hero at the Game Over is still here, so that is the new win.
+  hv.away(2, 200 * kS);
+  hv.back(2, 201 * kS);
+  CHECK(stops(hv.leave(2, 260 * kS, {"khero", "ttoken"})) == 1);
+}
+
+// design-player-left-hold-0153 phase 3: a dropped player's place waits for its rejoin.
+TEST_CASE("heroes villains: a dropped Villain keeps its side and lives, and holds the round") {
+  HvSettings s = on();
+  s.rounds = true;
+  s.villain_lives = 3;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  hv.took(3, kEnemy, 1, 0);
+  HvResult died;
+  REQUIRE(hv.from_owner(3, from_game(PossessStatus::died, 1), 1 * kS, died));
+  REQUIRE(hv.left(3) == 2);
+  hv.took(3, kEnemy, 2, 10 * kS);
+
+  r = hv.away(3, 12 * kS);
+  REQUIRE(all_of<PossessState>(r).size() == 1);
+  CHECK(all_of<PossessState>(r)[0].status == PossessStatus::released);
+  CHECK(r.unlock == std::vector<ObjectId>{kEnemy});
+  CHECK(all_of<SideState>(r).empty());   // (the sides did not change: no line in any chat)
+  CHECK(hv.phase() == RoundPhase::running);
+  r = hv.back(3, 30 * kS);
+  CHECK(hv.side(3) == HvSide::villain);
+  CHECK(hv.left(3) == 2);
+  REQUIRE(all_of<SideState>(r).size() == 1);
+  CHECK(all_of<RoundState>(r).size() == 1);
+
+  // Not back: the hold's end is a leave, and the round has no Villain.
+  hv.away(3, 40 * kS);
+  CHECK(hv.phase() == RoundPhase::running);
+  hv.leave(3, 70 * kS);
+  CHECK(hv.phase() == RoundPhase::ended);
+  // A player with no place kept comes in as any other.
+  hv.back(3, 71 * kS);
+  CHECK(hv.side(3) == HvSide::hero);
+}
+
+TEST_CASE("heroes villains: no round starts for a Villain who is not there") {
+  HvSettings s = on();
+  s.rounds = true;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  hv.away(3, 0);
+  HvResult r;
+  CHECK_FALSE(hv.round_from(true, 1, 1 * kS, r));
+  hv.back(3, 2 * kS);
+  CHECK(hv.round_from(true, 1, 3 * kS, r));
+}
+
+TEST_CASE("heroes villains: a dropped Hero comes back up, and pays for the state it dropped in once") {
+  HvSettings s = on();
+  s.rounds = true;
+  s.hero_respawns = 2;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  REQUIRE(hv.left(2) == 2);
+
+  // Dropped downed, back up: its game tells nothing, and it is up.
+  hv.dbno(2, DbnoState::downed, 1 * kS);
+  hv.away(2, 2 * kS);
+  CHECK(hv.shielded(2, 3 * kS));
+  hv.back(2, 5 * kS);
+  hv.status(2, 0, 5 * kS);
+  CHECK_FALSE(hv.shielded(2, 60 * kS));
+  CHECK(hv.left(2) == 2);
+
+  // Dropped downed, back spectating: one respawn.
+  hv.dbno(2, DbnoState::downed, 61 * kS);
+  hv.away(2, 62 * kS);
+  hv.back(2, 63 * kS);
+  hv.dbno(2, DbnoState::spectating, 63 * kS);
+  CHECK(hv.left(2) == 1);
+
+  // Dropped spectating (twice, before its game said a word), back spectating: paid already.
+  hv.away(2, 64 * kS);
+  hv.back(2, 65 * kS);
+  hv.away(2, 66 * kS);
+  hv.back(2, 67 * kS);
+  hv.dbno(2, DbnoState::spectating, 67 * kS);
+  CHECK(hv.left(2) == 1);
+  // The next one is a new one.
+  hv.dbno(2, DbnoState::up, 68 * kS);
+  hv.dbno(2, DbnoState::spectating, 69 * kS);
+  CHECK(hv.left(2) == 0);
+
+  // Out (spectating with none left): out again when it says so, and with the other Hero out the Villains win.
+  hv.dbno(2, DbnoState::up, 70 * kS);
+  hv.dbno(2, DbnoState::spectating, 71 * kS);
+  hv.away(2, 72 * kS);
+  hv.back(2, 73 * kS);
+  hv.dbno(1, DbnoState::spectating, 74 * kS);
+  hv.dbno(1, DbnoState::up, 75 * kS);
+  hv.dbno(1, DbnoState::spectating, 76 * kS);
+  hv.dbno(1, DbnoState::up, 77 * kS);
+  hv.dbno(1, DbnoState::spectating, 78 * kS);
+  CHECK(hv.phase() == RoundPhase::running);
+  hv.dbno(2, DbnoState::spectating, 79 * kS);
+  CHECK(hv.phase() == RoundPhase::ended);
+}
+
+TEST_CASE("heroes villains: a dropped Hero is not up when the time runs out") {
+  for (const bool returns : {true, false}) {
+    CAPTURE(returns);
+    HvSettings s = on();
+    s.rounds = true;
+    s.round_min = 5;
+    HeroesVillains hv = with(2, s);
+    hv.pick(2, 1, 0);
+    HvResult r;
+    REQUIRE(hv.round_from(true, 1, 0, r));
+    hv.away(1, 290 * kS);
+    if (returns) hv.back(1, 295 * kS);
+    r = hv.tick(300 * kS);
+    REQUIRE(all_of<RoundState>(r).size() == 1);
+    CHECK(all_of<RoundState>(r)[0].winner == (returns ? RoundWinner::heroes : RoundWinner::villains));
+  }
+}
+
+TEST_CASE("heroes villains: a dropped Villain earns no Malice, and is told its meter once back") {
+  HvSettings s = on();
+  s.malice = true;
+  s.malice_start = 1;
+  s.malice_s = 60;
+  HeroesVillains hv = with(2, s);
+  hv.pick(2, 1, 0);
+  REQUIRE(all_of<MaliceState>(hv.tick(1 * kS), 2).size() == 1);
+  const std::uint16_t before = hv.malice(2, 10 * kS);
+  hv.away(2, 10 * kS);
+  CHECK(all_of<MaliceState>(hv.tick(20 * kS), 2).empty());
+  CHECK(hv.malice(2, 39 * kS) == before);
+  hv.back(2, 39 * kS);
+  CHECK(hv.malice(2, 39 * kS) == before);
+  CHECK(all_of<MaliceState>(hv.tick(39 * kS), 2).size() == 1);
+  CHECK(hv.malice(2, 69 * kS) > before);
+}
+
+TEST_CASE("heroes villains: a dropped Hero's time outside the round's area stands still") {
+  HvSettings s = on();
+  s.rounds = true;
+  s.round_area = true;
+  s.hero_respawns = 0;
+  HeroesVillains hv = with(3, s);
+  hv.pick(3, 1, 0);
+  for (std::uint8_t p = 1; p <= 3; ++p) hv.place(p, "Temple");
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r, "Temple"));
+  hv.dbno(2, DbnoState::spectating, 0);   // (player 1 decides the round)
+  hv.place(1, "Field");
+  hv.tick(1 * kS);
+  hv.away(1, 11 * kS);        // 10 s outside
+  hv.tick(36 * kS);
+  hv.back(1, 40 * kS);
+  hv.tick(41 * kS);
+  hv.place(1, "Temple");      // back inside in time
+  hv.tick(42 * kS);
+  hv.place(1, "Field");
+  hv.tick(43 * kS);
+  hv.away(1, 44 * kS);
+  hv.back(1, 70 * kS);
+  hv.tick(98 * kS);
+  CHECK(hv.phase() == RoundPhase::running);
+  hv.tick(100 * kS);          // 30 s outside with the game in
+  CHECK(hv.phase() == RoundPhase::ended);
+}
+
+TEST_CASE("heroes villains: hide and seek, a struck hider seeks, the last one found wins it, all hide again") {
+  HvSettings s = on(2);
+  s.rounds = true;
+  s.seek = true;
+  s.infection = true;  // ignored in a seek round
+  CHECK(hv_settings_of(hv_setting_entries(s)).seek);
+  HeroesVillains hv = with(4, s);
+  hv.pick(1, 1, 0);
+  hv.pick(2, 1, 0);
+  HvResult r;
+  REQUIRE(hv.round_from(true, 1, 0, r));
+  CHECK(hv.found(1, 3, kS).out.empty());  // a spirit cannot be found
+  hv.took(1, kEnemy, 5, kS);
+  CHECK(hv.found(1, 2, kS).out.empty());  // only a Hero finds
+  r = hv.found(1, 3, 2 * kS);
+  CHECK(hv.side(1) == HvSide::hero);
+  CHECK(entry(all_of<SideState>(r).back(), 1)->reason == SideReason::infected);
+  CHECK(all_of<PossessState>(r).front().status == PossessStatus::released);
+  CHECK(r.unlock.size() == 1);
+  CHECK(hv.phase() == RoundPhase::running);
+  hv.took(2, kEnemy, 6, 3 * kS);
+  hv.found(2, 1, 4 * kS);  // the found one seeks
+  CHECK(hv.phase() == RoundPhase::ended);
+  CHECK(hv.side(1) == HvSide::villain);
+  CHECK(hv.side(2) == HvSide::villain);
+  CHECK(hv.side(3) == HvSide::hero);
+}
+
+TEST_CASE("heroes villains: hide and seek, at time only a disguised hider wins, a Hero's kill of the form finds") {
+  HvSettings s = on(2);
+  s.rounds = true;
+  s.seek = true;
+  s.round_min = 3;
+  for (const bool disguised : {false, true}) {
+    HeroesVillains hv = with(4, s);
+    hv.pick(1, 1, 0);
+    hv.pick(2, 1, 0);
+    HvResult r;
+    REQUIRE(hv.round_from(true, 1, 0, r));
+    hv.took(1, kEnemy, 5, kS);
+    HvResult died;
+    CHECK(hv.from_owner(1, from_game(PossessStatus::died, 3), 2 * kS, died));
+    CHECK(hv.side(1) == HvSide::hero);
+    if (disguised) hv.took(2, kEnemy, 6, 3 * kS);
+    r = hv.tick(181 * kS);
+    CHECK(hv.phase() == RoundPhase::ended);
+    CHECK(all_of<RoundState>(r).back().winner == (disguised ? RoundWinner::villains : RoundWinner::heroes));
+  }
+}
+
+TEST_CASE("heroes villains: hide and seek, the found one's own pick, their place, and a leave and rejoin") {
+  HvSettings s = on(2);
+  s.rounds = true;
+  s.seek = true;
+  const auto started = [&] {
+    HeroesVillains hv = with(4, s);
+    hv.pick(1, 1, 0);
+    hv.pick(2, 1, 0);
+    HvResult r;
+    REQUIRE(hv.round_from(true, 1, 0, r));
+    hv.took(1, kEnemy, 5, kS);
+    return hv;
+  };
+  HvResult r;
+  {  // asked for Hero before the find, or after it: a Hero after the round too
+    HeroesVillains before = started();
+    before.pick(1, 0, kS);
+    before.found(1, 3, 2 * kS);
+    before.round_from(true, 0, 3 * kS, r);
+    CHECK(before.side(1) == HvSide::hero);
+    HeroesVillains after = started();
+    after.found(1, 3, 2 * kS);
+    after.pick(1, 0, 2 * kS);
+    after.round_from(true, 0, 3 * kS, r);
+    CHECK(after.side(1) == HvSide::hero);
+    CHECK(after.side(2) == HvSide::villain);
+  }
+  {  // their Villain place is kept: another Hero is told so, not "at the round's end"
+    HeroesVillains hv = started();
+    hv.found(1, 3, 2 * kS);
+    CHECK(entry(all_of<SideState>(hv.pick(3, 1, 2 * kS), 3).at(0), 3)->reason == SideReason::villains_full);
+    CHECK(entry(all_of<SideState>(hv.pick(1, 1, 2 * kS), 1).at(0), 1)->reason == SideReason::round_running);
+    hv.round_from(true, 0, 3 * kS, r);
+    CHECK(hv.side(1) == HvSide::villain);
+    CHECK(hv.side(3) == HvSide::hero);
+  }
+  for (const bool back_in_round : {true, false}) {
+    HeroesVillains hv = started();
+    hv.found(1, 3, 2 * kS);
+    hv.leave(1, 3 * kS, {"a"});
+    if (back_in_round) {
+      hv.join(1, 4 * kS, {"a"});
+      CHECK(hv.side(1) == HvSide::hero);
+    }
+    hv.round_from(true, 0, 5 * kS, r);
+    if (!back_in_round) hv.join(1, 6 * kS, {"a"});
+    CHECK(hv.side(1) == HvSide::villain);
+  }
 }

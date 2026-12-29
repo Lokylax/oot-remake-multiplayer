@@ -144,6 +144,39 @@ TEST_CASE("fix-twinrova-0140: an older peer skips component 11 and keeps the res
   CHECK(back == Message{test::full_sample()});
 }
 
+TEST_CASE("twinrova-beam-both: a sample carries what the Mirror Shield shot, components 14 and 15 (no bump)") {
+  PlayerSample s = test::full_sample();
+  ShieldShots& shots = s.shield_shots.emplace();
+  shots.calls.seq = 2;
+  shots.calls.recent.resize(2);
+  shots.calls.recent[0].seq = 1;
+  shots.calls.recent[0].index = 3;
+  shots.calls.recent[1].seq = 2;
+  shots.calls.recent[1].kind = BossShooterKind::shoot;
+  shots.calls.recent[1].asked = 3;
+  shots.aim = std::array<float, 3>{1.0f, 2.0f, 3.0f};
+  BossShooterBody& body = s.shield_shot_bodies.emplace().recent.emplace_back();
+  body.seq = 1;
+  body.name = "Skl_Root";
+  Message back;
+  REQUIRE(decode(encoded_sample(s), back) == Error::none);
+  CHECK(back == Message{s});
+  s.shield_shots->aim.reset();
+  REQUIRE(decode(encoded_sample(s), back) == Error::none);
+  CHECK(back == Message{s});
+  // Cut short, or a call past the newest: refused.
+  Bytes b = encoded_sample(test::full_sample());
+  put_u16(b, 14);
+  put_u16(b, 2);
+  b.push_back(1);
+  b.push_back(2);
+  fix_length(b);
+  CHECK(decode(b, back) != Error::none);
+  s.shield_shots->calls.seq = 1;
+  Bytes none;
+  CHECK(encode(Message{s}, none) == Error::bad_value);
+}
+
 TEST_CASE("build-pvp-shield-block-p1: a sample carries the Link's guard, component 12 (no bump)") {
   PlayerSample s = test::full_sample();
   s.guard_state = kGuardStateGuarding | kGuardStateLockOn;
@@ -299,7 +332,10 @@ TEST_CASE("truncated buffers are refused at every length") {
                                   (std::holds_alternative<PlayerId>(m) && (full.size() - n) % kPcPartBytes == 0) ||
                                   // DAMAGE without its optional hit place (protocol 12), and only that
                                   (std::holds_alternative<Damage>(m) && std::get<Damage>(m).hit_at &&
-                                   n == full.size() - 12);
+                                   n == full.size() - 12) ||
+                                  // BOSS_SCENE without its optional start_in_ms (protocol 28, P-D), and only that
+                                  (std::holds_alternative<BossScene>(m) && std::get<BossScene>(m).start_in_ms != 0 &&
+                                   n == full.size() - 2);
           CHECK(may_shrink);
         }
       }
@@ -851,7 +887,7 @@ TEST_CASE("bad flag messages are refused") {
   CHECK(refused(FlagState{0, {}}));
   CHECK(refused(FlagSet{17, {test::flag_entries()[0]}}));
   CHECK(refused(FlagSet{0, {{1, 0, FlagKind::boolean, 2}}}));
-  CHECK(refused(FlagSet{0, {{1, 0, static_cast<FlagKind>(5), 0}}}));
+  CHECK(refused(FlagSet{0, {{1, 0, static_cast<FlagKind>(6), 1}}}));
   CHECK(refused(FlagSet{0, {{1, 0, FlagKind::float32, 0x7F800000u}}}));  // infinity
   CHECK(refused(FlagSet{0, {{1, 0, FlagKind::float32, 0x7FC00000u}}}));  // NaN
   CHECK(refused(FlagState{0, {{1, 2, FlagKind::int32, 5}, {1, 2, FlagKind::int32, 6}}}));
@@ -861,7 +897,7 @@ TEST_CASE("bad flag messages are refused") {
 
   SUBCASE("on decode") {
     Bytes b = must_encode(FlagSet{0, {{1, 0, FlagKind::boolean, 1}}});
-    b[kHeaderSize + 1 + 2 + 7] = 5;  // kind (4 is a count delta)
+    b[kHeaderSize + 1 + 2 + 7] = 6;  // kind (4 is a count delta, 5 a give-back)
     CHECK(decode_bytes(b) == Error::bad_value);
     b[kHeaderSize + 1 + 2 + 7] = 0;
     b[kHeaderSize + 1 + 2 + 8] = 2;  // a boolean of 2
@@ -1269,6 +1305,7 @@ TEST_CASE("object messages have their numbers, channels and senders") {
   CHECK(static_cast<int>(MessageType::object_present) == 18);
   CHECK(static_cast<int>(MessageType::damage) == 25);
   CHECK(channel_of(MessageType::object_sample) == kChannelObjectSamples);
+  CHECK(channel_of(MessageType::object_pose) == kChannelObjectSamples);
   CHECK(channel_of(MessageType::damage) == kChannelOwnership);
   CHECK(channel_of(MessageType::object_owner) == kChannelOwnership);
   CHECK_FALSE(allowed_on_channel(MessageType::object_sample, kChannelOwnership));
@@ -1327,6 +1364,60 @@ TEST_CASE("damage carries the hit record, optional, alone or after the hit place
   cut.resize(cut.size() - 4);
   fix_length(cut);
   CHECK(decode_bytes(cut) == Error::trailing_bytes);
+}
+
+TEST_CASE("boss rally P-A: DAMAGE rally_return carries its ball, a reflect call rides component 30 (protocol 28)") {
+  // The sender's Link sent a rally ball back on its copy: the owner learns which shooter record and shot it was.
+  Damage d{0, test::kPlacedId, 1, 0, static_cast<std::uint8_t>(DamageCause::rally_return), {1.0f, 2.0f, 3.0f}, {}};
+  d.rally = RallyReturn{0x1234u, 2, 7, 1.5f};
+  Damage plain{0, test::kPlacedId, 1, 0, 1, {1.0f, 2.0f, 3.0f}, {}};
+  const Bytes with = must_encode(d);
+  CHECK(with.size() == must_encode(plain).size() + 16);
+  Message back;
+  REQUIRE(decode(with, back) == Error::none);
+  CHECK(std::get<Damage>(back) == d);
+  // fix-rally-ball-waits-for-player-0152: rally_over names its ball the same way.
+  Damage over = d;
+  over.cause = static_cast<std::uint8_t>(DamageCause::rally_over);
+  REQUIRE(decode(must_encode(over), back) == Error::none);
+  CHECK(std::get<Damage>(back) == over);
+  d.hit_at = Vec3{18.5f, 61.0f, 67.8f};  // the hit place and the ball together (tail 28)
+  REQUIRE(decode(must_encode(d), back) == Error::none);
+  CHECK(std::get<Damage>(back) == d);
+  d.hit_at.reset();
+  Bytes out;
+  Damage no_tail = d;  // the cause without the ball: refused
+  no_tail.rally.reset();
+  CHECK(encode(no_tail, out) == Error::bad_value);
+  Damage no_cause = plain;  // a ball without the cause: refused
+  no_cause.rally = RallyReturn{0x1234u, 2, 7, 1.5f};
+  CHECK(encode(no_cause, out) == Error::bad_value);
+  Damage negative = d;  // a negative distance: refused, on both sides
+  negative.rally->link_distance = -1.0f;
+  CHECK(encode(negative, out) == Error::bad_value);
+  Bytes raw = with;
+  const float minus = -1.0f;
+  std::memcpy(raw.data() + raw.size() - 4, &minus, 4);
+  CHECK(decode_bytes(raw) == Error::bad_value);
+  Bytes cut = with;  // the cause with a short tail: refused
+  cut.resize(cut.size() - 16);
+  fix_length(cut);
+  CHECK(decode_bytes(cut) == Error::bad_value);
+  Bytes extra = must_encode(plain);  // another cause with 16 more bytes: not read as a ball
+  extra.insert(extra.end(), with.end() - 16, with.end());
+  fix_length(extra);
+  CHECK(decode_bytes(extra) != Error::none);
+
+  // Component 30 kind 4: the owner sent shot (key, asked) back; no tail.
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  BossShooterCall f{6, BossShooterKind::shoot, 0x1234u, 2, 2, {}};
+  BossShooterCall r{7, BossShooterKind::reflect, 0x1234u, 2, 2, {}};
+  s.state.shooter = BossShooterCalls{7, {f, r}};
+  REQUIRE(decode(must_encode(s), back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  s.state.shooter->recent[1].tail[0] = 1;  // no bytes past its (empty) tail
+  CHECK(encode(s, out) == Error::bad_value);
 }
 
 TEST_CASE("object samples carry the owner's newest hit, component 21 (protocol 14)") {
@@ -1389,7 +1480,7 @@ TEST_CASE("object samples carry a boss Shooter's calls, component 30 (rows 222, 
   s.state.shooter = BossShooterCalls{0, {}};
   REQUIRE(decode(must_encode(s), back) == Error::none);
   CHECK(std::get<ObjectSample>(back) == s);
-  // Refused: seqs from 1, rising, none above seq; a kind 1 to 3; no bytes past the kind's tail; at most 8.
+  // Refused: seqs from 1, rising, none above seq; a kind 1 to 4; no bytes past the kind's tail; at most 8.
   Bytes out;
   s.state.shooter = BossShooterCalls{5, {p, f, z}};
   s.state.shooter->recent[0].seq = 0;
@@ -1400,8 +1491,9 @@ TEST_CASE("object samples carry a boss Shooter's calls, component 30 (rows 222, 
   s.state.shooter->seq = 4;
   CHECK(encode(s, out) == Error::bad_value);
   s.state.shooter->seq = 5;
-  s.state.shooter->recent[1].kind = static_cast<BossShooterKind>(4);
+  s.state.shooter->recent[2].kind = static_cast<BossShooterKind>(5);  // kinds 1 to 4 (4: reflect, P-A)
   CHECK(encode(s, out) == Error::bad_value);
+  s.state.shooter->recent[2].kind = BossShooterKind::sleep;
   s.state.shooter->recent[1].kind = BossShooterKind::shoot;
   s.state.shooter->recent[1].tail[kBossShooterShootTail] = 1;
   CHECK(encode(s, out) == Error::bad_value);
@@ -1418,6 +1510,76 @@ TEST_CASE("object samples carry a boss Shooter's calls, component 30 (rows 222, 
   Bytes raw = must_encode(s);
   raw.back() = static_cast<std::uint8_t>(kMaxBossShooterCalls + 1);
   CHECK(decode_bytes(raw) == Error::bad_value);
+}
+
+TEST_CASE("object samples carry where a boss turns its look-IK bones, component 45 (fix-twinrova-beam)") {
+  CHECK(static_cast<int>(ObjectComponent::look_ik) == 45);
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  const Bytes none = must_encode(s);
+  LookIkSlot broom{0x11111111, 0, 1, {1.5f, 2.0f, -3.0f}, {0.0f, 0.5f, 0.0f}, 0, true, 1};
+  LookIkSlot head{0x22222222, 7, 1, {4.0f, 5.0f, 6.0f}, {}, 1, false, 3};
+  s.state.look_ik = BossLookIk{{broom, head}};
+  const Bytes bytes = must_encode(s);
+  CHECK(bytes.size() == none.size() + 4 + 1 + 2 * 39);
+  Message back;
+  REQUIRE(decode(bytes, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  REQUIRE(decode(none, back) == Error::none);
+  CHECK_FALSE(std::get<ObjectSample>(back).state.look_ik);
+  Bytes out;
+  const auto refused = [&](auto&& change) {
+    ObjectSample bad = s;
+    change(bad.state.look_ik->slots);
+    return encode(bad, out) == Error::bad_value;
+  };
+  using Slots = std::vector<LookIkSlot>;
+  CHECK(refused([](Slots& l) { l.clear(); }));
+  CHECK(refused([](Slots& l) { l.resize(5, l[0]); }));
+  CHECK(refused([](Slots& l) { l[1] = l[0]; }));
+  CHECK(refused([](Slots& l) { l[0].controller = 0; }));
+  CHECK(refused([](Slots& l) { l[0].index = 8; }));
+  CHECK(refused([](Slots& l) { l[0].at[1] = std::numeric_limits<float>::infinity(); }));
+  CHECK(refused([](Slots& l) { l[0].offset[0] = std::numeric_limits<float>::quiet_NaN(); }));
+  // The decoder refuses a count over 4 and an `active` that is no bool.
+  const std::size_t at = none.size() + 4;
+  REQUIRE(bytes[at] == 2);
+  Bytes bad = bytes;
+  bad[at] = 5;
+  CHECK(decode(bad, back) != Error::none);
+  bad = bytes;
+  bad[at + 1 + 37] = 2;
+  CHECK(decode(bad, back) != Error::none);
+}
+
+TEST_CASE("object samples carry the fields a boss's shots left, component 51 (fix-twinrova-field)") {
+  CHECK(static_cast<int>(ObjectComponent::shot_fields) == 51);
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  Message back;
+  s.state.shot_fields = ShotFields{};
+  REQUIRE(decode(must_encode(s), back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  ShotField f{2, 77, 1, {}, {2, BossShooterKind::shoot, 2, "", std::vector<std::uint8_t>(0x78, 0x11), {}}};
+  f.tail.fill(0xff);  // (the game's NaNs)
+  s.state.shot_fields = ShotFields{2, {f}, {1, 2}};
+  REQUIRE(decode(must_encode(s), back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  Bytes out;
+  const auto refused = [&](auto&& change) {
+    ObjectSample bad = s;
+    change(*bad.state.shot_fields);
+    return encode(bad, out) == Error::bad_value;
+  };
+  CHECK(refused([](ShotFields& v) { v.seq = 1; }));
+  CHECK(refused([](ShotFields& v) { v.live = {2, 1}; }));
+  CHECK(refused([](ShotFields& v) { v.live = {3}; }));
+  CHECK(refused([](ShotFields& v) { v.live = {0}; }));
+  CHECK(refused([](ShotFields& v) { v.recent[0].seq = 1; }));
+  CHECK(refused([](ShotFields& v) { v.recent[0].shot_key = 0; }));
+  CHECK(refused([](ShotFields& v) { v.recent[0].shot_index = -1; }));
+  CHECK(refused([](ShotFields& v) { v.recent.push_back(v.recent[0]); }));
+  CHECK(refused([](ShotFields& v) { std::fill_n(v.recent[0].shoot.plain.begin() + kShotFieldPlace, 4, 0xff); }));
 }
 
 TEST_CASE("object samples carry the bodies of a boss Shooter's calls, component 39 (design-ganon-copy-shots-0144)") {
@@ -1641,7 +1803,7 @@ TEST_CASE("component 24 carries a named ask's places (row 222: Twinrova's 'Ice' 
 
 TEST_CASE("object id layout on the wire") {
   const Bytes b = must_encode(ObjectOwner{test::kMadeId, 2, 0x0102, 0x0a0b0c0d});
-  REQUIRE(b.size() == kHeaderSize + 10 + 1 + 2 + 4);
+  REQUIRE(b.size() == kHeaderSize + 10 + 1 + 2 + 4 + 1);  // (last: has state)
   CHECK(b[4] == 1);  // made
   CHECK(b[5] == 2);  // maker
   CHECK(b[6] == 7);  // counter, little-endian
@@ -1673,6 +1835,29 @@ TEST_CASE("bad object messages are refused") {
         Error::bad_value);
   CHECK(encode(ObjectRemove{0, test::kMadeId, 0, static_cast<RemoveReason>(5), {}}, out) ==
         Error::bad_value);
+  // The breaker of a Trial run's pot: a last byte only when known.
+  Bytes plain;
+  Bytes named;
+  REQUIRE(encode(ObjectRemove{2, test::kMadeId, 1, RemoveReason::dead, {1, 2, 3}}, plain) == Error::none);
+  REQUIRE(encode(ObjectRemove{2, test::kMadeId, 1, RemoveReason::dead, {1, 2, 3}, 3}, named) == Error::none);
+  CHECK(named.size() == plain.size() + 1);
+  Message back;
+  REQUIRE(decode(plain, back) == Error::none);
+  CHECK(std::get<ObjectRemove>(back).breaker == 0);
+  REQUIRE(decode(named, back) == Error::none);
+  CHECK(std::get<ObjectRemove>(back).breaker == 3);
+  CHECK_FALSE(std::get<ObjectRemove>(back).own_hit);
+  // By his own hit: the same bytes but the reason (hit), which a game that does not know it reads too.
+  Bytes own;
+  const ObjectRemove hit{2, test::kMadeId, 1, RemoveReason::dead, {1, 2, 3}, 3, true};
+  REQUIRE(encode(hit, own) == Error::none);
+  CHECK(own.size() == named.size());
+  REQUIRE(decode(own, back) == Error::none);
+  CHECK(std::get<ObjectRemove>(back) == hit);
+  CHECK(encode(ObjectRemove{2, test::kMadeId, 1, RemoveReason::dead, {}, 0, true}, out) == Error::bad_value);
+  CHECK(encode(ObjectRemove{2, test::kMadeId, 1, RemoveReason::gone, {}, 3, true}, out) == Error::bad_value);
+  CHECK(encode(ObjectRemove{2, test::kMadeId, 1, RemoveReason::hit, {}, 3}, out) == Error::bad_value);
+  CHECK(encode(ObjectRemove{0, test::kMadeId, 0, RemoveReason::dead, {}, kMaxPlayers + 1}, out) == Error::bad_value);
   ObjectSample s{0, test::kMadeId, 0, {}};
   s.state.fuse = nan;
   CHECK(encode(s, out) == Error::bad_value);
@@ -2272,7 +2457,7 @@ TEST_CASE("a Link sound has its number, channel and layout, and only the game's 
   CHECK(sender_of(n) == 16);
   const std::string longest(kMaxLinkSoundChars, 'a');
   const Bytes b = must_encode(LinkSound{0, longest});
-  REQUIRE(b.size() == kHeaderSize + 1 + 2 + kMaxLinkSoundChars + 1);  // player, the name, piece (protocol 27)
+  REQUIRE(b.size() == kHeaderSize + 1 + 2 + kMaxLinkSoundChars + 1 + 8);  // player, the name, piece (protocol 27), time (33)
   Message back;
   REQUIRE(decode(b, back) == Error::none);
   CHECK(std::get<LinkSound>(back).name == longest);
@@ -2286,7 +2471,7 @@ TEST_CASE("a Link sound has its number, channel and layout, and only the game's 
     CHECK(encode(LinkSound{0, "Ocarina_D", 1}, o) == Error::bad_value);
     CHECK(encode(LinkSound{0, "Ocarina_D", kLinkEffectNavi + 1}, o) == Error::bad_value);
     Bytes held = navi;
-    held.back() = 1;  // a held piece has no sound user of its own
+    held[held.size() - 9] = 1;  // a held piece has no sound user of its own
     Message m1;
     CHECK(decode(held, m1) == Error::bad_value);
     Bytes cut = navi;
@@ -2317,7 +2502,7 @@ TEST_CASE("a Link effect has its number, channel and layout, its end flag, and o
   CHECK(sender_of(n) == 16);
   const std::string longest(kMaxLinkSoundChars, 'a');
   const Bytes b = must_encode(LinkEffect{3, kLinkEffectEnd, longest});
-  REQUIRE(b.size() == kHeaderSize + 1 + 1 + 1 + 2 + kMaxLinkSoundChars);  // player, flags, piece, the key
+  REQUIRE(b.size() == kHeaderSize + 1 + 1 + 1 + 2 + kMaxLinkSoundChars + 8);  // player, flags, piece, the key, time (33)
   Message back;
   REQUIRE(decode(b, back) == Error::none);
   CHECK(std::get<LinkEffect>(back) == LinkEffect{3, kLinkEffectEnd, longest});
@@ -2347,6 +2532,18 @@ TEST_CASE("a Link effect has its number, channel and layout, its end flag, and o
 }
 
 TEST_CASE("an emote has its number, channel and layout, and only a known range of ids passes") {
+  CHECK(static_cast<int>(MessageType::rogue_wave) == 503);
+  CHECK(channel_of(MessageType::rogue_wave) == kChannelSession);
+  CHECK_FALSE(ring_lane_of(MessageType::rogue_wave));
+  {
+    Bytes w;
+    CHECK(encode(RogueWave{0, 0, 1, {}, {}, 0}, w) == Error::bad_value);
+    CHECK(encode(RogueWave{0, 1, 1, {kMaxWavePlace * 2, 0, 0}, {}, 0}, w) == Error::bad_value);
+    CHECK(encode(RogueWave{0, 1, 1, {}, {0, std::nanf(""), 0}, 0}, w) == Error::bad_value);
+    const Bytes wave = must_encode(RogueWave{0, 1, 1, {}, {}, 200});
+    CHECK(wave.size() == kHeaderSize + 3 + 24 + 1 + 8);
+    CHECK(wave[wave.size() - 9] == 200);  // the lean, before the time; every value is one
+  }
   CHECK(static_cast<int>(MessageType::emote) == 615);
   CHECK(channel_of(MessageType::emote) == kChannelSession);
   CHECK_FALSE(allowed_on_channel(MessageType::emote, kChannelPlayerSamples));
@@ -2365,6 +2562,31 @@ TEST_CASE("an emote has its number, channel and layout, and only a known range o
   CHECK(encode(Emote{0, 0}, out) == Error::bad_value);
   CHECK(encode(Emote{0, kMaxEmoteId + 1}, out) == Error::bad_value);
   CHECK(encode(Emote{17, 1}, out) == Error::bad_value);
+}
+
+TEST_CASE("a report offer has its number, channel and layout, and an id") {
+  CHECK(static_cast<int>(MessageType::report_offer) == 675);
+  CHECK(channel_of(MessageType::report_offer) == kChannelSession);
+  CHECK_FALSE(allowed_on_channel(MessageType::report_offer, kChannelProgress));
+  CHECK(may_send(Sender::client, MessageType::report_offer));
+  CHECK(may_send(Sender::server, MessageType::report_offer));
+  CHECK(type_name(675) == "REPORT_OFFER");
+  ReportOffer o{0, {}};
+  for (std::size_t i = 0; i < o.id.size(); ++i) o.id[i] = static_cast<std::uint8_t>(i);
+  Message n = o;
+  CHECK(check_received(n, Sender::client, kChannelSession) == Error::none);
+  CHECK(check_received(n, Sender::server, kChannelSession) == Error::wrong_sender);
+  CHECK(set_sender(n, 7));
+  CHECK(sender_of(n) == 7);
+  const Bytes b = must_encode(n);
+  REQUIRE(b.size() == kHeaderSize + 17);
+  Message back;
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(back == n);
+  Bytes out;
+  CHECK(encode(ReportOffer{0, {}}, out) == Error::bad_value);
+  o.player_number = 17;
+  CHECK(encode(o, out) == Error::bad_value);
 }
 
 TEST_CASE("a name change has its number, channel and layout, and holds a name") {
@@ -2543,7 +2765,7 @@ TEST_CASE("grass cuts have their number, channel and layout") {
   CHECK(set_sender(g, 2));
   CHECK(sender_of(g) == 2);
   const Bytes b = must_encode(Cut());
-  REQUIRE(b.size() == kHeaderSize + 1 + 2 + 17 + 12 + 4 + 1 + 36);
+  REQUIRE(b.size() == kHeaderSize + 1 + 2 + 17 + 12 + 4 + 1 + 36 + 8);
   Message back;
   REQUIRE(decode(b, back) == Error::none);
   CHECK(std::get<GrassCut>(back) == Cut());  // NaN comes back as NaN
@@ -2619,7 +2841,7 @@ TEST_CASE("world messages have their numbers, channels and layouts") {
     REQUIRE(decode(must_encode(stamped), back) == Error::none);
     CHECK(back == stamped);
   }
-  CHECK(must_encode(Broke()).size() == kHeaderSize + 1 + 2 + 21 + 8 + 12 + 1);
+  CHECK(must_encode(Broke()).size() == kHeaderSize + 1 + 2 + 21 + 8 + 12 + 1 + 8);
   CHECK(must_encode(Moved()).size() == kHeaderSize + 1 + 2 + 12 + 8 + 8 + 12 + 16 + 1);
   CHECK(must_encode(Rested()).size() == kHeaderSize + 1 + 2 + 12 + 8 + 12 + 16);
 }
@@ -2665,6 +2887,70 @@ TEST_CASE("bad world messages are refused") {
   CHECK(out.empty());
 }
 
+TEST_CASE("design-sync-all-0152 SW: the one-off events carry their time, 0 or not, and no other type has one") {
+  CHECK(kProtocolVersion >= 33);
+  WorldHit hit;
+  hit.scene = "Kakariko";
+  hit.hash = 0x70;
+  const std::vector<Message> events{NaviSample{},
+                                    LinkSound{0, "Ocarina_D"},
+                                    LinkEffect{0, 0, "DinFire"},
+                                    RogueWave{},
+                                    Broke(),
+                                    hit,
+                                    Cut(),
+                                    DoorPlay{0, 0x11, 0x22},
+                                    EnemySound{0, test::kPlacedId, "Bite"}};
+  for (const Message& m : events) {
+    CAPTURE(static_cast<int>(type_of(m)));
+    Message plain = m;
+    REQUIRE(event_time(plain) != nullptr);
+    CHECK(*event_time(plain) == 0);
+    for (const std::uint64_t t : {std::uint64_t{0}, std::uint64_t{0x0102030405060708}}) {
+      const Message sent = stamped(m, t);
+      const Bytes b = must_encode(sent);
+      Message back;
+      REQUIRE(decode(b, back) == Error::none);
+      CHECK(back == sent);
+      REQUIRE(event_time(back) != nullptr);
+      CHECK(*event_time(back) == t);
+      Bytes old(b.begin(), b.end() - 8);  // a protocol 32 build's: no time
+      const std::size_t body = old.size() - kHeaderSize;
+      old[2] = static_cast<std::uint8_t>(body & 0xff);
+      old[3] = static_cast<std::uint8_t>(body >> 8);
+      CHECK(decode(old, back) != Error::none);
+    }
+  }
+  Message chat = Chat{0, "hey"};
+  CHECK(event_time(chat) == nullptr);
+  CHECK(stamped(chat, 7) == chat);
+  // Read as 0: further from now than 5 s, either way.
+  constexpr std::uint64_t now = 100'000'000;
+  CHECK(sane_event_time(now - 100'000, now) == now - 100'000);
+  CHECK(sane_event_time(now + kEventTimeRangeUs, now) == now + kEventTimeRangeUs);
+  CHECK(sane_event_time(now + kEventTimeRangeUs + 1, now) == 0);
+  CHECK(sane_event_time(now - kEventTimeRangeUs - 1, now) == 0);
+  CHECK(sane_event_time(0, now) == 0);
+  CHECK(sane_event_time(~std::uint64_t{0}, now) == 0);
+}
+
+TEST_CASE("design-sync-all-0152 SW: OBJECT_OWNER round-trips with and without the object's state") {
+  ObjectOwner m{test::kPlacedId, 2, 9, 4};
+  Message back;
+  REQUIRE(decode(must_encode(m), back) == Error::none);
+  CHECK(std::get<ObjectOwner>(back) == m);
+  CHECK_FALSE(std::get<ObjectOwner>(back).state.has_value());
+  m.state.emplace();
+  m.state->time = {123'456'789, 0};
+  m.state->position = Vec3{1.0f, 2.0f, 3.0f};
+  const Bytes b = must_encode(m);
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(std::get<ObjectOwner>(back) == m);
+  Bytes bad = b;
+  bad[kHeaderSize + 17] = 2;  // has state: 0 or 1 only
+  CHECK(decode(bad, back) == Error::bad_value);
+}
+
 TEST_CASE("a world hit has its number, channel and layout") {
   CHECK(static_cast<int>(MessageType::world_hit) == 35);
   WorldHit h;
@@ -2675,7 +2961,7 @@ TEST_CASE("a world hit has its number, channel and layout") {
   CHECK(channel_of(Message{h}) == kChannelSession);
   CHECK(check_received(Message{h}, Sender::client, kChannelSession) == Error::none);
   const Bytes b = must_encode(h);
-  CHECK(b.size() == kHeaderSize + 1 + 2 + 8 + 8 + 12 + 12);
+  CHECK(b.size() == kHeaderSize + 1 + 2 + 8 + 8 + 12 + 12 + 8);
   Message back;
   REQUIRE(decode(b, back) == Error::none);
   CHECK(std::get<WorldHit>(back) == h);
@@ -2842,6 +3128,38 @@ TEST_CASE("flag load: type 136, progress channel, both ways, room and load numbe
   CHECK(decode(out, back) != Error::none);
 }
 
+TEST_CASE("flag delta and its ack: types 137 and 138, progress channel, one count change with its numbers") {
+  CHECK(static_cast<int>(MessageType::flag_delta) == 137);
+  CHECK(static_cast<int>(MessageType::flag_delta_ack) == 138);
+  for (const MessageType t : {MessageType::flag_delta, MessageType::flag_delta_ack}) {
+    CHECK(channel_of(t) == kChannelProgress);
+    CHECK(allowed_on_channel(t, kChannelProgress));
+    CHECK_FALSE(allowed_on_channel(t, kChannelSession));
+    CHECK(may_send(Sender::client, t));
+    CHECK(may_send(Sender::server, t));
+  }
+  CHECK(type_name(137) == "FLAG_DELTA");
+  CHECK(type_name(138) == "FLAG_DELTA_ACK");
+  const FlagEntry up{7, 0, FlagKind::count_delta, 1};
+  const FlagEntry total{7, 0, FlagKind::int32, 3};
+  std::vector<std::uint8_t> out;
+  CHECK(encode(Message{FlagDelta{0, 1, 1, 0, up}}, out) == Error::none);
+  CHECK(encode(Message{FlagDelta{0, 0, 1, 0, up}}, out) != Error::none);     // no stream
+  CHECK(encode(Message{FlagDelta{0, 1, 0, 0, up}}, out) != Error::none);     // no number
+  CHECK(encode(Message{FlagDelta{0, 1, 1, 0, total}}, out) != Error::none);  // a value is no change
+  CHECK(encode(Message{FlagDelta{0, 1, 1, 0, FlagEntry{7, 0, FlagKind::count_delta, 0}}}, out) != Error::none);
+  const FlagEntry back{7, 0, FlagKind::count_back, 1};
+  CHECK(encode(Message{FlagDelta{0, 1, 1, 0, back}}, out) == Error::none);
+  CHECK(encode(Message{FlagDelta{0, 1, 1, 0, FlagEntry{7, 0, FlagKind::count_back, 0xffffffffu}}}, out) != Error::none);
+  CHECK(encode(Message{FlagOrigin{2, {back}}}, out) == Error::none);
+  CHECK(encode(Message{FlagState{1, {back}}}, out) != Error::none);  // totals only
+  CHECK(encode(Message{FlagDeltaAck{1, 1, 1, back}}, out) != Error::none);
+  CHECK(encode(Message{FlagDeltaAck{1, 1, 1, total}}, out) == Error::none);
+  CHECK(encode(Message{FlagDeltaAck{0, 1, 1, total}}, out) != Error::none);  // for nobody
+  CHECK(encode(Message{FlagDeltaAck{1, 1, 1, up}}, out) != Error::none);     // a change is no total
+  CHECK(encode(Message{FlagDeltaAck{1, 1, 1, FlagEntry{7, 0, FlagKind::boolean, 1}}}, out) != Error::none);
+}
+
 TEST_CASE("save ask and save part: types 206 and 207, session channel, both ways, parts checked") {
   CHECK(static_cast<int>(MessageType::save_ask) == 206);
   CHECK(static_cast<int>(MessageType::save_part) == 207);
@@ -2901,6 +3219,68 @@ TEST_CASE("save ask and save part: types 206 and 207, session channel, both ways
   CHECK(decode(b, back) != Error::none);
 }
 
+TEST_CASE("save offer: types 208 and 209, and a save part with reason offered has one receiver") {
+  CHECK(static_cast<int>(MessageType::save_offer) == 208);
+  CHECK(static_cast<int>(MessageType::save_offer_answer) == 209);
+  for (const MessageType type : {MessageType::save_offer, MessageType::save_offer_answer}) {
+    CHECK(channel_of(type) == kChannelSession);
+    CHECK(allowed_on_channel(type, kChannelSession));
+    CHECK_FALSE(allowed_on_channel(type, kChannelProgress));
+    CHECK(may_send(Sender::client, type));
+    CHECK(may_send(Sender::server, type));
+  }
+  CHECK(type_name(208) == "SAVE_OFFER");
+  CHECK(type_name(209) == "SAVE_OFFER_ANSWER");
+
+  Message back;
+  Bytes out;
+  const SaveOffer offer{2, 7, 0x0123456789abcdefull, 7200, 170'000, 0xDEADBEEFu, 0x1234u, true};
+  REQUIRE(decode(must_encode(offer), back) == Error::none);
+  CHECK(back == Message{offer});
+  Message relayed = SaveOffer{0, 7, 1, 0, 1, 0, 0, false};
+  CHECK(set_sender(relayed, 3));
+  CHECK(std::get<SaveOffer>(relayed).player_number == 3);
+  SaveOffer bad = offer;
+  bad.total_size = 0;
+  CHECK(encode(bad, out) == Error::bad_value);
+  bad.total_size = kMaxSaveBytes + 1;
+  CHECK(encode(bad, out) == Error::bad_value);
+  bad = offer;
+  bad.offer_id = 0;
+  CHECK(encode(bad, out) == Error::bad_value);
+  bad = offer;
+  bad.game_id = 0;
+  CHECK(encode(bad, out) == Error::bad_value);
+  Bytes b = must_encode(offer);
+  b.back() = 2;  // gold_own: 0 or 1
+  CHECK(decode(b, back) == Error::bad_value);
+  b.back() = 0;
+  b[b.size() - 2] = 2;  // led: 0 or 1
+  CHECK(decode(b, back) == Error::bad_value);
+  b.pop_back();
+  CHECK(decode(b, back) != Error::none);
+
+  const SaveOfferAnswer answer{2, 7, SaveAnswer::take};
+  REQUIRE(decode(must_encode(answer), back) == Error::none);
+  CHECK(back == Message{answer});
+  CHECK(encode(SaveOfferAnswer{0, 7, SaveAnswer::take}, out) == Error::bad_value);
+  CHECK(encode(SaveOfferAnswer{2, 0, SaveAnswer::take}, out) == Error::bad_value);
+  CHECK(encode(SaveOfferAnswer{2, 7, static_cast<SaveAnswer>(3)}, out) == Error::bad_value);
+
+  SavePart part;
+  part.to_player = 1;
+  part.reason = SaveReason::offered;
+  part.total_size = 3;
+  part.data = {1, 2, 3};
+  REQUIRE(decode(must_encode(part), back) == Error::none);
+  CHECK(back == Message{part});
+  part.to_player = 0;
+  CHECK(encode(part, out) == Error::bad_value);
+  part.to_player = 1;
+  part.reason = static_cast<SaveReason>(4);
+  CHECK(encode(part, out) == Error::bad_value);
+}
+
 TEST_CASE("player life: type 251, session channel, quarter hearts, both ways") {
   CHECK(static_cast<int>(MessageType::player_life) == 251);
   CHECK(channel_of(MessageType::player_life) == kChannelSession);
@@ -2945,6 +3325,50 @@ TEST_CASE("party wait mode: type 560, protocol 19, the session channel, both sid
   bad.back() = 2;  // a mode other than 0 or 1
   CHECK(decode(bad, back) != Error::none);
   CHECK(encode(PartyWaitMode{kMaxPlayers + 1, true}, b) == Error::bad_value);
+}
+
+TEST_CASE("multiplayer fights: types 680 and 681, the session channel, both sides, bad values refused") {
+  CHECK(static_cast<int>(MessageType::enhance_mode) == 680);
+  CHECK(static_cast<int>(MessageType::enhance_fight) == 681);
+  for (MessageType type : {MessageType::enhance_mode, MessageType::enhance_fight}) {
+    CHECK(channel_of(type) == kChannelSession);
+    CHECK(may_send(Sender::client, type));
+    CHECK(may_send(Sender::server, type));
+  }
+  const Message fight = EnhanceFight{EnhanceKind::enemy, 0x0102030405060708ull, EnhanceState::start, true, 5};
+  const Bytes b = must_encode(fight);
+  REQUIRE(b.size() == kHeaderSize + 12);
+  Message back;
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(back == fight);
+  for (const auto& [at, value] : std::vector<std::pair<std::size_t, int>>{{0, 0}, {0, 3}, {9, 3}, {10, 2}, {11, kMaxPlayers + 1}}) {
+    CAPTURE(at);
+    Bytes bad = b;
+    bad[kHeaderSize + at] = static_cast<std::uint8_t>(value);
+    CHECK(decode(bad, back) != Error::none);
+  }
+  Bytes out;
+  CHECK(encode(EnhanceMode{kMaxPlayers + 1, true}, out) == Error::bad_value);
+  CHECK(encode(EnhanceFight{EnhanceKind::boss_room, 256, EnhanceState::start, false, 1}, out) == Error::bad_value);
+}
+
+TEST_CASE("boss ring: type 682, the session channel, both sides, bad values refused") {
+  CHECK(static_cast<int>(MessageType::boss_ring) == 682);
+  CHECK(channel_of(MessageType::boss_ring) == kChannelSession);
+  CHECK(may_send(Sender::client, MessageType::boss_ring));
+  CHECK(may_send(Sender::server, MessageType::boss_ring));
+  const Message ring = BossRing{2, BossRingWhat::place, BossRingKind::ice, 0x01020304u, 7, {1.5f, 142.0f, -157.0f}};
+  const Bytes b = must_encode(ring);
+  REQUIRE(b.size() == kHeaderSize + 20);
+  Message back;
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(back == ring);
+  for (const auto& [at, value] : std::vector<std::pair<std::size_t, int>>{{0, kMaxPlayers + 1}, {1, 0}, {1, 5}, {2, 2}}) {
+    CAPTURE(at);
+    Bytes bad = b;
+    bad[kHeaderSize + at] = static_cast<std::uint8_t>(value);
+    CHECK(decode(bad, back) != Error::none);
+  }
 }
 
 TEST_CASE("pvp messages: types 241 to 243, mode on the session channel, hits and hurts on ownership") {
@@ -3485,6 +3909,46 @@ TEST_CASE("dungeon event has its number, the session channel and checked strings
         Error::none);
 }
 
+TEST_CASE("story runs: type 366, the session channel, checked fields, skipped by a build without it") {
+  CHECK(static_cast<int>(MessageType::story_runs) == 366);
+  CHECK(channel_of(MessageType::story_runs) == kChannelSession);
+  CHECK(allowed_on_channel(MessageType::story_runs, kChannelSession));
+  CHECK_FALSE(allowed_on_channel(MessageType::story_runs, kChannelPlayerSamples));
+  CHECK(may_send(Sender::client, MessageType::story_runs));
+  CHECK(may_send(Sender::server, MessageType::story_runs));
+  // An older game cannot count it: in no lost-message count, or its count would read as losses.
+  CHECK_FALSE(ring_lane_of(MessageType::story_runs));
+  const StoryRuns good{0, "ForestTemple", "Dm_ForestTemple_0015", {1.5f, 100.0f, -3.5f}, story_runs::running};
+  Message n = good;
+  CHECK(set_sender(n, 3));
+  CHECK(sender_of(n) == 3);
+  const Bytes b = must_encode(good);
+  Message back;
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(std::get<StoryRuns>(back) == good);
+  Bytes out;
+  const auto refused = [&](auto change, Error why) {
+    StoryRuns m = good;
+    change(m);
+    CHECK(encode(m, out) == why);
+  };
+  refused([](StoryRuns& m) { m.scene.clear(); }, Error::bad_value);
+  refused([](StoryRuns& m) { m.name.clear(); }, Error::bad_value);
+  refused([](StoryRuns& m) { m.name = std::string(kMaxEventNameChars + 1, 'a'); }, Error::string_too_long);
+  refused([](StoryRuns& m) { m.name = std::string(kMaxEventNameChars, 'a'); }, Error::none);
+  refused([](StoryRuns& m) { m.place[1] = std::numeric_limits<float>::infinity(); }, Error::bad_value);
+  refused([](StoryRuns& m) { m.bits = 2; }, Error::bad_value);
+  refused([](StoryRuns& m) { m.player_number = 17; }, Error::bad_value);
+  Bytes bad = b;
+  bad.back() = 3;  // an unknown bit
+  CHECK(decode(bad, back) == Error::bad_value);
+  // A type of this range this build does not know (367) is skipped the same way an older build skips 366.
+  Bytes future;
+  put_u16(future, 367);
+  put_u16(future, 0);
+  CHECK(decode_bytes(future) == Error::unknown_type);
+}
+
 TEST_CASE("door play: type 590, the session channel, both ways, checked fields (design-door-open-seen-0142)") {
   CHECK(static_cast<int>(MessageType::door_play) == 590);
   CHECK(channel_of(MessageType::door_play) == kChannelSession);
@@ -3723,7 +4187,7 @@ TEST_CASE("navi sample: type 545, samples channel, offset and turn in its Link's
   Message back;
   const NaviSample navi{2, kNaviShown, {0.3f, 0.9f, -0.2f}, {0.0f, 0.38f, 0.0f, 0.92f}};
   const Bytes b = must_encode(Message{navi});
-  CHECK(b.size() == 4 + 2 + 28);  // type, length; u8 player, u8 flags, 7 floats
+  CHECK(b.size() == 4 + 2 + 28 + 8);  // type, length; u8 player, u8 flags, 7 floats, time (protocol 33)
   REQUIRE(decode(b, back) == Error::none);
   CHECK(back == Message{navi});
   CHECK(sender_of(back) == std::optional<std::uint8_t>{2});
@@ -4218,6 +4682,23 @@ TEST_CASE("BOSS_ALIVE: the host's save load, its bosses alive (row 159)") {
   b = must_encode(alive);
   b[kHeaderSize + 3] = 0x01;  // alive's low byte: boss 0, not read by the host
   CHECK(decode(b, back) == Error::bad_value);
+}
+
+TEST_CASE("BOSS_SCENE start_in_ms: round trip, absent reads as 0 (build-boss-rally-pd)") {
+  BossScene timed{0, "FireTemple", 4, BossSceneKind::intro_start, {-82.0f, 40.0f, 0.0f}};
+  timed.start_in_ms = 250;
+  Bytes b = must_encode(timed);
+  Message back;
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(std::get<BossScene>(back).start_in_ms == 250);
+  CHECK(back == Message{timed});
+  // start_in_ms 0 is not written: the same body a 0.15.1 game writes and reads (2 bytes shorter), read back as 0.
+  BossScene plain{0, "FireTemple", 4, BossSceneKind::intro_start, {-82.0f, 40.0f, 0.0f}};
+  Bytes old = must_encode(plain);
+  CHECK(old.size() + 2 == b.size());
+  REQUIRE(decode(old, back) == Error::none);
+  CHECK(std::get<BossScene>(back).start_in_ms == 0);
+  CHECK(kProtocolVersion >= 28);
 }
 
 TEST_CASE("bad boss cutscene messages are refused") {
@@ -4871,6 +5352,81 @@ TEST_CASE("player form + form moves: types 570/571, session and samples channels
   CHECK(decode(short_moves, back) != Error::none);
 }
 
+TEST_CASE("scene enemies: SCENE_ENEMIES 482, from the server only, every refused field") {
+  CHECK(static_cast<std::uint16_t>(MessageType::scene_enemies) == 482);
+  CHECK(kProtocolVersion >= 30);  // no bump: an older game skips it, an older server never sends it
+  CHECK(channel_of(MessageType::scene_enemies) == kChannelSession);
+  CHECK(may_send(Sender::server, MessageType::scene_enemies));
+  CHECK_FALSE(may_send(Sender::client, MessageType::scene_enemies));
+  Bytes out;
+  Message back;
+  const auto refused = [&](const Message& m) { return encode(m, out) == Error::bad_value; };
+  const auto reads = [&](const Message& m) { return decode(must_encode(m), back) == Error::none && back == m; };
+  CHECK(reads(SceneEnemies{}));
+  CHECK(reads(SceneEnemies{"Field", 0}));
+  CHECK(reads(SceneEnemies{"Field", 101}));
+  CHECK(reads(SceneEnemies{"Field", kMaxCountPct}));
+  CHECK(refused(SceneEnemies{"Field", 1}));
+  CHECK(refused(SceneEnemies{"Field", 100}));
+  CHECK(refused(SceneEnemies{"Field", kMaxCountPct + 1}));
+  CHECK(refused(SceneEnemies{"", 150}));  // a count of no scene
+  Bytes b = must_encode(Message{SceneEnemies{"Field", 150}});
+  b[b.size() - 2] = 100;
+  CHECK(decode(b, back) == Error::bad_value);
+  // An older game: a type of this block it does not know is skipped whole, nothing else happens.
+  Message old;
+  CHECK(stage0_decode(must_encode(Message{SceneEnemies{"Field", 150}}), old) == Error::unknown_type);
+}
+
+TEST_CASE("heroes villains: MALICE_STATE 600 and RAISE_ASK 601 (protocol 30), who sends what, every refused field") {
+  CHECK(static_cast<std::uint16_t>(MessageType::malice_state) == 600);
+  CHECK(static_cast<std::uint16_t>(MessageType::raise_ask) == 601);
+  CHECK(kProtocolVersion >= 30);
+  for (MessageType type : {MessageType::malice_state, MessageType::raise_ask}) {
+    CHECK(channel_of(type) == kChannelSession);
+    CHECK(allowed_on_channel(type, kChannelSession));
+    CHECK_FALSE(allowed_on_channel(type, kChannelOwnership));
+  }
+  CHECK(may_send(Sender::server, MessageType::malice_state));
+  CHECK_FALSE(may_send(Sender::client, MessageType::malice_state));
+  CHECK(may_send(Sender::client, MessageType::raise_ask));
+  CHECK_FALSE(may_send(Sender::server, MessageType::raise_ask));
+
+  Bytes out;
+  Message back;
+  const auto refused = [&](const Message& m) { return encode(m, out) == Error::bad_value; };
+  const auto reads = [&](const Message& m) { return decode(must_encode(m), back) == Error::none && back == m; };
+  CHECK(reads(MaliceState{2, 0, 0, PossessReason::none}));
+  CHECK(reads(MaliceState{2, kMaxMalicePoints, 255, PossessReason::no_malice}));
+  CHECK(check_received(Message{MaliceState{2, 1, 0, PossessReason::none}}, Sender::server, kChannelSession) ==
+        Error::none);
+  CHECK(refused(MaliceState{0, 0, 0, PossessReason::none}));                          // nobody's
+  CHECK(refused(MaliceState{2, kMaxMalicePoints + 1, 0, PossessReason::none}));
+  CHECK(refused(MaliceState{2, 0, 0, PossessReason::no_malice}));                     // a reason with no ask
+  CHECK(refused(MaliceState{2, 0, 1, static_cast<PossessReason>(kMaxRaiseReason + 1)}));
+  Bytes state = must_encode(Message{MaliceState{2, 0, 1, PossessReason::range}});
+  state.back() = kMaxRaiseReason + 1;
+  CHECK(decode(state, back) == Error::bad_value);
+
+  const RaiseAsk ask{0, 1, "Enemy_Moblin", {1.0f, 0.0f, -2.0f}};
+  CHECK(reads(ask));
+  CHECK(check_received(Message{ask}, Sender::client, kChannelSession) == Error::none);
+  RaiseAsk bad = ask;
+  bad.ask = 0;
+  CHECK(refused(bad));
+  bad = ask;
+  bad.kind.clear();
+  CHECK(refused(bad));
+  bad.kind = std::string(kMaxActorNameChars + 1, 'x');
+  CHECK(encode(Message{bad}, out) != Error::none);
+  bad = ask;
+  bad.at[2] = std::numeric_limits<float>::quiet_NaN();
+  CHECK(refused(bad));
+  // The new reason is a raise's only: POSSESS_STATE still refuses it.
+  CHECK(refused(PossessState{2, ObjectId{ObjectKind::placed, 0, 7}, 0, PossessStatus::refused, PossessReason::no_malice,
+                             0, 0}));
+}
+
 TEST_CASE("heroes villains: types 580 to 584, session channel, who sends what, every refused field") {
   CHECK(static_cast<std::uint16_t>(MessageType::side_pick) == 580);
   CHECK(static_cast<std::uint16_t>(MessageType::round_state) == 584);
@@ -4988,6 +5544,25 @@ TEST_CASE("heroes villains: types 580 to 584, session channel, who sends what, e
   CHECK(back == Message{round});
 }
 
+TEST_CASE("kill owed: type 574, session channel, both ways, numbered, never to the sender (fix-kill-credit-sent-once-0153)") {
+  CHECK(static_cast<std::uint16_t>(MessageType::kill_owed) == 574);
+  CHECK(channel_of(MessageType::kill_owed) == channel_of(MessageType::kill_credit));  // in order after its KILL_CREDIT
+  CHECK(may_send(Sender::client, MessageType::kill_owed));
+  CHECK(may_send(Sender::server, MessageType::kill_owed));
+  Message back;
+  const KillOwed k{0, 2, 7, 1, true, "Enemy_Stalchild_Big"};
+  Bytes b = must_encode(Message{k});
+  REQUIRE(decode(b, back) == Error::none);
+  CHECK(back == Message{k});
+  b[4 + 1 + 1 + 8 + 4] = 2;  // settled is 0 or 1
+  CHECK(decode(b, back) == Error::bad_value);
+  Bytes out;
+  for (const KillOwed& bad : {KillOwed{0, 0, 7, 1, false, "E"}, KillOwed{3, 3, 7, 1, false, "E"}, KillOwed{0, 2, 0, 1, false, "E"},
+                              KillOwed{0, 2, 7, 0, false, "E"}, KillOwed{0, 2, 7, 1, false, ""}}) {
+    CHECK(encode(Message{bad}, out) == Error::bad_value);
+  }
+}
+
 TEST_CASE("kill credit: type 572, session channel, both ways, the killer never the sender (row 342 P3)") {
   CHECK(static_cast<std::uint16_t>(MessageType::kill_credit) == 572);
   CHECK(channel_of(MessageType::kill_credit) == kChannelSession);
@@ -5073,6 +5648,69 @@ TEST_CASE("grab state: type 573, session channel, both ways, 9 bytes, the holder
   bad = on;
   bad.flags = static_cast<std::uint8_t>(4 << 1);  // no such end
   CHECK(encode(Message{bad}, out) == Error::bad_value);
+}
+
+// The enemy files of a join (protocol 31, docs/seed-gate.md "Enemy files").
+TEST_CASE("enemy gate: HELLO and REFUSED wrong_world carry the enemy files, with and without what follows") {
+  Hello h;
+  h.build_id = "coop test";
+  h.game_build_id = "e0f3ccfaf50065ae";
+  h.game_version = "1.1.1";
+  h.nickname = "Link";
+  const std::size_t none = must_encode(h).size();
+  EnemyFiles files;
+  files.built.fill(0x11);
+  files.extra.fill(0x22);
+  files.bits = EnemyFiles::kCustom | EnemyFiles::kExtra;
+  Message m;
+  for (const bool share : {false, true}) {
+    for (const bool number : {false, true}) {
+      CAPTURE(share);
+      CAPTURE(number);
+      h.key_share.reset();
+      h.previous_number.reset();
+      if (share) h.key_share = KeyShare{};
+      if (number) h.previous_number = 3;
+      for (const bool has : {false, true}) {
+        h.enemies = has ? std::optional(files) : std::nullopt;
+        const Bytes b = must_encode(h);
+        CHECK(b.size() == none + (has ? 65 : 0) + (share ? kKeyShareBytes : 0) + (number ? 1 : 0));
+        REQUIRE(decode(b, m) == Error::none);
+        CHECK(std::get<Hello>(m) == h);
+      }
+    }
+  }
+  // Unknown bits, and a "has" byte that is neither 0 nor 1.
+  Bytes out;
+  Hello bad = h;
+  bad.enemies->bits = 8;
+  CHECK(encode(bad, out) == Error::bad_value);
+  h.enemies = files;
+  h.key_share.reset();
+  h.previous_number.reset();
+  const Bytes good = must_encode(h);
+  Bytes b = good;
+  b.back() = 8;
+  CHECK(decode(b, m) == Error::bad_value);
+  b = good;
+  b[b.size() - 66] = 2;
+  CHECK(decode(b, m) == Error::bad_value);
+  b = good;
+  b.resize(b.size() - 1);   // (cut short)
+  b[2] = static_cast<std::uint8_t>(b[2] - 1);
+  CHECK(decode(b, m) != Error::none);
+
+  JoinWorld w;
+  w.mismatch = WorldMismatch::enemies;
+  w.host_name = "Saria";
+  for (const bool has : {false, true}) {
+    w.host_enemies = has ? std::optional(files) : std::nullopt;
+    const Refused r{RefuseReason::wrong_world, w};
+    REQUIRE(decode(must_encode(r), m) == Error::none);
+    CHECK(std::get<Refused>(m) == r);
+  }
+  w.mismatch = static_cast<WorldMismatch>(5);
+  CHECK(encode(Refused{RefuseReason::wrong_world, w}, out) == Error::bad_value);
 }
 
 // Seed gate (docs/seed-gate.md): HELLO's seeds and REFUSED wrong_world's world.
@@ -5188,7 +5826,7 @@ TEST_CASE("object samples carry a steered boss's pick and hits, component 35 (de
   CHECK(kProtocolVersion >= 27);
   ObjectSample s{0, test::kPlacedId, 3, {}};
   s.state.time = {100, 1};
-  s.state.aim = BossAim{2, {BossAimHit{1, 2, 4, Vec3{1.0f, 2.0f, 3.0f}}, BossAimHit{3, 3, 8, Vec3{4.0f, 5.0f, 6.0f}}}};
+  s.state.aim = BossAim{2, {BossAimHit{1, 2, 4, Vec3{1.0f, 2.0f, 3.0f}, std::nullopt}, BossAimHit{3, 3, 8, Vec3{4.0f, 5.0f, 6.0f}, std::nullopt}}};
   Message back;
   REQUIRE(decode(must_encode(s), back) == Error::none);
   CHECK(std::get<ObjectSample>(back) == s);
@@ -5207,11 +5845,40 @@ TEST_CASE("object samples carry a steered boss's pick and hits, component 35 (de
   s.state.aim->hits[0].quarters = kMaxBossAimQuarters + 1;
   CHECK(encode(s, out) == Error::bad_value);
   s.state.aim->hits[0].quarters = 4;
-  for (std::uint32_t i = 0; i < kMaxBossAimHits; ++i) s.state.aim->hits.push_back(BossAimHit{10 + i, 2, 1, Vec3{}});
+  for (std::uint32_t i = 0; i < kMaxBossAimHits; ++i) s.state.aim->hits.push_back(BossAimHit{10 + i, 2, 1, Vec3{}, std::nullopt});
   CHECK(encode(s, out) == Error::bad_value);
   s.state.aim->hits.resize(2);
   s.state.aim->player = static_cast<std::uint8_t>(kMaxPlayers + 1);
   CHECK(encode(s, out) == Error::bad_value);
+}
+
+TEST_CASE("object samples carry a boss hit's kind words, component 42 (fix-boss-target-t2-0151)") {
+  CHECK(static_cast<int>(ObjectComponent::aim_kinds) == 42);
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  s.state.aim = BossAim{2, {BossAimHit{1, 2, 4, Vec3{1.0f, 2.0f, 3.0f}, std::nullopt}, BossAimHit{3, 3, 8, Vec3{4.0f, 5.0f, 6.0f}, std::nullopt}}};
+  std::array<std::uint32_t, kStrikeKindWords> kind{};
+  for (std::size_t i = 0; i < kind.size(); ++i) kind[i] = 0x100 + static_cast<std::uint32_t>(i);
+  s.state.aim->hits[1].kind = kind;  // one hit with its kind, one without (an older owner's hit looks like it)
+  Message back;
+  const Bytes with = must_encode(s);
+  REQUIRE(decode(with, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  CHECK_FALSE(std::get<ObjectSample>(back).state.aim->hits[0].kind);
+  // Without kinds the sample is the plain component 35 one (no component 42 written).
+  ObjectSample plain = s;
+  plain.state.aim->hits[1].kind.reset();
+  const Bytes without = must_encode(plain);
+  CHECK(without.size() + 4 + 1 + 4 * (1 + kStrikeKindWords) == with.size());
+  REQUIRE(decode(without, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == plain);
+  // A kind for a hit `aim` does not carry is refused: component 42's seq (3) changed to 5.
+  Bytes bad = with;
+  const std::uint8_t head[] = {42, 0, static_cast<std::uint8_t>(1 + 4 * (1 + kStrikeKindWords)), 0, 1, 3, 0, 0, 0};
+  const auto at = std::search(bad.begin(), bad.end(), std::begin(head), std::end(head));
+  REQUIRE(at != bad.end());
+  *(at + 5) = 5;
+  CHECK(decode(bad, back) == Error::bad_value);
 }
 
 TEST_CASE("object samples carry the owner's scene ask, component 36 (design-boss-event-flag-0142 P1)") {
@@ -5363,6 +6030,37 @@ TEST_CASE("object samples carry the owner's boss guard, component 38 (design-bos
   CHECK_FALSE(std::get<ObjectSample>(back).state.guard);
 }
 
+TEST_CASE("object samples carry who has returned a ball in a boss's final volley, component 44") {
+  CHECK(static_cast<int>(ObjectComponent::rally_done) == 44);
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  const Bytes plain = must_encode(s);
+  s.state.rally_done = std::uint16_t{0x8001};  // players 1 and 16
+  const Bytes wire = must_encode(s);
+  CHECK(wire.size() == plain.size() + 6);
+  Message back;
+  REQUIRE(decode(wire, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  REQUIRE(decode(plain, back) == Error::none);
+  CHECK_FALSE(std::get<ObjectSample>(back).state.rally_done);
+}
+
+TEST_CASE("who has hit a boss at this opening rides component 52") {
+  CHECK(static_cast<int>(ObjectComponent::boss_group) == 52);
+  ObjectSample s{0, test::kPlacedId, 3, {}};
+  s.state.time = {100, 1};
+  const Bytes plain = must_encode(s);
+  s.state.boss_group = BossGroup{BossGroup::kLast, 3, 0x8001, 0xFFFF};
+  const Bytes wire = must_encode(s);
+  CHECK(wire.size() == plain.size() + 10);
+  Message back;
+  REQUIRE(decode(wire, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == s);
+  CHECK(std::get<ObjectSample>(back).state.boss_group->last());
+  REQUIRE(decode(plain, back) == Error::none);
+  CHECK_FALSE(std::get<ObjectSample>(back).state.boss_group);
+}
+
 TEST_CASE("mirror body: type 670, samples channel (off on the session one too), both ways (design-boss-darklink-morpha-0144 B2)") {
   CHECK(static_cast<std::uint16_t>(MessageType::mirror_body) == 670);
   CHECK(type_name(670) == "MIRROR_BODY");
@@ -5444,6 +6142,48 @@ TEST_CASE("object samples carry a boss's play count per slot, component 41 (desi
   CHECK(encode(Message{m}, out) == Error::bad_value);
 }
 
+TEST_CASE("object samples carry their enemy's kind, component 43 (fix-brain-root-null-c9a58-0152)") {
+  CHECK(static_cast<int>(ObjectComponent::actor) == 43);
+  static_assert(ActorKind("Enemy_SkullKid") != ActorKind("Enemy_Spike"));
+  ObjectSample m{0, test::kPlacedId, 2, {}};
+  m.state.time = {120, 2};
+  const Bytes none = must_encode(m);
+  m.state.actor = ActorKind("Enemy_SkullKid");
+  const Bytes bytes = must_encode(m);
+  CHECK(bytes.size() == none.size() + 4 + 4);
+  Message back;
+  REQUIRE(decode(bytes, back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == m);
+  REQUIRE(decode(none, back) == Error::none);  // (an older sender: none)
+  CHECK_FALSE(std::get<ObjectSample>(back).state.actor);
+  Bytes out;
+  m.state.actor = 0;
+  CHECK(encode(Message{m}, out) == Error::bad_value);
+}
+
+TEST_CASE("object spawns and samples carry an arrow's own type, component 49 (issue 85)") {
+  CHECK(static_cast<int>(ObjectComponent::arrow_type) == 49);
+  ObjectSpawn s{0, test::kMadeId, "NormalArrow", 0, {}};
+  s.state.time = {100, 1};
+  s.state.position = Vec3{1.0f, 2.0f, 3.0f};
+  const Bytes none = must_encode(s);
+  Message back;
+  REQUIRE(decode(none, back) == Error::none);  // (an older sender: none)
+  CHECK_FALSE(std::get<ObjectSpawn>(back).state.arrow_type);
+  for (const std::uint8_t type : {0, 1, 2, 6, 11, 255}) {  // plain is said too, a type we do not know passes
+    s.state.arrow_type = type;
+    const Bytes bytes = must_encode(s);
+    CHECK(bytes.size() == none.size() + 4 + 1);
+    REQUIRE(decode(bytes, back) == Error::none);
+    CHECK(std::get<ObjectSpawn>(back) == s);
+  }
+  ObjectSample m{0, test::kMadeId, 2, {}};
+  m.state.time = {120, 2};
+  m.state.arrow_type = std::uint8_t{6};
+  REQUIRE(decode(must_encode(m), back) == Error::none);
+  CHECK(std::get<ObjectSample>(back) == m);
+}
+
 TEST_CASE("object spawns and samples carry a thing's Trial weapon look, component 40 (design-trial-weapon-looks-0144 P5)") {
   CHECK(static_cast<int>(ObjectComponent::shot_look) == 40);
   ObjectSpawn s{0, test::kMadeId, "NormalArrow", 0, {}};
@@ -5470,4 +6210,32 @@ TEST_CASE("object spawns and samples carry a thing's Trial weapon look, componen
   m.state.shot_look = std::uint8_t{0x10};
   Bytes out;
   CHECK(encode(Message{m}, out) == Error::bad_value);
+}
+
+TEST_CASE("OBJECT_POSE: a bone past the body, an empty body and one too big are refused, no bones at all is a pose") {
+  ObjectPose p{0, test::kPlacedId, 3, {5'000'000, 9}, 0x1234u << 9 | 4u, 4, {}};
+  REQUIRE(encode(p).has_value());  // "the same as before"
+  PoseBone b;
+  b.bone = 3;
+  b.rotation = std::uint32_t{0xDFF7FDFFu};
+  p.bones = {b};
+  const auto bytes = encode(p);
+  REQUIRE(bytes.has_value());
+  Message back;
+  REQUIRE(decode(*bytes, back) == Error::none);
+  CHECK(std::get<ObjectPose>(back) == p);
+  p.bones[0].wide = true;  // (a boss's bone only)
+  p.bones[0].translation = {{1, 2, 3}};
+  const auto wide = encode(p);
+  REQUIRE(wide.has_value());
+  REQUIRE(decode(*wide, back) == Error::none);
+  CHECK(std::get<ObjectPose>(back) == p);
+  CHECK_FALSE(encode(PlayerPose{0, {5'000'000, 9}, 0x1234u << 9 | 4u, p.bones}).has_value());
+  p.bones[0].bone = 4;
+  CHECK_FALSE(encode(p).has_value());
+  p.bones.clear();
+  p.total = 0;
+  CHECK_FALSE(encode(p).has_value());
+  p.total = 513;
+  CHECK_FALSE(encode(p).has_value());
 }

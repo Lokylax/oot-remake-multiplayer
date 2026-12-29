@@ -10,12 +10,14 @@
 #include "coop_i18n.h"
 #include "coop_lobby_tab.h"
 #include "coop_menu_nav.h"
+#include "coop_native_ui.h"
 #include "coop_pause_tab.h"
 #include "coop_tab_layout.h"
 #include "coop/protocol/messages.hpp"
 #include "coop/protocol/difficulty.hpp"
 #include "coop_room_list.h"
 #include "coop_text_fit.h"
+#include "row_fit.h"
 
 using namespace CoopLobbyTab;
 using coop::protocol::LobbyActionKind;
@@ -278,6 +280,7 @@ TEST_CASE("lobby tab G2: Players: own row first, the player's colour, (you) / (h
     Open(t, "Players (3)");
     CHECK(t.page() == Page::kPlayers);
     View v = t.view();
+    CHECK(v.title == "Players");
     REQUIRE(v.rows.size() >= 3);
     CHECK(v.rows[0].name == "Saria (you)");
     CHECK(v.rows[0].value == "Hyrule Field");
@@ -331,6 +334,7 @@ TEST_CASE("lobby tab G2: a player's page: Teleport and own mutes for all, the ho
         CHECK(t.page() == Page::kPlayer);
         CHECK(t.shown_player() == 3);
         View v = t.view();
+        CHECK(v.title == "Mido");
         if (host) {
             CHECK(Names(v) == std::vector<std::string>{"Teleport to Mido", "Mute their voice", "Mute their chat",
                                                        "Mute voice for all", "Mute chat for all", "Kick", "Ban"});
@@ -1032,6 +1036,9 @@ TEST_CASE("room list: a listing's difficulty is read from its version and shown 
     const auto older = CoopRoomList::FromListing("goron", "Darunia", 1, 4, proto::kProtocolVersion);
     CHECK(older.difficulty == 0);
     CHECK(CoopRoomList::DetailText(older, proto::kProtocolVersion) == "Needs the host's password, Players 1/4");
+    // (A304: another version's row says who has to update, short enough for the row's value)
+    CHECK(CoopRoomList::DetailText(older, proto::kProtocolVersion + 1) == "The host needs to update");
+    CHECK(CoopRoomList::DetailText(older, proto::kProtocolVersion - 1) == "You need to update");
     const auto later = CoopRoomList::FromListing("gerudo", "Nabooru", 1, 4, proto::kProtocolVersion | 0x0700);
     CHECK(later.difficulty == 0);
     CHECK(later.protocol == proto::kProtocolVersion);
@@ -1459,6 +1466,31 @@ void RowsFit(const View& v, const char* where) {
 }
 }  // namespace
 
+TEST_CASE("lobby tab: no row of any page is cut, with the longest names") {
+    for (const bool host : {true, false}) {
+        Lobby l = Game(host);
+        for (auto& p : l.players) p.name = "Sixteen-letters" + std::to_string(p.number);
+        Tab t;
+        t.Show();
+        t.Set(l);
+        const View first = t.view();
+        RowFit::NothingCut(first, "Lobby");
+        for (const auto& r : first.rows) {
+            if (r.kind == RowKind::kNote || r.kind == RowKind::kHeading) continue;
+            if (r.name.rfind("Players", 0) != 0 && r.name.rfind("Chat", 0) != 0) continue;
+            Tab in;
+            in.Show();
+            in.Set(l);
+            Open(in, r.name.c_str());
+            RowFit::NothingCut(in.view(), r.name);
+            if (r.name.rfind("Players", 0) == 0) {
+                Choose(in, l.players.back().name.c_str());
+                RowFit::NothingCut(in.view(), "a player");
+            }
+        }
+    }
+}
+
 TEST_CASE("lobby tab: every note and heading of the ban, unban and turned-away pages fits its row, in every language") {
     CHECK(kNoteRowLetters == CoopPauseTab::kListLineChars);
     REQUIRE(CoopI18n::ForCode("zh-Hans") != nullptr);
@@ -1571,5 +1603,30 @@ TEST_CASE("lobby tab: every note and heading of the ban, unban and turned-away p
         wl.waiting = "Co-op is starting...";
         w.Set(wl);
         RowsFit(w.view(), "waiting");
+    }
+}
+
+TEST_CASE("lobby tab: a long name is cut before its marks: (you) and (host) stay whole") {
+    for (const char* code : {static_cast<const char*>(nullptr), "zh-Hans", "zh-Hant"}) {
+        CoopI18n::ForceLanguage(code);
+        Lobby l = Game(true);
+        for (auto& p : l.players) p.name = std::string(16, 'W');
+        Tab t;
+        t.Show();
+        t.Set(l);
+        t.Press(Input::kDecide);
+        const CoopPauseTab::MenuList list = CoopPauseTab::MenuLines(t.view(), 0, 0, false, 8);
+        int marked = 0;
+        for (const auto& line : list.lines) {
+            if (line.name.find("WWW") == std::string::npos || line.name_tail.empty()) continue;
+            ++marked;
+            const std::string shown = CoopTextFit::FitRow(line.name, line.name_tail, line.name_brief,
+                                                          CoopTextFit::RowRoom(true, true, false),
+                                                          [](const std::string& s) { return CoopNativeUi::Width(s); });
+            CAPTURE(shown);
+            CHECK(shown.ends_with("..." + line.name_tail));
+        }
+        CHECK(marked >= 1);
+        CoopI18n::ForceLanguage(nullptr);
     }
 }

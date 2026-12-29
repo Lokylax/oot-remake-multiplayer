@@ -28,7 +28,9 @@
 //   13) is waited for as long as it says, plus 5 s, instead of
 //   handshake_timeout_ms; the server ends the wait itself (REFUSED);
 // - the client retries for as long as it runs; the host decides when to give
-//   up (failed_attempts(), then stop()).
+//   up (failed_attempts(), then stop()). But with ClientConfig::link_loop, a
+//   link welcomed and dropped over and over ends the tries (link_end.hpp
+//   LinkLoopRule): `link_loop` after the last `disconnected`, state refused.
 // The event queue grows only by what one service() handles, so a host that
 // drains next_event() after every service() keeps it small.
 //
@@ -55,19 +57,26 @@
 //   knew we host). Those are answered with the table's value where it has
 //   one (we have stated it since), else the asked value, and set_flag_answer()
 //   is not asked: our own changes as host are the truth.
-// - Count deltas (FlagKind::count_delta, docs/protocol.md "Counts"): a
-//   player's are sent in FLAG_SET; unanswered ones for the same flag add up
-//   in pending_flags() for a resend, and are dropped when we become host
-//   (our game holds them). The host does not answer a delta: it is added to
-//   the end of the `flag_state` event's flags for our game, which adds it
-//   and states the total; set_flag_answer() is not asked, flags() never
-//   holds one, and our own echoed delta is not handed over. As host,
-//   set_flags() drops deltas (our count goes out as its total).
-//   Our deltas still unanswered when we become host never reached the
-//   server's table (the old host's total for them would have settled them:
-//   FLAG_STATE and HOST share the progress channel). Our snapshot carries
-//   them; when the server answers it with its own value on a clash, they are
-//   added to that value, which we state back, so the count is not lost.
+// - Count changes (FlagKind::count_delta, docs/protocol.md "Counts"): each one
+//   a player's game made goes out as its own FLAG_DELTA and stays owed until
+//   its FLAG_DELTA_ACK: sent again every kCountResendMs, after a reconnect to
+//   the same room and to a new host, with the same numbers, so it is added
+//   once. One change of a count at a time; later ones wait and add up. A drop
+//   does not lose them: set_flags() takes them also while not connected.
+//   What is owed is added to every total handed to our game (FLAG_STATE, the
+//   snapshot, the ack), whose own count has it already (heart containers
+//   excepted, set_max_count()); flags() has the host's totals as they came.
+//   The host's save load (FLAG_RESET) and another room end what is owed.
+// - As host, a player's FLAG_DELTA goes to our game once as a `message` event;
+//   its watcher adds it and sends the FLAG_DELTA_ACK with the new total. One
+//   made before our own last save load of that count is answered here, not
+//   added. Our own count changes as host are owed the same way (our game
+//   gives the change, then the total with it): what we owe goes to the server
+//   at once, before any total or table, and the server adds it to its value.
+//   A count total we state as host is without what we owe and have not sent
+//   on this connection (take_unsent); an ack's total is not given to our game
+//   while we host. A count_delta in a FLAG_SET from a player is added by our
+//   game too, with no ack; set_flag_answer() is not asked for either.
 // - Who hosts: the server's HOST message. host_number() and is_host() follow
 //   it, and every change gives a `host_changed` event, the first HOST
 //   included. A client that becomes host sends its table with
@@ -103,12 +112,15 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "coop/net/clock.hpp"
+#include "coop/net/clock_watch.hpp"
+#include "coop/net/how_to_update.hpp"
 #include "coop/net/path_pair.hpp"
 #include "coop/net/peer_links.hpp"
 #include "coop/net/path_mark.hpp"
@@ -125,6 +137,7 @@ struct _ENetPeer;
 namespace coop::net {
 
 class LateRound;  // enet_late_round.hpp
+class LinkLoopRule;  // link_end.hpp
 
 struct ClientConfig {
   std::string host = "127.0.0.1";  // an IP, or a name (see above)
@@ -217,6 +230,13 @@ struct ClientConfig {
   // Steam ways (design-direct-connection-0144): how the way this game joined by is called in the "ways" line
   // ("straight", "room", "LAN"; path_pair.hpp).
   std::string first_way = "server";
+  // fix-reconnect-loop-breaker-0152: when a link that keeps dropping is no longer joined again (link_end.hpp; shared by
+  // every client of the game run). Unset: the client tries for as long as it runs. Never counts for a game that hosts
+  // on this PC (HOST names us, over 127.0.0.1).
+  std::shared_ptr<LinkLoopRule> link_loop;
+  // The player joined (or hosted) in the game's own menu, not with the game's start (Join.bat, coop.ini): only the
+  // words of a refusal follow it (Event::from_menu, refuse_text).
+  bool from_menu = false;
   // The game's log for the links' lines ("coop: net: Steam link with P3 up"); empty: none.
   std::function<void(const std::string&)> log;
 };
@@ -227,6 +247,10 @@ struct ClientConfig {
 // flag ENet sends it reliably, and on a lossy VPN one lost fragment held
 // the channel until the timeout (issue 143).
 std::uint32_t packet_flags(std::uint8_t channel);
+// design-sync-smoothness-0152 P2: the same, plus ENet's unsequenced flag for a message type sent order-free
+// (protocol::order_free): a late packet is handed over, not dropped. One longer than a datagram is still sent as
+// unreliable fragments (ENet only sends a packet that fits one datagram unsequenced).
+std::uint32_t packet_flags(std::uint8_t channel, std::uint16_t type);
 
 // Row 544: the calling thread, a network pump (this game's client, or the server a hosting game runs), raised to the
 // game's own highest thread priority. Longshot runs its process ABOVE_NORMAL and its game threads at ABOVE_NORMAL and
@@ -241,7 +265,8 @@ enum class State : std::uint8_t {
   handshaking,    // HELLO sent, waiting for the answer
   connected,      // WELCOME received
   waiting_retry,  // between attempts
-  refused,        // the server sent REFUSED; the client does not retry (name taken: see name_taken_retry_ms)
+  refused,        // the server sent REFUSED; the client does not retry (name taken: see name_taken_retry_ms), or the
+                  // link kept dropping (ClientConfig::link_loop)
   stopped,        // stop() was called
 };
 
@@ -254,6 +279,7 @@ enum class SendRefusal : std::uint8_t {
   check,          // the protocol's own check refused it: type/channel/sender, or its body in encode (last_check_error())
   switched_off,   // its sync switch is off (build-sync-net-lanes-0144 P2)
   over_budget,    // over the send cap, a sheddable lane waits (P1)
+  clock,          // a stream placed by its stamp alone, stamped ahead of our server time (protocol::stamp_only)
   link,           // the encoded send itself failed
 };
 
@@ -304,6 +330,10 @@ enum class EventKind : std::uint8_t {
   // attempt waits to connect; said once per wait. A JOIN_KNOCK with join_knock::world (the server waits for the
   // host's seed check) comes as waiting_for_host.
   checking_seeds,
+  // The link was welcomed and dropped again and again (ClientConfig::link_loop): right after the last
+  // `disconnected` (its `last_try`), with that one's drop_reason, silent, link and way; `tries` the drops counted,
+  // `loop_ms` the time they took. The client stops (State::refused).
+  link_loop,
 };
 
 std::string_view to_string(EventKind kind);
@@ -325,6 +355,9 @@ enum class DropReason : std::uint8_t {
   send_refused,
 };
 
+// fix-owner-online-kick-rejoin-loop-0152: a DropReason in words, for the log's "connection lost" line.
+std::string_view to_string(DropReason reason);
+
 // How the link to the server looked (issue 143), for the log. Read from
 // ENet while a connection is up; a lost connection reports the last values.
 struct LinkInfo {
@@ -341,6 +374,8 @@ struct LinkInfo {
   // What ENet counted for unassembled messages it threw away and we took off
   // again on this connection (lost fragments; issue 175).
   std::uint64_t mended_bytes = 0;
+  // fix-owner-online-kick-rejoin-loop-0152: the connection was on its Steam way when it ended (a disconnected event).
+  bool on_steam_way = false;
 };
 
 struct Event {
@@ -350,11 +385,16 @@ struct Event {
   // refused: during an automatic reconnect (this client was welcomed before),
   // not on the join the player started.
   bool reconnecting = false;
+  // refused: the server took this game out of a session it was in (REFUSED after WELCOME: kicked, banned, its mods
+  // differ in a public game), not a join turned away.
+  bool taken_out = false;
   // refused: this client answered with the same-network key
   // (protocol::kSameNetworkPassword: a host on this network, no password
   // typed), so a wrong password means that host asks for its password on its
   // own network too (docs/protocol.md "Same network").
   bool same_network_key = false;
+  // refused: ClientConfig::from_menu, so refuse_text says what to do in the way this player joined.
+  bool from_menu = false;
   // refused wrong_world (seed gate, docs/seed-gate.md): what the host plays (its seeds, its randomizer settings).
   std::optional<protocol::JoinWorld> world;
   DropReason drop_reason = DropReason::none;  // connect_failed, disconnected
@@ -374,6 +414,19 @@ struct Event {
   protocol::JoinRefuseReason join_reason{};  // join_refused; raw value kept
   protocol::Equipment equipment;             // player_equip
   LinkInfo link;  // disconnected, connect_failed: the link just before
+  // fix-client-disconnect-why-0152, for the "coop: link ended:" line (link_end.hpp). disconnected, connect_failed,
+  // refused: how long the connection was up (0: it never was), the way in use (ClientConfig::first_way, or "Steam"),
+  // and whether nothing came from the server for half the link's time-out or more (ENet's time-out: the server did
+  // not close it). connect_failed, reconnected: this try's number since the last WELCOME, from 1.
+  // refused kicked or banned: the server's own chat line just before it (its why: a host, a vote, a guard), if any.
+  std::uint32_t up_ms = 0;
+  std::string way;
+  bool silent = false;
+  std::uint32_t tries = 0;
+  // fix-reconnect-loop-breaker-0152. link_loop: from the first drop counted to the last. disconnected: `last_try`, no
+  // reconnecting starts (link_loop follows).
+  std::uint32_t loop_ms = 0;
+  bool last_try = false;
 };
 
 // A shared flag's place in the table: a name's hash and array index, or a
@@ -409,15 +462,41 @@ std::uint32_t link_timeout_ms(const ClientConfig& config);
 // Longest chat text in characters (code points), as in the protocol.
 inline constexpr std::size_t kMaxChatChars = protocol::kMaxChatChars;
 
-// Text to show for a refusal, "unknown reason" for one this build does not know.
+// Text to show for a refusal, "unknown reason" for one this build does not know. The Windows launcher's words;
+// a game shows refuse_text.
 std::string_view refuse_reason_text(protocol::RefuseReason reason);
 
 // Text to show for a `refused` event. A wrong join password on an automatic
 // reconnect means the host started its server again (each start makes a new
 // password and invite; issue 85), so it says that; a wrong password for the
 // same-network key means the host on this network asks for its password
-// (row 251), so it says that; else refuse_reason_text.
-std::string_view refuse_text(const Event& event);
+// (row 251), so it says that; else refuse_reason_text. The part after the
+// first ':' says what to do in the way the player joined (Event::from_menu:
+// the menu's rows, else the launcher's files) on this system; the part before
+// it is the same for all (the menus' rows, the problem report's filters).
+std::string refuse_text(const Event& event, bool on_linux = kOnLinux);
+
+// The chat's line for a `refused` event: refuse_text, after "refused: " unless it is a plain sentence about what the
+// host did (kicked, banned, did not let in, ended the session), which is no error of this game's.
+std::string refuse_line(const Event& event, bool on_linux = kOnLinux);
+
+// The server's own chat line that only says why this game is taken out ("you were kicked by a vote"), sent right before
+// REFUSED: the refusal's line says it, so the chat does not show it as "server: ...".
+bool taken_out_words(std::string_view text);
+
+// A kick or ban by somebody else than the host (a vote, an admin, the server itself): Event::text says by whom, and the
+// reason's own words ("the host took you out") would be wrong.
+bool removed_by_other(const Event& event);
+
+// The chat's and the banner's line for a `refused` event: refuse_line, but a kick or ban as a sentence of its own ("The
+// host took you out of the game: you can join again"), by the server's words when somebody else than the host did it
+// ("You were kicked by a vote"). Every line that is not a "refused: ..." one begins with a capital.
+std::string refuse_notice(const Event& event, bool on_linux = kOnLinux);
+
+// What the player does next after a `refused` event, one sentence for the menus' row under the reason; "" for none of
+// its own (the caller's plain "join again" words). From the menu nearly every reason has one; from the launcher only
+// those that joining again cannot help.
+std::string refuse_next_step(const Event& event, bool on_linux = kOnLinux);
 
 class Client {
  public:
@@ -497,7 +576,9 @@ class Client {
   // keeps its last value. False when not connected, for none, or for a value
   // the protocol refuses (a bool not 0 or 1, a non-finite float, a bad kind);
   // then nothing is sent.
-  bool set_flags(std::span<const protocol::FlagEntry> flags);
+  // `as_host`: whether our game made them as host (not given: whether we host now). A count_back it made as a player
+  // is not in our game: as host by the time it is settled, our game gets it as a FLAG_DELTA of player 0.
+  bool set_flags(std::span<const protocol::FlagEntry> flags, std::optional<bool> as_host = std::nullopt);
   bool set_flag(const protocol::FlagEntry& flag) { return set_flags({&flag, 1}); }
   // The host's whole table to the server, as FLAG_SNAPSHOT parts, when it
   // starts a session or takes over. flags() is not changed. False when not
@@ -532,9 +613,14 @@ class Client {
   std::uint8_t host_number() const { return host_number_; }
   // Flags sent in a FLAG_SET that no FLAG_STATE or snapshot has carried yet.
   const std::map<FlagKey, protocol::FlagEntry>& pending_flags() const { return pending_; }
-  // Our count deltas unanswered when we became host, waiting for the server's
-  // answer to our snapshot (see "Count deltas" above).
-  const std::map<FlagKey, protocol::FlagEntry>& kept_deltas() const { return kept_deltas_; }
+  // What our game changed a count by that no ack has settled yet (see "Count
+  // changes" above); 0 for none. counts_owed(): how many counts have some.
+  std::int32_t count_owed(const FlagKey& key) const;
+  std::size_t counts_owed() const { return owed_.size(); }
+  // A max-rule int whose rises are sent as changes (heart containers): what is owed is not added to its totals. A game
+  // never lowers it for a total, so one that already had our change (its ack lost in a drop) would count it twice.
+  void set_max_count(const FlagKey& key) { max_counts_.insert(key); }
+  static constexpr std::uint32_t kCountResendMs = 2000;
 
   // Asks to warp to `player`'s scene. The request id, or nothing when not
   // connected, `player` is not in the room or is us, or it could not be sent.
@@ -563,21 +649,32 @@ class Client {
   // our own, and a PLAYER_JOINED for our own. A PLAYER_JOINED for a number
   // already in the list replaces that player.
   const std::vector<Player>& players() const { return players_; }
+  // The room this connection is in (FLAG_LOAD), the same over a rejoin; 0 before the server named it.
+  std::uint32_t room() const { return room_in_ ? count_room_ : 0; }
   // The player with this number, or null.
   const Player* find_player(std::uint8_t number) const;
 
   State state() const { return state_; }
   // The player number from the last WELCOME, 0 before.
   std::uint8_t player_number() const { return player_number_; }
+  // The server's time in that same WELCOME, 0 before: made object ids count on from it (docs/objects.md).
+  std::uint64_t welcome_server_time_us() const { return welcome_server_us_; }
   // From the PINGs since the last WELCOME; nothing before the first sample.
   std::optional<std::uint64_t> round_trip_us() const { return clock_.round_trip_us(); }
   std::optional<std::int64_t> clock_offset_us() const { return clock_.offset_us(); }
+  // design-sync-smoothness-0152 P0: how the shared clock moved (clock_watch.hpp): since the last take, and in all.
+  ClockMoves take_clock_moves() { return clock_watch_.take(); }
+  ClockMoves clock_moves() const { return clock_watch_.total(); }
 
   std::uint64_t now_us() const;
-  // The server's clock now, estimated; the client's clock before any sample. Never earlier than the last call
-  // since the last WELCOME by more than MonotonicTime::kMaxHoldUs: a new best clock sample may lower the offset, the
-  // time holds instead (a larger drop, after a held join's rough first sample, steps back once).
+  // The server's clock now, estimated; the client's clock before any sample. Its offset is slewed toward the
+  // estimator's (clock.hpp SlewedTime: at most 2 % of the time passed, 20 % just after a WELCOME), so it runs on evenly, never stands still and
+  // never goes back; only a difference over SlewedTime::kMaxSlewUs (a held join's rough first sample) steps once.
+  // clock_offset_us() above is the estimator's own, unslewed.
   std::uint64_t server_now_us() const;
+  // Steps of the used offset since the last WELCOME (the first estimate included) and the largest (us).
+  std::uint64_t clock_steps() const { return used_offset_.steps(); }
+  std::uint64_t clock_largest_step_us() const { return used_offset_.largest_step_us(); }
   std::uint64_t to_server_time(std::uint64_t client_time_us) const;
   std::uint64_t to_client_time(std::uint64_t server_time_us) const;
 
@@ -612,6 +709,11 @@ class Client {
   // received). While on, no world message is sent or taken in; race_dropped() counts them.
   bool race() const { return race_; }
   std::size_t race_dropped() const { return race_dropped_; }
+  // fix-own-save-host-flags-0153: this guest still plays its own file, not the session's (the hook says when it
+  // changes): the live world is neither sent nor taken in (coop::protocol::own_file_private). Kept over a reconnect.
+  void set_own_file(bool on) { own_file_ = on; }
+  bool own_file() const { return own_file_; }
+  std::size_t own_file_dropped() const { return own_file_dropped_; }
   // A Trial of Courage run is its own world (coop/protocol/scene_world.hpp, rca-trial-bystander-0144 fix 5): the hook
   // sets it every frame (its game plays its run file). Scenes go out as the wire has them and come in as this game
   // holds them (the other world's "~" + name). A TIME_OF_DAY from a player whose newest sample is in the other world
@@ -627,6 +729,16 @@ class Client {
   void use_small_datagrams();
   void begin_attempt();
   void end_attempt(DropReason reason);
+  // fix-client-disconnect-why-0152: an end event's up_ms and way (state_ still the one that ended).
+  void note_end(Event& event) const;
+ public:
+  // The way in use now ("Steam", or ClientConfig::first_way), for this game's own end's line (link_end.hpp).
+  std::string way() const {
+    Event event;
+    note_end(event);
+    return event.way;
+  }
+ private:
   void on_receive(const std::uint8_t* data, std::size_t size, std::uint8_t channel);
   void on_welcome(const protocol::Welcome& welcome);
   void on_connected_message(protocol::Message message, std::uint8_t channel);
@@ -670,6 +782,7 @@ class Client {
   protocol::Error last_check_error_ = protocol::Error::none;
   bool ever_welcomed_ = false;
   std::uint8_t player_number_ = 0;
+  std::uint64_t welcome_server_us_ = 0;  // set with player_number_
 
   bool address_known_ = false;
   std::uint32_t address_host_ = 0;  // ENet's form, network byte order
@@ -695,6 +808,9 @@ class Client {
   // each later HELLO to this server.
   std::optional<protocol::RejoinTokenBytes> rejoin_token_;
   std::uint64_t welcomed_us_ = 0;
+  // fix-client-disconnect-why-0152: the server's last own chat line (player 0) and when; a kick's why rides on it.
+  std::string server_said_;
+  std::uint64_t server_said_us_ = 0;
   std::uint64_t pong_due_us_ = 0;  // PONG budget: the next free slot's time
   std::uint64_t next_ping_us_ = 0;
   std::uint64_t retry_at_us_ = 0;
@@ -721,6 +837,12 @@ class Client {
   std::uint32_t first_host_ = 0;
   std::uint16_t first_port_ = 0;
   bool steam_attempt_ = false;
+  // fix-owner-online-kick-rejoin-loop-0152: a welcomed connection of this session ended while it was on its Steam way.
+  // From then on every rejoin goes over the first way first, and a Steam way the server offers is not moved onto again:
+  // v0.15.1 rejoined over the Steam way the drop happened on, and a connection made over it had that way as its
+  // "first", with no room to fall back to, so a Steam way that carries a join but not the game could drop it again and
+  // again. (A possible loop, from the code: the one in the players' logs is REFUSED mods_differ, on_connected_message.)
+  bool steam_way_failed_ = false;
   void on_steam_path(const protocol::SteamPath& path);
   void service_path_pair(std::uint64_t now);
   // ENet's peer sends on the way the path pair uses (none: the first way); in-flight reliable data goes again at once.
@@ -731,7 +853,10 @@ class Client {
   PathMark path_mark_;  // enet_path.hpp
 
   ClockEstimator clock_;
-  mutable MonotonicTime server_now_floor_;  // server_now_us(); reset with clock_ at a WELCOME
+  bool stamp_is_sure(std::uint64_t stamp_us) const;
+  mutable SlewedTime used_offset_;  // server_now_us(), to_server_time, to_client_time; reset with clock_ at a WELCOME
+  std::int64_t used_offset_us(std::uint64_t local_now_us) const;
+  mutable ClockWatch clock_watch_;  // design-sync-smoothness-0152 P0: server_now_us() reads, offset moves
   std::vector<Player> players_;  // sorted by number
   std::string hello_name_;              // the nickname the last HELLO carried
   std::deque<std::string> names_asked_;  // PLAYER_NAMEs sent and not yet answered
@@ -752,18 +877,64 @@ class Client {
   void send_ring(std::uint64_t now);
   bool race_ = false;
   std::size_t race_dropped_ = 0;
+  bool own_file_ = false;
+  std::size_t own_file_dropped_ = 0;
   bool run_world_ = false;
   // Each player's world as its newest sample named it on the wire: 0 not known, 1 the story, 2 a run.
   std::array<std::uint8_t, protocol::kMaxPlayers + 1> world_of_{};
+  // design-sync-smoothness-0152 P2: the newest PLAYER_SAMPLE taken from each player (protocol::late_stamp).
+  std::array<protocol::SampleTime, protocol::kMaxPlayers + 1> newest_sample_{};
   std::size_t other_world_time_dropped_ = 0;
 
   std::map<FlagKey, protocol::FlagEntry> flags_;
   std::map<FlagKey, protocol::FlagEntry> pending_;  // our unanswered FLAG_SETs
-  // Our count deltas still unanswered when we became host: in our game and
-  // so in our snapshot, but not in the server's table. The server's value on
-  // a clash with that snapshot gets them added (on_host, FLAG_STATE).
-  std::map<FlagKey, protocol::FlagEntry> kept_deltas_;
-  bool kept_snapshot_sent_ = false;  // the snapshot they ride on has gone out
+  // design-progress-loss-0152 phase 3: our count changes not settled yet, by count. seq 0: none on its way.
+  struct OwedCount {
+    std::uint32_t seq = 0;
+    std::uint32_t load = 0;
+    std::uint32_t change = 0;  // as FlagEntry::value
+    bool back = false;         // a count_back
+    bool in_game = true;       // our game has it already: not a count_back made as a player (the host's total brings it;
+                               // as host by then, on_count_ack)
+    bool sent = false;         // on this connection
+    std::uint64_t sent_us = 0;
+    struct Later {
+      std::uint32_t load = 0;
+      std::uint32_t change = 0;
+      bool back = false;
+      bool in_game = true;
+    };
+    std::deque<Later> later{};  // made since; one for each save load of the host they were made after, a count_back apart
+  };
+  std::map<FlagKey, OwedCount> owed_;
+  std::set<FlagKey> max_counts_{};  // set_max_count
+  std::uint64_t count_stream_ = 0;  // ours (FlagDelta::stream), drawn at the first change
+  std::uint32_t count_seq_ = 0;
+  std::uint32_t count_room_ = 0;  // the room (FLAG_LOAD) what is owed belongs to
+  bool room_in_ = false;          // this connection's FLAG_LOAD is in: it is that room
+  std::uint32_t made_load_ = 0;   // the last host save load our game has (its own FLAG_LOAD)
+  void owe_count(const protocol::FlagEntry& delta, bool as_host);
+  void next_count(OwedCount& owed, const OwedCount::Later& next);
+  void send_counts(bool again);  // the ones not sent yet, and the ones due (again: all)
+  // As host: a count total our game states, without what we owe that has not been sent on this connection.
+  void take_unsent(protocol::FlagEntry& flag) const;
+  void on_room(std::uint32_t room);
+  void on_count_ack(const protocol::FlagDeltaAck& ack, std::uint8_t channel);
+  void add_owed(std::vector<protocol::FlagEntry>& flags) const;
+  // As host: the last change taken of each player's count, and whether our game added it. Kept over a drop for the
+  // same room: our game still has it then, unless the server's value replaces ours.
+  struct CountTaken {
+    std::uint32_t seq = 0;
+    bool added = false;
+  };
+  std::map<std::pair<std::uint64_t, FlagKey>, CountTaken> taken_;
+  // Our FLAG_RESETs on this connection, and the last one that set each count (FlagDelta::load).
+  std::uint32_t resets_sent_ = 0;
+  std::map<FlagKey, std::uint32_t> reset_counts_;
+  bool take_count(const protocol::FlagDelta& delta);  // true: for our game
+  // HOST named us while we owed count changes and the room (FLAG_LOAD) was not in: taken when it is (apply_shared).
+  bool held_host_ = false;
+  void take_held_host(std::uint8_t channel);
   std::uint8_t host_number_ = 0;
   bool no_host_ = false;   // the last LOBBY_BANS carried lobby_bans::no_host (this connection)
   struct EarlyMessage {

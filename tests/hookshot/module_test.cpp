@@ -799,8 +799,8 @@ TEST_CASE("hookshot: the chat box gets Hookshot's keys first, and the game none 
           std::string::npos);
     // (Longshot's own WM_CHAR for the Insert menu's text fields: the module is asked first, the menu closed)
     CHECK(patch.find("+        if (!trail && !menu_open && !hos_text_focus() && hos_coop_char((unsigned)wp)) return 0;") != std::string::npos);
-    CHECK(patch.find("+    return !hos_input_held() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0 && !hos_coop_keys_taken();") !=
-          std::string::npos);
+    CHECK(patch.find("+    return !hos_input_held() && !hos_popout_focused() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0 &&\n"
+                     "+           !hos_coop_keys_taken();") != std::string::npos);
     CHECK(patch.find("coop_sym(coop_module, \"hos_coop_keys_taken\")") != std::string::npos);
     const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
     CHECK(module.find("COOP_HOOKSHOT_EXPORT int hos_coop_key(uint32_t vk, int repeat)") != std::string::npos);
@@ -835,7 +835,8 @@ TEST_CASE("hookshot: on Linux the window's keys, typed text and mouse reach co-o
     CHECK(patch.find("+                        if (cvk && !menu_open && !hos_text_focus() && hos_coop_key((unsigned)cvk, e.repeat)) {") !=
           std::string::npos);
     CHECK(patch.find("+                        coop_text(e.text);") != std::string::npos);
-    CHECK(V4("0063-coop-v4-chat-wheel.patch").find("coop_wheel(ptr_ev_x, ptr_ev_y, (int)(e.wheel * 120));") != std::string::npos);
+    CHECK(V4("0063-coop-v4-chat-wheel.patch").find("+                    else if (coop_wheel(ptr_ev_x, ptr_ev_y, (int)(e.wheel * 120))) {}") !=
+          std::string::npos);
     // The key state for F6, F7 and the closing keys (patches-v4 0002).
     CHECK(V4("0002-coop-v4-frame-sites.patch").find("+    api.key_down = bridge_key_down;") != std::string::npos);
 }
@@ -1079,7 +1080,7 @@ TEST_CASE("hookshot: the Discord status header in patch 0026 is hookshot/src's, 
     const std::string patch = V4("0021-coop-v4-discord-off.patch");
     CHECK(patch.find("+pub const SQUADALA_OFF: &str = \"discord\";") != std::string::npos);
     CHECK(patch.find("+    if entry.name == SQUADALA_OFF {\n+        return true;") != std::string::npos);
-    CHECK(FilesIn(patch) == 1);
+    CHECK(FilesIn(patch) == 2);   // system.rs, and modtool's test that lists the system mods (new in v4.3.0)
     {   // the application's id: the kit's (tools/release/kit/scripts/discord_status.py APP_ID, its one place)
         const std::string kit = ReadFile(kRepo / "tools" / "release" / "kit" / "scripts" / "discord_status.py");
         const auto at = kit.find("\nAPP_ID = \"");
@@ -1347,17 +1348,18 @@ TEST_CASE("hookshot: Longshot Settings on v4 opens the Insert menu through host_
 
 TEST_CASE("hookshot: the Insert menu takes the pads the game would, whichever window is in front (patch 0039, report 261)") {
     // patches-v4 0058 (v3 0039 on Longshot 4): the menu's pads come from the host with no front test; the host decides
-    // which are the game's (hos_pad_raw), in front and behind through one function.
+    // which are the game's (hos_pad_raw), in front and behind through one function: Longshot's own pads_for_game from
+    // v4.3.0 on (its host/tests/pads runs it), so the patch adds no function of its own.
     const std::string patch = V4("0058-coop-v4-menu-pads-behind.patch");
-    CHECK(patch.find("+static uint64_t pads_to_game(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input, int front) {") !=
-          std::string::npos);
+    CHECK(patch.find("\n+static uint64_t pads_") == std::string::npos);
     // The host: behind other windows the pads take the menu's path, or none at all.
-    CHECK(patch.find("+            pads_to_game(buttons, stick, NULL, 0);") != std::string::npos);
-    CHECK(patch.find("+    down = pads_to_game(buttons, stick, &deck_builtin_input, 1);") != std::string::npos);
+    CHECK(patch.find("\n             pads_for_game(buttons, stick, ps, NULL);") != std::string::npos);
+    CHECK(patch.find("+        // (oot-remake-multiplayer, patch-v4 0058) the pads with no focus test") != std::string::npos);
+    CHECK(patch.find("\n+        let pads = i.pad;") != std::string::npos);
     CHECK(patch.find("+        } else InterlockedExchange(&pad_raw_now, 0);") != std::string::npos);
-    // Only what the Linux AppImage ships (no tests/): the behaviour test is ours, compiling pads_to_game from the patch.
+    // Only what the Linux AppImage ships (no tests/): the patch's test is ours.
     CHECK(patch.find("diff --git a/tests/") == std::string::npos);
-    CHECK(ReadFile(kRepo / "tools" / "hookshot" / "tests" / "test_menu_pads_behind_v4.py").find("pads_to_game") !=
+    CHECK(ReadFile(kRepo / "tools" / "hookshot" / "tests" / "test_menu_pads_behind_v4.py").find("pads_for_game") !=
           std::string::npos);
 }
 
@@ -1512,9 +1514,9 @@ TEST_CASE("hookshot: the game's equip from the save (patch 0058, gear-refused-01
     const std::size_t to = module.find("if ((id == HOS_COOP_WRAP_POSE_PLAY", from);
     REQUIRE(to != std::string::npos);
     const std::string branch = module.substr(from, to - from);
-    // One read (the EquipmentUser's actor, +0x18) and the Director's published actors; no name compare, no write.
+    // The EquipmentUser's actor (+0x18) and the Director's published actors, else the actor's name; no write.
     CHECK(branch.find("x[0] + 0x18") != std::string::npos);
-    CHECK(branch.find("TheDirector().DressedByUs(actor)") != std::string::npos);
+    CHECK(branch.find("TheDirector().DressedByUsOrNew(guest, actor)") != std::string::npos);  // (a new copy too, by name)
     CHECK(branch.find("return 0;") < branch.find("return 1;"));  // (everything else runs the game's equip)
     CHECK(branch.find("Write(") == std::string::npos);
     CHECK(branch.find("find(\"") == std::string::npos);
@@ -1581,6 +1583,19 @@ TEST_CASE("hookshot: the event pause (patch 0067, design-pause-run-v2 phase 1): 
     CHECK(dbno.find("Step(guest, unseen_, Pending::unseen, want_.emitter, main_base, want_.lying)") != std::string::npos);
 }
 
+TEST_CASE("hookshot: the PvP stun asks with the crawl's own-ask of our Link, no copy kept (fix-stale-ai-node-new-link-0152)") {
+    // A node kept by the stun outlived its Link over a scene change or a save load. The crawl forgets it with the Link.
+    const std::string stun = ReadFile(kRepo / "lichii" / "hook" / "coop_pvp_stun_game.cpp");
+    const std::size_t from = stun.find("struct State {");
+    REQUIRE(from != std::string::npos);
+    const std::string state = stun.substr(from, stun.find("\n};", from) - from);
+    CHECK(state.find("node") == std::string::npos);
+    CHECK(state.find("bsa") == std::string::npos);
+    CHECK(stun.find("TheCrawl().LinkAsk()") != std::string::npos);
+    CHECK(stun.find("RequestFromAction(action, own.node)") != std::string::npos);
+    CHECK(stun.find("c.x[0] = own.bsa;") != std::string::npos);
+}
+
 TEST_CASE("hookshot: the camera switcher (patch 0064, cam-shake-0131) is one row after 0059's, the Crawl bit is set there, on the game's thread") {
     // patches-v4 0014 (v3 0064): one wrap site, the module's id.
     const std::string patch = V4("0014-coop-v4-world-wraps.patch");
@@ -1619,9 +1634,9 @@ TEST_CASE("hookshot: the game's selected-item step (patch 0066, design-carry-slo
     const std::size_t to = NextWrapBranch(module, from);
     REQUIRE(to != std::string::npos);
     const std::string branch = module.substr(from, to - from);
-    // One read (the item object's actor, +0x110) and the Director's published actors; no write to the game.
+    // The item object's actor (+0x110) and the Director's published actors, else the actor's name; no write to the game.
     CHECK(branch.find("x[0] + 0x110") != std::string::npos);
-    CHECK(branch.find("TheDirector().DressedByUs(actor)") != std::string::npos);
+    CHECK(branch.find("TheDirector().DressedByUsOrNew(guest, actor)") != std::string::npos);  // (a new copy too, by name)
     CHECK(branch.find("return 0;") < branch.find("return 1;"));  // (everything else runs the game's step)
     // design-carry-slot P3b: the only writes are their item object's, by the game's own set item's stores (SetTheirs),
     // and only for an actor whose item the Director knows.
@@ -2035,17 +2050,59 @@ TEST_CASE("hookshot: the shooter wraps (patch 0045, row 286's probe) are three r
     REQUIRE(lambda != std::string::npos);
     CHECK(lambda < guest);
     CHECK(branch.find("table.OnCall(read, kind, x[0], x[1], x[2], t_own_call, &s, write,", guest) != std::string::npos);
-    CHECK(branch.find("write", branch.find("&s, write,") + 10) == std::string::npos);  // used once
+    // twinrova-beam-both: and to the Mirror Shields' table (the same class: its Shields::OnCall only hands it on),
+    // when neither the bosses' nor their fields' (coop_boss_fields.h) took the call. Used by these two calls, nowhere else.
+    const std::size_t shield = branch.find("if (!a.skip && !s.valid && !f.valid) {");
+    REQUIRE(shield != std::string::npos);
+    CHECK(shield < skip);
+    const std::size_t handed = branch.find("write", branch.find("&s, write,") + 10);
+    REQUIRE(handed != std::string::npos);
+    CHECK(shield < handed);
+    CHECK(starts(branch, handed - 9, "&shield, write,"));
+    CHECK(branch.find("write", handed + 5) == std::string::npos);
+    const std::string shields = ReadFile(kRepo / "lichii" / "hook" / "coop_shield_shots.h");
+    CHECK(shields.find("return table_.OnCall(read, kind, x0, x1, x2, module_call, seen, write, main_base);") !=
+          std::string::npos);
     // The table uses it only for a copy that has the owner's list (after the owner's and the not-started returns),
     // only in its own prepare (the prepare params' asked record and place: twinrova-286) and its own shoot (the
     // shoot params' key, record and place: the owner's shot record; design-ganon-copy-shots-0144: its other plain
-    // words, when the node's class is the owner's).
+    // words, when the node's class is the owner's). One exception, for a shoot of the owner's and of a copy without a list
+    // too: AimShot's turned way of the fused Twinrova's shot (feat/twinrova-phase2-shots), checked first.
     const std::string table = ReadFile(kRepo / "lichii" / "hook" / "coop_boss_shooter_table.cpp");
     std::vector<std::size_t> writes;
     for (auto at = table.find("write("); at != std::string::npos; at = table.find("write(", at + 1)) {
         writes.push_back(at);
     }
-    REQUIRE(writes.size() == 7);
+    REQUIRE(writes.size() == 8);
+    CHECK(starts(table, writes[0], "write(at, a.after.data(), sizeof a.after)"));
+    const std::size_t aim_shot = table.find("\nAim AimShot(");
+    REQUIRE(aim_shot != std::string::npos);
+    CHECK(aim_shot < writes[0]);
+    CHECK(writes[0] < table.find("\nvoid Table::SetAims("));
+    // `at` is her value's place in the list or 0 (refused), and only a shot to be turned is written.
+    CHECK(table.find("const std::uint64_t at = WayAt(read, params);\n    if (at == 0 || ", aim_shot) < writes[0]);
+    CHECK(table.find("if (aim != Aim::turned) {\n        a.after = a.before;\n    } else if (!write(", aim_shot) < writes[0]);
+    // Its one caller is AimAtOurs, which does nothing for a part SetAim was never asked for; coop_objects.cpp asks for
+    // her alone.
+    const std::size_t caller = table.find("= AimShot(");
+    REQUIRE(caller != std::string::npos);
+    CHECK(table.find("AimShot(read", caller + 3) == std::string::npos);
+    const std::size_t ours = table.find("\nvoid Table::AimAtOurs(");
+    REQUIRE(ours != std::string::npos);
+    CHECK(ours < caller);
+    CHECK(table.find("if (e.aim_link == 0 || !write) {\n        return;", ours) < caller);
+    const std::string objects = ReadFile(kRepo / "lichii" / "hook" / "coop_objects.cpp");
+    const std::size_t asks = objects.find(".SetAim(");
+    REQUIRE(asks != std::string::npos);
+    CHECK(objects.find(".SetAim(", asks + 1) == std::string::npos);
+    const std::size_t her_name = objects.rfind("if (b.name == \"Enemy_DungeonBoss_Twinrova\") {", asks);
+    REQUIRE(her_name != std::string::npos);
+    CHECK(asks - her_name < 120);
+    // Turned only while another living player is up near her: alone, never.
+    CHECK(starts(objects, asks, ".SetAim(b.actor, TheLinkActor().load(),\n"
+                 "                                       ShotsForEach(b.position, "
+                 "sync_.OtherPlacesHere(share_now_us_)));"));
+    writes.erase(writes.begin());
     CHECK(starts(table, writes[0], "write(x1 + addr::kPrepareIndex, &f.shot.asked, 4)"));
     CHECK(starts(table, writes[1], "write(x1 + addr::kPrepareTail, f.shot.tail.data(), kPrepareTailSize)"));
     CHECK(starts(table, writes[2], "write(x1 + addr::kShootKey, &f.shot.key, 4)"));
@@ -2053,10 +2110,10 @@ TEST_CASE("hookshot: the shooter wraps (patch 0045, row 286's probe) are three r
     CHECK(starts(table, writes[4], "write(x1 + addr::kShootTail, f.shot.tail.data(), kShootTailSize)"));
     CHECK(starts(table, writes[5], "write(x1 + addr::kShootPlain, b->plain.data(), kHead)"));
     CHECK(starts(table, writes[6], "write(x1 + addr::kShootPlain + kRest, b->plain.data() + kRest, b->plain.size() - kRest)"));
-    const std::size_t owner_return = table.find("if (e.member.role == Role::owner) {\n        s.valid = true;");
+    const std::size_t owner_return = table.find("if (e.member.role == Role::owner) {\n        if (kind == Kind::shoot) {\n            AimAtOurs(");
     const std::size_t not_started = table.find("if (!e.started) {\n        ++counts_.copy_own_ran;", owner_return);
     const std::size_t own_prepare = table.find("if (kind == Kind::prepare) {", not_started);
-    const std::size_t own_shoot = table.find("if (kind == Kind::shoot) {", not_started);
+    const std::size_t own_shoot = table.find("if (kind == Kind::shoot) {", own_prepare);
     REQUIRE(owner_return != std::string::npos);
     REQUIRE(not_started != std::string::npos);
     REQUIRE(own_prepare != std::string::npos);
@@ -2104,7 +2161,7 @@ TEST_CASE("hookshot: typing in a co-op field keeps the keyboard from the menu (p
     // while the Insert menu is closed, so the menu keeps its own keys.
     const std::string patch = V4("0041-coop-v4-typing-keys.patch");
     REQUIRE_FALSE(patch.empty());
-    CHECK(patch.find("+    if (hos_input_held() || hos_coop_keys_taken()) return 1;") != std::string::npos);
+    CHECK(patch.find("+    if (hos_input_held() || hos_popout_focused() || hos_coop_keys_taken()) return 1;") != std::string::npos);
     CHECK(patch.find("!menu_open && !hos_text_focus() && hos_coop_key((unsigned)wp,") != std::string::npos);
     CHECK(patch.find("!menu_open && !hos_text_focus() && hos_coop_key((unsigned)cvk,") != std::string::npos);
     // the module says so while a field of its tab is typed into
@@ -2186,7 +2243,14 @@ TEST_CASE("hookshot: a guest that joins with a file loaded asks for the host's s
     const auto first = pending.find("save::old_coop_first(");
     REQUIRE(first != std::string::npos);
     CHECK(pending.find("RemountLocked(own)", first) < pending.find("save::clear_coop_slots(g_pending)", first));
+    CHECK(pending.find("const bool safe = KeepGroupLocked(g_pending, true, true);", first) <
+          pending.find("safe ? save::clear_coop_slots(g_pending) : 0", first));
     CHECK(pending.find("g_remount(") == std::string::npos);
+    // A join with a file loaded: a newer save that could not be kept keeps its tag, or the title takes its slots out.
+    const std::string decide_loaded = body("void DecideInGame(coop::net::Client& client) {");
+    const auto hold = decide_loaded.find("if (!g_own_walk && kept) HoldTagLocked(StoryDirLocked());");
+    REQUIRE(hold != std::string::npos);
+    CHECK(decide_loaded.find("const bool kept = KeepGroupLocked(StoryDirLocked());") < hold);
 }
 
 TEST_CASE("hookshot: a guest's ask makes the host's game save first, with the call its own event node makes") {
@@ -2225,6 +2289,9 @@ TEST_CASE("hookshot: a guest's ask makes the host's game save first, with the ca
     CHECK(module.find("constexpr std::uint32_t kAutoSaveOffBool = 0x7c138e1f;") != std::string::npos);
     CHECK(module.find("CoopHookshot::GameBoolNow(kAutoSaveOffBool) == 1") != std::string::npos);
     CHECK(ask.find("if (!test) CoopSave::NoteSaveTaken();") < ask.find("std::string why;"));
+    // both answers name the player state step 4 tests, so a refusal can be compared with an ask that was taken
+    CHECK(module.find("no cooldown, player state {}\",") != std::string::npos);
+    CHECK(ask.find("next step{}; player state {}\",") != std::string::npos);
     const auto off_at = ask.find("if (!test && step == Refusal::off) {");
     REQUIRE(off_at != std::string::npos);
     CHECK(ask.find("CoopSave::NoteSaveOff();", off_at) < ask.find("if (!test && step == Refusal::player", off_at));
@@ -2623,6 +2690,14 @@ TEST_CASE("hookshot: every switch of the save folder marks the game's save list 
     const auto step = title.find("if (event == HOS_COOP_TITLE_STEP) {");
     REQUIRE(step != std::string::npos);
     CHECK(title.find("RefreshSaveList(ctx);", step) != std::string::npos);
+    // The title is gone by time and by presents: a stall (no presents) must not close co-op's page on its buttons.
+    const auto up = title.find("bool TitleUp() {");
+    REQUIRE(up != std::string::npos);
+    const std::string up_body = title.substr(up, title.find("\n}", up) - up);
+    CHECK(up_body.find("CoopFresh::Stale(") != std::string::npos);
+    CHECK(title.find("g_last_step_present = CoopFresh::Presents();", step) != std::string::npos);
+    // Left and Right on Back change no row (the selected one is not the one lit).
+    CHECK(title.find("if (focused != look.back) {\n                if ((down & kLeft) != 0)") != std::string::npos);
     // The open title is arranged again only once the game has read the list again (the done case, so only after a
     // switch of the save folder: solo with co-op idle never switches), and a failure changes nothing.
     const auto done = title.find("case R::Action::done:");
@@ -2694,6 +2769,43 @@ TEST_CASE("hookshot: the mods start before co-op at the game's start (start-orde
     REQUIRE(share != std::string::npos);
     CHECK(shops < share);
     CHECK(runtime.find("CoopShopSale::SetSeedTokensElsewhere(") < share);
+    CHECK(runtime.find("CoopShopSale::SetPlaysSeed(") < share);
+}
+
+TEST_CASE("hookshot: a player with no code mod has their mods matched too") {
+    // Start returns early with no code mod to load; the match ran only behind g_running, which that never set.
+    const std::string runtime = ReadFile(kRepo / "hookshot" / "src" / "coop_mods_runtime.cpp");
+    const auto share = runtime.find("    StartSharing();\n");
+    const auto ticks = runtime.find("    g_ticks = true;");
+    const auto no_code = runtime.find("    if (g_loader->CodeToLoad().empty()) {");
+    REQUIRE(share != std::string::npos);
+    REQUIRE(ticks != std::string::npos);
+    REQUIRE(no_code != std::string::npos);
+    CHECK(share < ticks);
+    CHECK(ticks < no_code);
+    CHECK(ticks < runtime.find("Env(\"HOS_COOP_MODS_CODE\")", share));
+    const auto step = runtime.find("    if (g_ticks) {");
+    REQUIRE(step != std::string::npos);
+    const auto match = runtime.find("        MatchTick();", step);
+    REQUIRE(match != std::string::npos);
+    CHECK(match < runtime.find("\n    }\n", step));
+    // The host's save does not load by itself while the mods are being matched.
+    const std::string title = ReadFile(kRepo / "hookshot" / "src" / "coop_title.cpp");
+    CHECK(title.find("return CoopSave::HostSaveReady() && !CoopModsRuntime::MatchHoldsLoad();") != std::string::npos);
+}
+
+TEST_CASE("hookshot: the title's own line says that the mods are being matched, not 'load any save'") {
+    // The title shows no chat: the match's notices were only in the log there (rc3 lane, 2026-12-24).
+    const std::string runtime = ReadFile(kRepo / "hookshot" / "src" / "coop_mods_runtime.cpp");
+    CHECK(runtime.find("g_match_note.Count({f.off_names, on_names, f.refused, f.builds}, out.restart_at_ms);") !=
+          std::string::npos);
+    CHECK(runtime.find("MatchOutcome(CoopMatchHost::kRestartByHand);") != std::string::npos);
+    CHECK(runtime.find("MatchOutcome(CoopMatchHost::kNotTaken);") != std::string::npos);
+    CHECK(runtime.find("|| g_match_restart_ms != 0 || note.holds;") != std::string::npos);
+    const std::string title = ReadFile(kRepo / "hookshot" / "src" / "coop_title.cpp");
+    CHECK(title.find("wait_line = match.now ? match.line : g_wait.Line();") != std::string::npos);   // the title's menu
+    CHECK(title.find("if (match_line) look.hint = match.line;") != std::string::npos);   // co-op's page on it
+    CHECK(title.find("const std::string line = match.now ? match.line : g_wait.Line()") != std::string::npos);   // no hint line
 }
 
 TEST_CASE("hookshot: F1 in free play opens co-op's - menu, elsewhere Longshot's F1 menu with co-op's tabs") {
@@ -2706,6 +2818,9 @@ TEST_CASE("hookshot: F1 in free play opens co-op's - menu, elsewhere Longshot's 
     CHECK(module.find("CoopPause::WantClose();") != std::string::npos);
     CHECK(module.find("CoopPause::WantMultiplayerTab();") != std::string::npos);
     CHECK(module.find("const int tabs = CoopMenuTabsRule::LongshotTabs(MenuNow(), CoopPause::Tabs());") != std::string::npos);
+    // (the Squadala window's own count: with Longshot's it opened empty in free play)
+    CHECK(module.find("return CoopMenuTabsRule::WindowTabs(g_on, longshot, CoopPause::Tabs());") != std::string::npos);
+    CHECK(module.find("menu.tabs = [] { return hos_coop_menu_tabs(); };") == std::string::npos);
     CHECK(module.find("now.minus_now = now.minus_tabs && CoopPauseTab::MinusMenuNow();") != std::string::npos);
     CHECK(module.find("!CoopTitle::Up() && CoopPauseTab::OpenMultiplayer()") == std::string::npos);   // (the title too)
     CHECK(module.find("if (!g_on) return g_original_on ? 1 : 0;") != std::string::npos);   // (original game: its tab)
@@ -2726,8 +2841,49 @@ TEST_CASE("hookshot: F1 in free play opens co-op's - menu, elsewhere Longshot's 
     CHECK(follow_body.find("if (const int go = g_tree_go.exchange(-1); go >= 0) {") != std::string::npos);
     CHECK(follow_body.find("CoopPause::NativeGo(page);") != std::string::npos);
     CHECK(follow_body.find("g_page.MinusEnterList();") != std::string::npos);
+    // (the Squadala window over the - menu moves the same menu: its page is not sent back to the first one while it shows)
+    CHECK(follow_body.find("if (!first && !CoopPause::TabShown()) CoopPause::NativeGo(P::kMain)") != std::string::npos);
     CHECK(tab.find("WantLobby(1, NowMs());") != std::string::npos);   // (F6: the Lobby tab's Players page; native-tabs P3 L6: kept until our tabs show)
     CHECK(tab.find("View::k") == std::string::npos);   // (G3b: the old views are gone, one home per thing)
+}
+
+TEST_CASE("hookshot: the party list waits while any tab of the Squadala window shows (fix-bugreport-page-look-0152)") {
+    const std::string pause = ReadFile(kRepo / "hookshot" / "src" / "coop_pause.cpp");
+    CHECK(pause.find("g_window_shown = g_shown_any.load() || g_tab_shown[kLobbyTab] || g_tab_shown[kModsTab];") != std::string::npos);
+    const std::string hook = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t step = hook.find("void PartyStep(");
+    REQUIRE(step != std::string::npos);
+    const std::string body = hook.substr(step, hook.find("\n}\n", step) - step);
+    const std::size_t wait = body.find("if (CoopPause::WindowShown()) blocks.clear(), own.clear();");
+    CHECK(wait != std::string::npos);
+    CHECK(wait < body.find("hud.Step("));
+}
+
+TEST_CASE("hookshot: only the title's rows open co-op's menu with the title's pages (A293)") {
+    // The - menu opens the same menu through OpenNative, which took every caller for the title: Your game had the
+    // title's 8 host rows right after Start hosting and no Unstuck, Title screen or Randomizer settings row.
+    const std::string pause = ReadFile(kRepo / "hookshot" / "src" / "coop_pause.cpp");
+    CHECK(pause.find("g_menu.SetTitle(g_native && g_native_title);") != std::string::npos);
+    CHECK(pause.find("g_menu.SetTitle(g_native);") == std::string::npos);
+    const std::string title = ReadFile(kRepo / "hookshot" / "src" / "coop_title.cpp");
+    CHECK(title.find("CoopPause::OpenNative(*open, true);") != std::string::npos);
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    CHECK(tab.find("CoopPause::OpenNative(MenuTabPage(want), false);") != std::string::npos);
+    CHECK(tab.find("CoopPause::OpenNative(page, false);") != std::string::npos);
+}
+
+TEST_CASE("hookshot: Customize Link goes on to the Characters tab from Settings > You too (Character Select's screen)") {
+    // Beside the Title screen row it is on that page, not a button of the first one: TreeFollow hops from both.
+    const std::string tab = ReadFile(kRepo / "hookshot" / "src" / "coop_pause_tab_module.cpp");
+    const std::size_t from = tab.find("void TreeFollow() {");
+    REQUIRE(from != std::string::npos);
+    const std::string follow = tab.substr(from, tab.find("\n}\n", from) - from);
+    const std::size_t under = follow.find("    if (!first) {");
+    REQUIRE(under != std::string::npos);
+    const std::string branch = follow.substr(under, follow.find("\n    }\n", under) - under);
+    CHECK(branch.find("CoopPause::SnailHome() && !CoopPause::TabShown()") != std::string::npos);
+    CHECK(branch.find("HopToCharacters();") != std::string::npos);
+    CHECK(branch.find("leave();") != std::string::npos);
 }
 
 TEST_CASE("hookshot: the bridge's menu pages open where a player has them: F1's rule (C #145, f9f3b9c26 gate)") {
@@ -2858,7 +3014,9 @@ TEST_CASE("hookshot: map-icons-255-4: the bridge's map change warps run with no 
     REQUIRE(at != std::string::npos);
     const std::string body = tp.substr(at, tp.find("\n}\n", at) - at);
     for (const char* part : {"g.starter.active()", "g.trip.phase() != Trip::Phase::idle", "if (g.map_ask.active()) return true;",
-                             "g.events_open || g.underway || g.entrance_until_us != 0"}) {
+                             "g.events_open || g.underway || g.entrance_until_us != 0",
+                             // (PR 525: kept while our Link was held, then the session was left: still asked again)
+                             "if (!g.held_asks.empty()) return true;", "g.relay_until_us != 0"}) {
         CHECK(body.find(part) != std::string::npos);
     }
     const std::string bridge = ReadFile(kRepo / "hookshot" / "src" / "coop_playtest.cpp");
@@ -2876,7 +3034,7 @@ TEST_CASE("hookshot: rca-trial-no-enemies-0144: a Trial run played alone runs it
     const auto gate = solo.find(
         "if (const bool rogue = CoopRogue::RunOn() || CoopObjects::RogueBusy(); rogue || rogue_until != 0) {");
     REQUIRE(gate != std::string::npos);
-    const auto call = solo.find("RogueSoloFrame(system, base, memory, reading);", gate);
+    const auto call = solo.find("RogueSoloFrame(system, base, memory, reading, after_session);", gate);
     REQUIRE(call != std::string::npos);
     CHECK(solo.find("}", gate) > call);              // (inside the gate)
     CHECK(gate > solo.find("if (!writes) {"));      // (a code mod's read-only frame: never)
@@ -2886,12 +3044,19 @@ TEST_CASE("hookshot: rca-trial-no-enemies-0144: a Trial run played alone runs it
         CAPTURE(part);
         CHECK(solo.find(part) == std::string::npos);
     }
+    // The clean-up after a session: only while it is on, and only a session's end turns it on.
+    CHECK(solo.find("const bool after_session = g_after_session.On();") != std::string::npos);
+    CHECK(solo.find("} else if (after_session) {\n        AfterSessionRest(system, after);") != std::string::npos);
+    const auto start = hook.find("g_after_session.Start();");
+    REQUIRE(start != std::string::npos);
+    CHECK(hook.find("g_after_session.Start();", start + 1) == std::string::npos);
+    CHECK(hook.rfind("if (Coop* ended = last.Take(LastEnded(), g_mod_refused)) {", start) != std::string::npos);
     // The five parts, in the session frame's order.
     const std::string parts = body("void RogueSoloFrame(Core::System& system, u64 base, EmulatorMemory& memory,");
     std::size_t last = 0;
     for (const char* part : {"CoopRogueEffectsGame::Frame(", "CoopObjects::Share(system, nullptr, scene, 0);",
                              "CoopSpawn::Frame(system, nullptr, scene, 0);", "CoopTime::Frame(system, main, nullptr, 0,",
-                             "CoopDbno::Frame(scene, reading, nullptr, 0);"}) {
+                             "CoopDbno::Frame(scene, reading, nullptr, 0, session_over);"}) {
         CAPTURE(part);
         const auto at = parts.find(part, last);
         REQUIRE(at != std::string::npos);
@@ -2902,6 +3067,110 @@ TEST_CASE("hookshot: rca-trial-no-enemies-0144: a Trial run played alone runs it
     const auto busy = objects.find("bool RogueBusy() {");
     REQUIRE(busy != std::string::npos);
     CHECK(objects.substr(busy, objects.find("\n}\n", busy) - busy).find("Instance()") == std::string::npos);
+}
+
+TEST_CASE("hookshot: A281: the D-pad's own slots run with no session") {
+    // Only the session's frame called CoopDpad::Frame, so alone the choices did nothing and the page knew no items.
+    const std::string hook = ReadFile(kRepo / "lichii" / "hook" / "coop_hook.cpp");
+    const std::string head = "void LocalFrameOff(Core::System& system, bool writes) {";
+    const auto at = hook.find(head);
+    REQUIRE(at != std::string::npos);
+    const std::string solo = hook.substr(at, hook.find("\n}\n", at) - at);
+    const auto call = solo.find("DpadFrame(");
+    REQUIRE(call != std::string::npos);
+    CHECK(call > solo.find("return;  // a code mod: only the reading above"));
+    CHECK(call < solo.find("if (!step.Publish(CoopLocalGame::HasSeats())) return;"));
+    // One function for both, so the rule for free play is the same.
+    std::size_t calls = 0;
+    for (auto p = hook.find("CoopDpad::Frame("); p != std::string::npos; p = hook.find("CoopDpad::Frame(", p + 1)) ++calls;
+    CHECK(calls == 1);
+}
+
+TEST_CASE("hookshot: A281: a menu in front is known with no session too") {
+    // Only the session's Read filled in_menu, so alone the D-pad's choices and a Trial run went on in the menus.
+    const std::string hook = ReadFile(kRepo / "lichii" / "hook" / "coop_hook.cpp");
+    const auto at = hook.find("void LocalFrameOff(Core::System& system, bool writes) {");
+    REQUIRE(at != std::string::npos);
+    const std::string solo = hook.substr(at, hook.find("\n}\n", at) - at);
+    const std::string fill = "FillMenuAlone(reading);";
+    const auto dpad = solo.find(fill);
+    REQUIRE(dpad != std::string::npos);
+    CHECK(dpad < solo.find("DpadFrame("));
+    const auto rogue = solo.find(fill, dpad + 1);
+    REQUIRE(rogue != std::string::npos);
+    CHECK(rogue > solo.find("DpadFrame("));
+    CHECK(rogue < solo.find("RogueSoloFrame(system"));
+    // One rule for both: the session's Read asks the same function, and nobody else asks for the quick-switch menu.
+    CHECK(hook.find("if (const auto front = FrontMenuNow()) {") != std::string::npos);
+    const auto quick = hook.find("CoopMapPage::QuickSwitchOpen(*menu)");
+    REQUIRE(quick != std::string::npos);
+    CHECK(hook.find("CoopMapPage::QuickSwitchOpen(*menu)", quick + 1) == std::string::npos);
+    // A load (nothing seen): the HUD step hears that there is no layout.
+    CHECK(ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp")
+              .find("hud.Step(game, dpad ? CoopMapPage::StatusLayout() : 0,") != std::string::npos);
+}
+
+TEST_CASE("hookshot: forms-solo-0153: Enemy forms run with no session") {
+    // docs/enemy-forms.md: "Solo and in a session alike". The forms' frame steps were only called by the session's
+    // frame, so with no server set nothing made the form, counted the unlocks or filled the form's hearts.
+    const std::string hook = ReadFile(kRepo / "lichii" / "hook" / "coop_hook.cpp");
+    const auto body = [&](const char* head) {
+        const auto at = hook.find(head);
+        REQUIRE(at != std::string::npos);
+        return hook.substr(at, hook.find("\n}\n", at) - at);
+    };
+    const std::string solo = body("void LocalFrameOff(Core::System& system, bool writes) {");
+    const auto gate = solo.find("const bool forms = CoopEnemyFormsGame::SwitchOn() || forms_until != 0;");
+    REQUIRE(gate != std::string::npos);
+    const auto call = solo.find("SoloFormsFrame(base, memory, reading);", gate);
+    REQUIRE(call != std::string::npos);
+    CHECK(gate > solo.find("if (!writes) {"));  // (a code mod's read-only frame: never)
+    CHECK(call < solo.find("if (!step.Publish(CoopLocalGame::HasSeats())) return;"));
+    // With forms on, the director is told by their part alone: no "nobody tells our Link" first (a load).
+    const auto idle = solo.find("RogueSoloIdle();", gate);
+    REQUIRE(idle != std::string::npos);
+    CHECK(solo.rfind("if (!forms) ", idle) != std::string::npos);
+    const std::string parts = body("void SoloFormsFrame(u64 base, EmulatorMemory& memory,");
+    for (const char* part : {"Coop::UseLifeGaugeCaller(base);", "CoopEnemyFormsUnlock::Frame(",
+                             "CoopFormUnlockNotice::Frame(", "CoopEnemyFormsGame::Frame(", "CoopSpawn::SoloTell("}) {
+        CAPTURE(part);
+        CHECK(parts.find(part) != std::string::npos);
+    }
+    // A form the own save has unlocked stays over a session's end: the forms' frame judges it, after the own unlocks are
+    // read, and the clean-up after a session does not step the frame a second time.
+    CHECK(parts.find("CoopEnemyFormsUnlock::Frame(") < parts.find("CoopEnemyFormsGame::Frame("));
+    CHECK(hook.find("if (!forms) CoopEnemyFormsGame::Frame(base,") != std::string::npos);
+    // The heart gauge's caller: registered once a game run, whoever asks first (the callers' list only grows).
+    const auto gauge = hook.find("static void UseLifeGaugeCaller(u64 base) {");
+    REQUIRE(gauge != std::string::npos);
+    CHECK(hook.find("if (registered.exchange(true)) return;", gauge) <
+          hook.find("CoopCallerOrders::kLifeGauge", gauge));
+    // A session registers it before the game is known (main 0), so it tells main again where it finds it: without
+    // that no session's heart write reached the HUD.
+    const auto found = hook.find("            base_ = FindMain(system, process);\n");
+    REQUIRE(found != std::string::npos);
+    CHECK(hook.substr(found, 160).find("UseLifeGaugeCaller(base_);") != std::string::npos);
+    // A load alone is a load, not "no game" (main 0): the form ends as a scene change and is taken again on arrival.
+    CHECK(parts.find("CoopEnemyFormsGame::Frame(base, scene,") != std::string::npos);
+    CHECK(parts.find("CoopEnemyFormsGame::SwitchOn(), base != 0, kinds,") != std::string::npos);
+    // The menu in front is filled in before the forms' frame reads it (alone nobody else does).
+    CHECK(solo.rfind("FillMenuAlone(reading);", call) > gate);
+    CHECK(call - solo.rfind("FillMenuAlone(reading);", call) < 200);
+
+    // A form that dies downs Link by a queued hit only where a walk gives queued hits (GivePvp). A Trial run played
+    // alone notes our Link's actor and gives nothing, so asking for the actor would leave him standing.
+    const std::string forms = ReadFile(kRepo / "lichii" / "hook" / "coop_enemy_forms_game.cpp");
+    const auto loss = forms.find("void GiveLethalLoss(");
+    REQUIRE(loss != std::string::npos);
+    const std::string lethal = forms.substr(loss, forms.find("\n    }\n", loss) - loss);
+    CHECK(lethal.find("if (CoopObjects::OurLinkTakesHits()) {") != std::string::npos);
+    const std::string objects = ReadFile(kRepo / "lichii" / "hook" / "coop_objects.cpp");
+    const auto give = objects.find("void GivePvp(Reader& r,");
+    REQUIRE(give != std::string::npos);
+    CHECK(objects.substr(give, 400).find("TheHitGiverAt().Set(") != std::string::npos);
+    const auto alone = objects.find("void RogueOurLink(");
+    REQUIRE(alone != std::string::npos);
+    CHECK(objects.substr(alone, objects.find("\n    }\n", alone) - alone).find("TheHitGiverAt") == std::string::npos);
 }
 
 TEST_CASE("hookshot: chat-box-340 (B #185): the unread notice counts only the lines H shows again") {
@@ -3451,6 +3720,9 @@ TEST_CASE("hookshot: patch-v4 0028 (design-longshot4-install A3 4+5): coop.ini p
     // (a local co-op seat: Join goes to player 1's game on 127.0.0.1 from its coop.ini, whose lines Join no longer unsets)
     CHECK(pause.find("CoopTitleMenu::LocalSeatJoinLine(ReadText(CoopIni()))") != std::string::npos);
     CHECK(pause.find("ThisLocalSeat() ? before") != std::string::npos);
+    // (fix-rejoin-port-0152: the start's game is kept with the port the start used, coop.ini's or LICHII_COOP_PORT's)
+    CHECK(pause.find("StartJoinLine(start.server, start.port, start.password)") != std::string::npos);
+    CHECK(pause.find("    KeepStartStep();\n    StepAfterJoin(") != std::string::npos);
     CHECK(pause.find("v.local_seat = !v.host && ThisLocalSeat();") != std::string::npos);
     const std::string i18n = ReadFile(kRepo / "hookshot" / "src" / "coop_i18n.cpp");
     CHECK(i18n.find("CoopGameSetting::Line(\"game_language\")") != std::string::npos);
@@ -3567,6 +3839,95 @@ TEST_CASE("Twinrova's Mirror Shield query follows one player's whole shield cycl
     CHECK(CoopBossShield::kMaxCandidates >= 1 + CoopNativeGuard::kSlots + CoopNativeGuard::kSeatSlots);
 }
 
+TEST_CASE("fix-twinrova-reenter-charge-0152: a shield cycle cut by a down, a death or a load does not hold the fight") {
+    using CoopBossShield::Candidate;
+    using CoopBossShield::kOurs;
+    namespace st = coop::protocol::status;
+    // The wrap's candidates (coop_hookshot.cpp): our Link, then every player the table gives a state for.
+    const auto ask = [](CoopBossShield::Fight& f, const CoopBossShield::Table& t, std::uint32_t ours = 0) {
+        Candidate c[CoopBossShield::kMaxCandidates]{};
+        std::size_t n = 0;
+        c[n++] = {kOurs, ours};
+        for (std::uint8_t p = 1; p <= 16; ++p) {
+            if (const auto s = t.Get(p)) c[n++] = {p, *s};
+        }
+        return f.Answer(c, n, kOurs, ours);
+    };
+    for (const int how : {0, 1, 2}) {  // downed, dead (Game Over), loading (Try Again, a walk out and in)
+        CAPTURE(how);
+        CoopBossShield::Table t;
+        CoopBossShield::Fight f;
+        const auto cut = [&](bool on) {
+            if (how == 0) t.SetDown(2, on);
+            else t.SetStatus(2, on ? (how == 1 ? st::dead : st::loading) : std::uint8_t{0});
+        };
+        t.Set(2, 1u);
+        CHECK(ask(f, t) == 1u);
+        CHECK(f.Held() == 2);
+        cut(true);
+        CHECK(ask(f, t) == 0u);  // the sisters go on, and their net (blocked while Held) may judge
+        CHECK(f.Held() == 0);
+        t.Set(2, 1u);  // the keep-alive sample repeats the stuck state
+        CHECK(ask(f, t) == 0u);
+        CHECK(ask(f, t, 1) == 1u);  // the player still up has a cycle of their own
+        CHECK(f.Held() == kOurs);
+        CHECK(ask(f, t) == 0u);
+        cut(false);  // back in, the old state still there: not followed
+        t.Set(2, 1u);
+        CHECK(ask(f, t) == 0u);
+        CHECK(f.Held() == 0);
+        t.Set(2, 0u);  // over: their next cycle counts again
+        t.Set(2, 1u);
+        CHECK(ask(f, t) == 1u);
+        CHECK(f.Held() == 2);
+    }
+    // A menu or a cutscene only pauses the cycle; typing does not.
+    CoopBossShield::Table t;
+    CoopBossShield::Fight f;
+    t.Set(3, 2u);
+    t.SetStatus(3, st::paused | st::in_menu);
+    CHECK(ask(f, t) == 0u);
+    t.SetStatus(3, st::typing);
+    CHECK(ask(f, t) == 2u);
+    // Several down at once, one up: the one up is followed.
+    t.Set(4, 1u);
+    t.Set(5, 3u);
+    t.SetDown(3, true);
+    t.SetDown(4, true);
+    CHECK(ask(f, t) == 3u);
+    CHECK(f.Held() == 5);
+    // A player who left: the number is new again.
+    t.Forget(3);
+    CHECK_FALSE(t.Get(3).has_value());
+    t.Set(3, 1u);
+    CHECK(t.Get(3) == 1u);
+    t.SetDown(0, true);   // no such player
+    t.SetStatus(17, st::dead);
+
+    // Our own Link: as read when never down (solo), else the same rule.
+    CoopBossShield::Own own;
+    CHECK(own.Of(0) == 0u);
+    CHECK(own.Of(3) == 3u);
+    own.SetDown(true);
+    CHECK(own.Of(3) == 0u);
+    own.SetDown(false);
+    CHECK(own.Of(3) == 0u);
+    CHECK(own.Of(0) == 0u);
+    CHECK(own.Of(1) == 1u);
+
+    const std::string puppets = ReadFile(kRepo / "lichii" / "hook" / "coop_puppet.cpp");
+    CHECK(puppets.find("CoopBossShield::TheTable().SetStatus(event.player, event.status_flags);") != std::string::npos);
+    CHECK(puppets.find("CoopBossShield::TheTable().SetDown(dbno->player_number,") != std::string::npos);
+    CHECK(puppets.find("CoopBossShield::TheTable().Forget(event.player);") != std::string::npos);
+    const std::string boss = ReadFile(kRepo / "lichii" / "hook" / "coop_boss_game.cpp");
+    CHECK(boss.find("CoopBossShield::TheOwn().SetDown(CoopDbno::OurLinkState() != CoopDbno::State::up || "
+                    "(our_life && *our_life <= 0));") != std::string::npos);
+    CHECK(boss.find("const auto our_life = session != nullptr ? CoopObjects::OurLinkLife() : std::nullopt;") !=
+          std::string::npos);
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("ours ? CoopBossShield::TheOwn().Of(read_state) : read_state") != std::string::npos);
+}
+
 TEST_CASE("hookshot: native-puppets phase 4: the U5/U6 probe lines and the attacker's log-only recoil are gone, the "
           "guard's real lines stay") {
     const std::string game = ReadFile(kRepo / "lichii" / "hook" / "coop_pvp_native_game.cpp");
@@ -3610,10 +3971,10 @@ TEST_CASE("hookshot: design-rogue-core-p2-rows-0145 phase D: KitIn skips MapChan
     // the run's file is written with the arena row's place (kit()); a dev /trial kit keeps the story's
     const auto to_title = rogue.find("void KitToTitle(State& s, std::uint64_t now) {");
     REQUIRE(to_title != std::string::npos);
-    const std::string kt = rogue.substr(to_title, 4000);
+    const std::string kt = rogue.substr(to_title, 5000);
     CHECK(kt.find("const auto place = s.run ? CoopRogue::ArenaPlace(g_run.Now(NowMs()).arena, s.age) : std::nullopt;") !=
           std::string::npos);
-    CHECK(kt.find("CoopRogue::KitSlot(*slot, s.age, CoopRogue::DefaultKit(), &n, place)") != std::string::npos);
+    CHECK(kt.find("CoopRogue::KitSlot(*slot, s.age, CoopRogue::KitOf(hero), &n, place)") != std::string::npos);
     CHECK(kt.find("\"kit: place \"") != std::string::npos);
     CHECK(kt.find("the arena by map change") != std::string::npos);
     // KitIn: loaded in the arena's scene -> straight to ArenaStep, no map change; else today's trip with its line
@@ -3665,8 +4026,17 @@ TEST_CASE("hookshot: rca-trial-start-warp-0144: the trial's steps wait for our L
     // The teleport glue: no hold only for the arrival watch's retry any more; Local::link from the reading.
     const std::string glue = ReadFile(kRepo / "lichii" / "hook" / "coop_teleport_game.cpp");
     CHECK(glue.find("map_retry &&") == std::string::npos);
-    CHECK(glue.find("g.map_ask.Tick(local, main_base != 0, now)") != std::string::npos);
+    CHECK(glue.find("g.map_ask.Tick(local, main_base != 0, game_now)") != std::string::npos);
     CHECK(glue.find("local.link = reading->link_actor;") != std::string::npos);
+    // fix-trial-first-shrine-elsewhere-0152: a Link of the scene before is no Link of the arena's walk, in a session and
+    // solo; the walk's own Link, never the last one's address.
+    CHECK(glue.find("local.not_here = !g.link_home.Here(local.scene.value_or(\"\"), link, id);") != std::string::npos);
+    CHECK(glue.find("g.link_home.Look(now);") != std::string::npos);
+    const std::string walk = ReadFile(kRepo / "lichii" / "hook" / "coop_objects.cpp");
+    CHECK(walk.find("LinkHomeNameless(system);") != std::string::npos);  // fix-teleport-always-busy-0152
+    CHECK(walk.find("RogueLink(r, scene, rogue_link_, rogue_link_here_, walk);") != std::string::npos);
+    CHECK(walk.find("RogueLink(r, *scene, link, here, walk);") != std::string::npos);
+    CHECK(walk.find("if (link == 0 || !here) {") != std::string::npos);
     CHECK(glue.find("if (CoopSave::OnTitle()) DropMapChange(") != std::string::npos);
     // Heroes vs Villains: the session over, another setup, arrived or given up: its ask ends too.
     const std::string place = ReadFile(kRepo / "lichii" / "hook" / "coop_hv_place_game.cpp");
@@ -3677,4 +4047,96 @@ TEST_CASE("hookshot: rca-trial-start-warp-0144: the trial's steps wait for our L
     CHECK(hook.find("view.link = reading->link_actor;") != std::string::npos);
     CHECK(hook.find("v.link = frame_.link;") != std::string::npos);
     CHECK(hook.find("out.link = solo.link;") != std::string::npos);
+}
+
+TEST_CASE("hookshot: patches-v4 0102 (larvae-targets): wrap 21, an AI's choice of its target, before the pad's sites") {
+    const std::string header = ReadFile(kRepo / "hookshot" / "src" / "hos_coop_target_set.h");
+    CHECK(header.find("#define HOS_COOP_WRAP_TARGET_SET 21u") != std::string::npos);
+    const std::string v4 = ReadFile(kRepo / "hookshot" / "patches-v4" / "0102-coop-v4-target-set-wrap.patch");
+    CHECK(NewFile(v4, "host/hos_coop_target_set.h") == header);
+    for (const char* row : {"name = \"coop.wrap.targetSet\"", "wrapper = \"hos_coop_wrap_21\"", "f_808aeb10",
+                            "+coop.wrap.targetSet\tcore", "+COOP_WRAPPER(21)", "(1ull << 21)",
+                            "signature_offset = 0x24\n+signature = \"aa0203f5 39400042 aa0103f4\""})
+        CHECK(v4.find(row) != std::string::npos);
+    // 21 is the pad's stick site too (phase 2): the module answers the wrap first, and leaves phase 2 to the pad.
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t ours = module.find("if (id == HOS_COOP_WRAP_TARGET_SET && phase != CoopPlayerInput::kPadPhase) {");
+    const std::size_t pads = module.find("if (CoopPlayerInput::IsPadSite(id)) {");
+    CHECK(ours != std::string::npos);
+    CHECK(pads != std::string::npos);
+    CHECK(ours < pads);
+}
+
+// A261: the step ran inside the _Pvp shield caller, which does nothing until a first _Pvp body was seen. In a game
+// where PvP was never on, an Iron Knuckle kept striking a dead player's body.
+TEST_CASE("hookshot: who bosses and enemies go at, and hits on horses, do not wait for PvP (A261)") {
+    const std::string src = ReadFile(kRepo / "lichii" / "hook" / "coop_objects.cpp");
+    const auto shield = src.find("class PvpShieldCaller {");
+    const auto shield_end = src.find("PvpShieldCaller& ThePvpShield()");
+    REQUIRE(shield != std::string::npos);
+    REQUIRE(shield_end != std::string::npos);
+    const std::string caller = src.substr(shield, shield_end - shield);
+    CHECK(caller.find("CoopBoss::AimFrame(") == std::string::npos);
+    CHECK(caller.find("CoopBoss::AimCallDone(") == std::string::npos);
+    CHECK(caller.find("CoopHorseHitGame::SetCopyLives(") == std::string::npos);
+    // Each a caller of its own, among those every session adds (as the mover); the aim's result is handed back.
+    const auto session = src.find("CoopSvc::AddCaller(kMoverCallerOrder,");
+    const auto aim = src.find("CoopSvc::AddCaller(CoopCallerOrders::kBossAim,");
+    const auto last = src.find("CoopSvc::AddCaller(kGrassCallerOrder,");
+    const auto horses = src.find("CoopSvc::AddCaller(CoopCallerOrders::kHorseLives,");
+    REQUIRE(session != std::string::npos);
+    CHECK(horses != std::string::npos);
+    CHECK(session < horses);
+    CHECK(horses < last);
+    REQUIRE(aim != std::string::npos);
+    CHECK(session < aim);
+    CHECK(aim < last);
+    CHECK(src.find("CoopBoss::AimCallDone(result);", aim) < last);
+    CHECK(src.find("return CoopBoss::AimFrame(guest, TheBossMain().load());", aim) < last);
+}
+
+TEST_CASE("hookshot: patch 0102 / patches-v4 0093 (boss copy CCT, design-boss-rally-0151 P-B): wrap 63, the module refuses a copy's own ask") {
+    const std::string header = ReadFile(kRepo / "hookshot" / "src" / "hos_coop_cct_move.h");
+    CHECK(header.find("#define HOS_COOP_WRAP_CCT_MOVE 63u") != std::string::npos);
+    const std::string v4 = ReadFile(kRepo / "hookshot" / "patches-v4" / "0093-coop-v4-cct-move-wrap.patch");
+    const std::string v3 = ReadFile(kRepo / "hookshot" / "patches" / "0102-coop-cct-move-wrap.patch");
+    CHECK(NewFile(v4, "host/hos_coop_cct_move.h") == header);
+    CHECK(NewFile(v3, "host/hos_coop_cct_move.h") == header);
+    for (const char* row : {"name = \"coop.wrap.cctMove\"", "wrapper = \"hos_coop_wrap_63\"", "f_8291ff10",
+                            "+coop.wrap.cctMove\tcore", "+COOP_WRAPPER(63)", "(1ull << 63)"})
+        CHECK(v4.find(row) != std::string::npos);
+    // (main+0x28fff10 = f_8291ff10; three words at 0x48, no relative words; v3's row checks the entry words)
+    CHECK(v4.find("signature_offset = 0x48\n+signature = \"f9401009 f9402515 927ef529\"") != std::string::npos);
+    CHECK(v3.find("+    (63, 0x28fff10, (0xf9400408, 0xf9400508, 0xf940f908, 0xf9413908)),") != std::string::npos);
+    // The module answers through its one hos_coop_wrap: the node's done state written, then 1; only when the exe
+    // carries bit 63 and LICHII_COOP_CCT_GATE is not 0 does the gate refuse anything.
+    const std::string module = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    CHECK(module.find("if (id == HOS_COOP_WRAP_CCT_MOVE && phase == 0) {") != std::string::npos);
+    CHECK(module.find("if (!t.Refuse(actor, asked, t_own_call)) {") != std::string::npos);
+    CHECK(module.find("w = CoopMoveState::DoneWord(w);") != std::string::npos);
+    CHECK(module.find("const bool cct = WrapIn(HOS_COOP_WRAP_CCT_MOVE) && Env(\"LICHII_COOP_CCT_GATE\") != \"0\";") !=
+          std::string::npos);
+}
+
+TEST_CASE("hookshot: the party list and enemy hearts wait where the chat does, and are asked again every step (PR 527)") {
+    const std::string hook = ReadFile(kRepo / "hookshot" / "src" / "coop_hookshot.cpp");
+    const std::size_t step = hook.find("void PartyStep(NativeGame& game, void* ctx, std::uint64_t now) {");
+    REQUIRE(step != std::string::npos);
+    const std::size_t end = hook.find("\n}", step);
+    // Only this step's own copies are emptied: g_party and g_enemy_hearts keep theirs, so the next step after shows them.
+    const std::size_t hide = hook.find(
+        "if ((!blocks.empty() || foe) && TalkBlocked(game)) blocks.clear(), own.clear(), foe.reset();", step);
+    REQUIRE(hide != std::string::npos);
+    const std::size_t draw = hook.find("hud.Step(party, blocks, bottom, &log, now, own, foe ? &*foe : nullptr);", hide);
+    REQUIRE(draw != std::string::npos);
+    CHECK(draw < end);
+    // Nothing returns between the two: the HUD's step runs hidden too, so what it showed goes.
+    CHECK(hook.substr(hide, draw - hide).find("return") == std::string::npos);
+    // The one rule: a load or the title, our own event, a menu, the game's talk window, Game Over. None of it is latched.
+    const std::size_t rule = hook.find("bool TalkBlocked(CoopNativeUi::Game& game) {");
+    REQUIRE(rule != std::string::npos);
+    const std::string body = hook.substr(rule, hook.find("\n}", rule) - rule);
+    for (const char* part : {"PlayUiDown()", "view.event", "GameMenuCovers()", "kGameTalkVtable", "kGameOverVtable"})
+        CHECK(body.find(part) != std::string::npos);
+    CHECK(body.find("static") == std::string::npos);
 }

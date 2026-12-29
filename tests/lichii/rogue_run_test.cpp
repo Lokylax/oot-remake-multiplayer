@@ -10,8 +10,10 @@
 
 #include "coop_game_clock.h"     // fix-trial-clock-in-hold-0145: the run's clock is the game's (hookshot/src)
 #include "coop_rogue_director.h"  // (WaveAt)
+#include "coop_rogue_level.h"     // (NeedFor: design-trial-midrun-players-0152 P1)
 #include "coop_rogue_records.h"
 #include "coop_rogue_run.h"
+#include "coop_rogue_waves.h"     // (Budget)
 
 namespace {
 
@@ -177,6 +179,9 @@ TEST_CASE("rogue run: waves, Again and Start values") {
     CHECK(n.wave == 0);
     CHECK(n.elapsed_ms == 0);
     CHECK(n.flags == kFlagSoloPause);
+    Run w = At(S::result);   // (This week's Trial: Again after a Monday takes the new week's arena)
+    REQUIRE(w.Again(T0 + 50000, 9, 5, std::uint8_t{1}));
+    CHECK(w.Now(T0 + 50000).arena == 1);
 }
 
 TEST_CASE("rogue run: StartProblem table (design 4.4, in its order)") {
@@ -309,7 +314,7 @@ TEST_CASE("rogue run: trial_me round trip and bad bytes") {
     const MeInfo m{Phase::in_arena, 513, 3, 2, 0};
     const Bytes b = PackMe(m);
     REQUIRE(b.size() == kMeWireSize);
-    CHECK(b == Bytes{1, 2, 0x01, 0x02, 3, 2, 0, 0});
+    CHECK(b == Bytes{2, 2, 0x01, 0x02, 3, 2, 0, 0, 0});
     CHECK(UnpackMe(b) == m);
     CHECK_FALSE(UnpackMe(Bytes{}));
     CHECK_FALSE(UnpackMe(Bytes(b.begin(), b.end() - 1)));
@@ -321,12 +326,55 @@ TEST_CASE("rogue run: trial_me round trip and bad bytes") {
     CHECK_FALSE(UnpackMe(bad));
 }
 
+TEST_CASE("rogue run: trial_me version 2 has the kit, versions 1 and 3 are read (design-trial-six-merge-0153)") {
+    MeInfo m{Phase::in_arena, 513, 3, 2, 9};
+    m.kit = 4;
+    const Bytes b = PackMe(m);
+    CHECK(b == Bytes{2, 2, 0x01, 0x02, 3, 2, 9, 0, 4});
+    REQUIRE(UnpackMe(b));
+    CHECK(UnpackMe(b)->kit == 4);
+    CHECK(UnpackMe(b)->version == 2);
+    // 0.15.1's value: its 8 bytes, the Starter kit, version 1
+    const Bytes old{1, 2, 0x01, 0x02, 3, 2, 9, 0};
+    REQUIRE(UnpackMe(old));
+    CHECK(UnpackMe(old)->version == 1);
+    CHECK(UnpackMe(old)->kit == 0);
+    CHECK(UnpackMe(old)->out_run == 9);
+    CHECK_FALSE(UnpackMe(Bytes{1, 2, 0x01, 0x02, 3, 2, 9, 0, 4}));   // (version 1 is 8 bytes)
+    CHECK_FALSE(UnpackMe(Bytes{2, 2, 0x01, 0x02, 3, 2, 9, 0}));      // (version 2 is 9 at least)
+    CHECK(UnpackMe(Bytes{3, 2, 0x01, 0x02, 3, 2, 9, 0, 5, 77})->kit == 5);
+    // 0.15.1's own rule (its UnpackMe) takes ours: any version but its own by the first 8 bytes.
+    CHECK((b.size() >= 8 && b[0] != 0 && (b[0] != 1 || b.size() == 8) && b[1] < 4));
+    // trial_run is as it was
+    RunInfo r;
+    r.state = RunState::gather;
+    CHECK(PackRun(r).size() == 39);
+    CHECK(PackRun(r)[0] == 1);
+}
+
+TEST_CASE("rogue run: an older game keeps Start grey, and the props out of a run it is in") {
+    MeInfo old;
+    old.version = 1;
+    CHECK_FALSE(MayStart(std::nullopt));
+    CHECK_FALSE(MayStart(old));
+    CHECK(MayStart(MeInfo{}));
+    for (const Phase p : {Phase::idle, Phase::travelling, Phase::in_arena, Phase::result_seen}) {
+        old.phase = p;
+        // (travelling too: it says so while it waits in the arena for the next wave)
+        CHECK(KnowsProps(old) == (p == Phase::idle || p == Phase::result_seen));
+        MeInfo now;
+        now.phase = p;
+        CHECK(KnowsProps(now));
+        CHECK(OnTheRun(now) == (p == Phase::travelling || p == Phase::in_arena));
+    }
+}
+
 TEST_CASE("rogue run: a cancelled guest's trial_me says out of the host's run in the old spare bytes") {
     // build-trial-edge-gate-0144: no new phase (an older game's UnpackMe refuses one: 'needs an update' at Start).
     const MeInfo out{Phase::idle, 0, 0, 0, OutTag(7)};
     const Bytes b = PackMe(out);
     REQUIRE(b.size() == kMeWireSize);
-    CHECK(b == Bytes{1, 0, 0, 0, 0, 0, 8, 0});
+    CHECK(b == Bytes{2, 0, 0, 0, 0, 0, 8, 0, 0});
     CHECK(UnpackMe(b) == out);
     CHECK(UnpackMe(Bytes{1, 0, 0, 0, 0, 0, 0, 0})->out_run == 0);   // an older game: spare 0, never out
     CHECK(OutOf(out, 7));
@@ -368,6 +416,63 @@ TEST_CASE("rogue run: a mirror runs the clock on from a stale value") {
     gc.Mirror(RunInfo{}, 300);                              // the host's value cleared
     CHECK(gc.Idle());
     CHECK(gc.Owner());
+}
+
+// trial-hud-look: a guest reads the host's stored value every frame, and in a countdown the host sends nothing new
+// (SendDue: on a change only). Read again, the value restarted the 5 s, so a guest saw "get ready!" until wave 1.
+TEST_CASE("rogue run: a mirror that reads the same value each frame still counts down") {
+    Run host = At(S::countdown);
+    const RunInfo sent = *UnpackRun(PackRun(host.Now(T0 + 100)));
+    REQUIRE(sent.state_left_ms == kCountdownMs - 100);
+    Run guest;
+    for (std::uint32_t ms = 0; ms <= 4000; ms += 50) {
+        guest.Mirror(sent, 1000 + ms);
+        CHECK(guest.Now(1000 + ms).state_left_ms == kCountdownMs - 100 - ms);
+    }
+    // A value the host sent since counts from when it came.
+    const RunInfo later = *UnpackRun(PackRun(host.Now(T0 + 4500)));
+    guest.Mirror(later, 5100);
+    guest.Mirror(later, 5200);
+    CHECK(guest.Now(5200).state_left_ms == kCountdownMs - 4600);
+    // The next run's countdown, the same ms: its own start.
+    RunInfo next = sent;
+    next.run_id += 1;
+    guest.Mirror(next, 9000);
+    CHECK(guest.Now(9000).state_left_ms == sent.state_left_ms);
+    // Taken over after many reads: the time left is what was left, not the whole value again.
+    guest.Mirror(next, 12000);
+    REQUIRE(guest.TakeOver(12000));
+    CHECK(guest.Now(12000).state_left_ms == sent.state_left_ms - 3000);
+}
+
+// trial-hud-look: the same in waves, where the host sends about once a second: the clock stood still between two values.
+TEST_CASE("rogue run: a mirror that reads the same value each frame runs its clock on in waves") {
+    Run host = At(S::waves);
+    const std::uint64_t w = T0 + kCountdownMs;
+    const RunInfo sent = *UnpackRun(PackRun(host.Now(w + 10000)));
+    REQUIRE(sent.elapsed_ms == 10000);
+    Run guest;
+    for (std::uint32_t ms = 0; ms <= 1000; ms += 50) {
+        guest.Mirror(sent, 5000 + ms);
+        CHECK(guest.Now(5000 + ms).elapsed_ms == 10000 + ms);
+    }
+    // The next value came 80 ms late: the clock does not step back (it would show a second twice).
+    const RunInfo late = *UnpackRun(PackRun(host.Now(w + 11000)));
+    guest.Mirror(late, 6080);
+    CHECK(guest.Now(6080).elapsed_ms == 11080);
+    guest.Mirror(late, 6180);
+    CHECK(guest.Now(6180).elapsed_ms == 11180);
+    // The host stalls (a long load holds the run for everyone): the clock waits, never far ahead of the last value.
+    guest.Mirror(late, 60000);
+    CHECK(guest.Now(60000).elapsed_ms == 11080 + kMirrorAheadMs);
+    // The host goes on: its value counts, also when it is behind ours by more than a late value is.
+    const RunInfo on = *UnpackRun(PackRun(host.Now(w + 11500)));
+    guest.Mirror(on, 60100);
+    CHECK(guest.Now(60100).elapsed_ms == 11500);
+    // The host is lost for good: the result's time is at most that much past the last value.
+    guest.Mirror(on, 90000);
+    REQUIRE(guest.Orphan(90000, 90000));
+    CHECK(guest.Now(95000).elapsed_ms == 11500 + kMirrorAheadMs);
 }
 
 TEST_CASE("rogue run: trial_run's send rule") {
@@ -601,6 +706,58 @@ TEST_CASE("rca-guest-home-10s-0144: a guest on its way home has no host to lose,
     CHECK_FALSE(g.HostLost(1000 + 3 * CoopRogue::kNoHostMs));
 }
 
+TEST_CASE("design-trial-midrun-players-0152 P3: a mirror whose owner is gone shows its result, then goes home") {
+    using RS = CoopRogue::RunState;
+    CoopRogue::RunInfo host;
+    host.run_id = 5;
+    host.wave = 6;
+    host.elapsed_ms = 100000;
+    for (const auto st : {RS::countdown, RS::waves, RS::over, RS::result}) {
+        host.state = st;
+        CoopRogue::Run g;
+        g.Mirror(host, 1000, 501000);   // (the run's clock and the wall apart)
+        CHECK_FALSE(g.Orphaned());
+        REQUIRE(g.Orphan(2000, 511000));
+        CHECK(g.Orphaned());
+        CHECK(g.State() == RS::result);
+        CHECK(g.Now(9000).run_id == 5);
+        CHECK(g.Now(9000).wave == 6);
+        CHECK(g.Now(9000).elapsed_ms == (st == RS::waves ? 101000u : 100000u));   // (the clock stops)
+        // nothing of the session moves it, nothing goes out
+        CHECK_FALSE(g.Orphan(3000, 512000));
+        CHECK_FALSE(g.HostLost(900000));
+        CHECK_FALSE(g.HostCancelled(true));
+        CHECK_FALSE(g.TakeOver(3000));
+        CHECK_FALSE(g.SendDue(900000));
+        CHECK_FALSE(g.OrphanDone(511000 + CoopRogue::kOrphanResultMs - 1));
+        CHECK(g.OrphanDone(511000 + CoopRogue::kOrphanResultMs));
+        g.Drop(20000);
+        CHECK(g.State() == RS::leaving);
+        CHECK_FALSE(g.Orphaned());
+        CHECK_FALSE(g.OrphanDone(900000));
+        CHECK_FALSE(g.SendDue(900000));
+        CHECK(g.Home());
+        CHECK(g.Idle());
+    }
+    // nothing to show yet, or home already: Drop's way
+    for (const auto st : {RS::gather, RS::leaving}) {
+        host.state = st;
+        CoopRogue::Run g;
+        g.Mirror(host, 1000);
+        CHECK_FALSE(g.Orphan(2000, 2000));
+        CHECK(g.State() == st);
+    }
+    // a new host's game that carries the run on is no orphan
+    host.state = RS::waves;
+    CoopRogue::Run g;
+    g.Mirror(host, 1000);
+    REQUIRE(g.TakeOver(2000));
+    CHECK_FALSE(g.Orphan(3000, 3000));
+    CHECK(g.State() == RS::waves);
+    CoopRogue::Run idle;
+    CHECK_FALSE(idle.Orphan(1, 1));
+}
+
 // design-trial-guest-page-0145 P2: one gate for End run (owner) and Leave run (guest), every (owner, state, step).
 TEST_CASE("rogue run: LeaveGate for End run and Leave run, every owner, state and trip step") {
     using RS = CoopRogue::RunState;
@@ -683,6 +840,69 @@ TEST_CASE("rogue run: Rejoin run is open while the run we left takes players") {
     CHECK_FALSE(CoopRogue::RejoinOpen(std::nullopt, 9));
 }
 
+TEST_CASE("design-trial-midrun-players-0152 P2: LateJoin and ArriveAt tables") {
+    for (const S s : {S::idle, S::gather, S::countdown, S::waves, S::over, S::result, S::leaving}) {
+        const bool late = s == S::countdown || s == S::waves || s == S::over || s == S::result;
+        CHECK(LateJoin(true, s, false) == late);
+        CHECK_FALSE(LateJoin(true, s, true));    // (there for its gather, or Join / Rejoin run)
+        CHECK_FALSE(LateJoin(false, s, false));  // (in a run already)
+        CHECK(ArriveAt(4, 4, s) == (s == S::gather || s == S::countdown));
+        CHECK(ArriveAt(4, 5, s) == (s == S::gather || s == S::countdown || s == S::waves));
+    }
+    CHECK_FALSE(ArriveAt(4, 3, S::waves));
+}
+
+TEST_CASE("design-trial-midrun-players-0152 P2: LateLineDue: once, then at each of the next two waves") {
+    RunInfo h;
+    h.state = S::waves;
+    h.wave = 7;
+    CHECK(LateLineDue(0, 0, h));
+    CHECK_FALSE(LateLineDue(1, 7, h));
+    h.wave = 8;
+    CHECK(LateLineDue(1, 7, h));
+    h.wave = 9;
+    CHECK(LateLineDue(2, 8, h));
+    h.wave = 10;
+    CHECK_FALSE(LateLineDue(3, 9, h));
+    h.wave = 0;
+    h.state = S::countdown;
+    CHECK(LateLineDue(0, 0, h));
+    CHECK_FALSE(LateLineDue(1, 0, h));
+    for (const S s : {S::over, S::result, S::leaving}) {   // (nothing to join)
+        h.state = s;
+        CHECK_FALSE(LateLineDue(0, 0, h));
+    }
+}
+
+TEST_CASE("design-trial-midrun-players-0152 P2: NewsOf: joined, left and back, each once") {
+    const MeInfo idle{}, travelling{Phase::travelling}, in{Phase::in_arena};
+    MeInfo out;
+    out.out_run = OutTag(9);
+    CHECK(JoinedRun(false, in));
+    CHECK_FALSE(JoinedRun(true, in));
+    CHECK_FALSE(JoinedRun(false, travelling));
+    PlayerSeen late;   // comes mid-run: out, Join run, travelling, in at a wave's start, leaves, rejoins
+    CHECK(NewsOf(late, idle, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, out, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, travelling, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, in, 9, S::waves, false) == RunNews::joined);
+    CHECK(NewsOf(late, in, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, out, 9, S::waves, false) == RunNews::left);
+    CHECK(NewsOf(late, out, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, travelling, 9, S::waves, false) == RunNews::none);
+    CHECK(NewsOf(late, in, 9, S::waves, false) == RunNews::back);
+    PlayerSeen start;   // there from the gather: nothing to say of his coming
+    CHECK(NewsOf(start, travelling, 9, S::gather, true) == RunNews::none);
+    CHECK(NewsOf(start, in, 9, S::gather, false) == RunNews::none);
+    CHECK(NewsOf(start, in, 9, S::waves, false) == RunNews::none);
+    PlayerSeen cancelled;   // his trip was cancelled in the gather: said as before
+    CHECK(NewsOf(cancelled, travelling, 9, S::gather, false) == RunNews::none);
+    CHECK(NewsOf(cancelled, out, 9, S::waves, false) == RunNews::left);
+    PlayerSeen before;   // in the arena before we came ourselves
+    CHECK(NewsOf(before, in, 9, S::waves, true) == RunNews::none);
+    CHECK(NewsOf(before, out, 9, S::waves, false) == RunNews::left);
+}
+
 TEST_CASE("fix-trial-host-cancel-wait-0145: a guest whose host cleared its value is out at once, never on its way home") {
     for (const auto st : {CoopRogue::RunState::gather, CoopRogue::RunState::countdown, CoopRogue::RunState::waves,
                           CoopRogue::RunState::result, CoopRogue::RunState::over}) {
@@ -730,31 +950,73 @@ TEST_CASE("rogue run P1: AddXp fills the party level (design-rogue-levelup 4.0),
     Run r = At(S::waves);
     const RunInfo w = r.Now(T0 + kCountdownMs);
     CHECK(w.party_level == 1);
-    CHECK(w.xp_need == 12);  // NeedFor(1, 1) (6 x 2, review-0144-kw), set when the countdown began
+    CHECK(w.xp_need == 12);  // NeedFor(1, 1) (6 x 2), set when the countdown began
     r.Sent(T0 + kCountdownMs);
-    CHECK(r.AddXp(5, 1) == 0);
+    CHECK(r.AddXp(5) == 0);
     CHECK(r.Now(T0 + kCountdownMs).xp == 5);
-    CHECK(r.AddXp(0, 1) == 0);
-    CHECK(r.AddXp(7 + 22 + 6, 1) == 2);     // 12 to leave L1, 22 to leave L2: level 3 with 6 over
+    CHECK(r.AddXp(0) == 0);
+    CHECK(r.AddXp(7 + 22 + 6) == 2);     // 12 to leave L1, 22 to leave L2: level 3 with 6 over
     const RunInfo n = r.Now(T0 + kCountdownMs);
     CHECK(n.party_level == 3);
     CHECK(n.xp == 6);
-    CHECK(n.xp_need == 36);
-    CHECK(r.AddXp(36, 2) == 1);           // a second player now: level 4 begins with 2
+    CHECK(n.xp_need == 43);                // 18 x 24 / 10 (build-trial-xp-strength-0152: the need ramps with the level)
+    CHECK(r.SetParty(2));                 // a second player in the arena at a wave start
+    CHECK(r.Now(T0 + kCountdownMs).xp_need == 43);   // (level 3 keeps the need it began with)
+    CHECK(r.AddXp(43) == 1);              // level 4 begins with 2
     const RunInfo f = r.Now(T0 + kCountdownMs);
     CHECK(f.party_level == 4);
     CHECK(f.xp == 6);
     CHECK(f.party_size == 2);             // (the players when level 4 began)
-    CHECK(f.xp_need == 80);               // NeedFor(4, 2) = 25 x 16 / 10 x 2
+    CHECK(f.xp_need == 104);              // NeedFor(4, 2) = 25 x 16 / 10 x 26 / 10
     CHECK(r.SendDue(T0 + kCountdownMs + kSendGapMs));   // (a level change goes out at once)
     Run g = At(S::gather);
-    CHECK(g.AddXp(1000, 1) == 0);
+    CHECK(g.AddXp(1000) == 0);
+    CHECK_FALSE(g.SetParty(2));          // (waves only)
     Run o = At(S::over);
-    CHECK(o.AddXp(1000, 1) == 0);
+    CHECK(o.AddXp(1000) == 0);
     Run m;
     RunInfo in = w;
     m.Mirror(in, T0);
-    CHECK(m.AddXp(1000, 1) == 0);         // (a guest's game never adds)
+    CHECK(m.AddXp(1000) == 0);            // (a guest's game never adds)
+    CHECK_FALSE(m.SetParty(2));
+}
+
+TEST_CASE("design-trial-midrun-players-0152 P1: the arena's head count moves at wave starts, the next level takes it") {
+    // Two in the arena at the countdown; one leaves mid-wave: the next wave start counts 1.
+    Run r;
+    CHECK(r.Start(T0, 7, 99, 0, 0));
+    CHECK(r.Tick(T0, Party{2, 2}));
+    CHECK(r.Tick(T0 + kCountdownMs, Party{2, 2}));
+    const RunInfo w1 = r.Now(T0 + kCountdownMs);
+    CHECK(w1.party_size == 2);
+    CHECK(w1.xp_need == CoopRogueLevel::NeedFor(1, 2));
+    CHECK(r.SetWave(2));
+    CHECK(r.SetParty(1));
+    CHECK_FALSE(r.SetParty(1));          // (no change)
+    CHECK(r.Now(T0 + kCountdownMs).party_size == 1);
+    CHECK(r.SetParty(0) == false);       // (clamped to 1: nobody counted is still a party of 1)
+    // Level 1 began with 2: its need stays the 2-player one; level 2 takes the 1 now in the arena.
+    CHECK(r.AddXp(CoopRogueLevel::NeedFor(1, 2) - 1) == 0);
+    CHECK(r.Now(T0 + kCountdownMs).xp_need == CoopRogueLevel::NeedFor(1, 2));
+    CHECK(r.AddXp(1) == 1);
+    CHECK(r.Now(T0 + kCountdownMs).xp_need == CoopRogueLevel::NeedFor(2, 1));
+    // The director's budget of wave 2 is planned with the run's party_size (PublishRun's players): 1 now.
+    CHECK(CoopRogueWaves::Budget(2, 1) < CoopRogueWaves::Budget(2, 2));
+}
+
+TEST_CASE("design-trial-midrun-players-0152 P1: a host change keeps the level under way's need") {
+    Run r;
+    CHECK(r.Start(T0, 7, 99, 0, 0));
+    CHECK(r.Tick(T0, Party{3, 3}));
+    CHECK(r.Tick(T0 + kCountdownMs, Party{3, 3}));
+    CHECK(r.SetWave(2));
+    CHECK(r.SetParty(2));                // (one left at wave 2's start; level 1 still needs the 3-player amount)
+    Run m;
+    m.Mirror(r.Now(T0 + kCountdownMs), T0 + kCountdownMs);
+    CHECK(m.TakeOver(T0 + kCountdownMs));
+    CHECK(m.AddXp(CoopRogueLevel::NeedFor(1, 3) - 1) == 0);   // (found again from xp_need: 3, not party_size 2)
+    CHECK(m.AddXp(1) == 1);
+    CHECK(m.Now(T0 + kCountdownMs).xp_need == CoopRogueLevel::NeedFor(2, 2));
 }
 
 TEST_CASE("rca-trial-guest-again-0144 T3: the run's safe window: result, the way home, our own trips to the title") {
@@ -951,6 +1213,6 @@ TEST_CASE("fix-trial-clock-in-hold-0145: the 10 s rule watches the link on the w
     CHECK(g.HostLost(1000 + kNoHostMs));   // (the guest's game held: its run clock stood, the wall did not)
     g.Mirror(host, 450, 20000);   // heard again
     CHECK_FALSE(g.HostLost(20000 + kNoHostMs - 1));
-    CHECK(g.Now(450).elapsed_ms == 0);
-    CHECK(g.Now(450 + 2000).elapsed_ms == 2000);   // (runs on by the run clock)
+    CHECK(g.Now(450).elapsed_ms == 50);   // (the same value read again: counted from when it first came)
+    CHECK(g.Now(450 + 2000).elapsed_ms == 2050);   // (runs on by the run clock)
 }

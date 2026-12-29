@@ -5,12 +5,16 @@
 
 #include "coop_steam_link.h"   // (IsSteamCode: a Steam code is never a name to look up)
 #include "hos_coop_host.h"
+#include "coop/net/client.hpp"
+#include "coop/net/link_end.hpp"
+#include "coop/protocol/ini_text.hpp"
 #include "coop/protocol/join_password.hpp"
 #include "options.hpp"   // (coop::server::host_password_problem)
 #include "session.hpp"   // (coop::server::is_same_network: the server's own rule for a line without the password)
 
 #include <algorithm>
 #include <cctype>
+#include <tuple>
 #include <utility>
 
 namespace CoopTitleMenu {
@@ -81,6 +85,10 @@ namespace {
 
 // The file's lines without their ends, and whether it uses CRLF.
 std::vector<std::string> Lines(std::string_view text, bool& crlf) {
+    // (a hand-saved file: a UTF-8 mark dropped, UTF-16 read as UTF-8, so line 1's key is found and written once, and
+    // the text written back is UTF-8 without a mark; fix-coop-ini-bom-0152)
+    const std::string decoded = coop::protocol::ini_text(text);
+    text = decoded;
     crlf = text.find("\r\n") != std::string_view::npos;
     std::vector<std::string> out;
     std::size_t at = 0;
@@ -274,7 +282,10 @@ bool Spaced(std::string_view key) {
 }  // namespace
 
 bool PlayerKey(std::string_view key) {
-    return key == "LICHII_COOP_PAD" || key == "LICHII_COOP_KEYBOARD" || key == "color" || key.rfind("look_", 0) == 0;
+    // (LICHII_COOP_AIM_STICK goes with the controller: one game's one-stick pad never changes the other games' sticks)
+    return key == "LICHII_COOP_PAD" || key == "LICHII_COOP_KEYBOARD" || key == "LICHII_COOP_AIM_STICK" || key == "LICHII_COOP_DPAD" ||
+           key == "color" ||
+           key.rfind("look_", 0) == 0;
 }
 
 namespace {
@@ -286,7 +297,7 @@ struct ViewDefault {
 constexpr ViewDefault kViewKeys[] = {
     {"LICHII_COOP_HUD", "1"},          {"LICHII_COOP_CHAT_KEY", "T"}, {"LICHII_COOP_SHOW_PLAYERS", "0"},
     {"LICHII_COOP_MAP", "1"},          {"LICHII_COOP_MAP_NAMES", "1"},    {"LICHII_COOP_OTHERS_MODELS", "1"},
-    {"LICHII_COOP_NAME_TAGS", "1"},
+    {"LICHII_COOP_NAME_TAGS", "1"},    {"LICHII_COOP_CHAT_BACKGROUND", "0"},
 };
 
 // The value `text` gives a view key: its line's, else the default.
@@ -422,6 +433,14 @@ std::string LocalFitWord(const std::optional<std::string>& v) {
 
 }  // namespace
 
+Options WithAccessNow(Options page, std::string_view options_ini) {
+    // (the keys in any case, "Server_Allow" too, as the start scripts read them; the values are numbers)
+    const std::string text = LowerWord(std::string(options_ini));
+    page.server_allow = Trim(IniGet(text, "server_allow").value_or(""));
+    page.server_bind = Trim(IniGet(text, "server_bind").value_or(""));
+    return page;
+}
+
 Options Options::Read(std::string_view coop_ini, std::string_view options_ini, bool longshot4) {
     Options o;
     if (const auto v = IniGet(coop_ini, "name"); v && NameOk(*v)) {
@@ -454,6 +473,7 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
     // Row 309: PvP is on by default (no pvp line: on, as the kit's Read-KitServerAccess); a line says on or off.
     const auto pvp_line = IniGet(options_ini, "pvp");
     o.pvp = !pvp_line || On(pvp_line);
+    o.enhance = !Off(IniGet(options_ini, "enhance"));
     o.party_wait = !Off(IniGet(options_ini, "party_wait"));   // (on unless turned off: owner 2026-11-29)
     o.approve_joins = On(IniGet(options_ini, "approve_joins"));
     o.public_approve_joins = !Off(IniGet(options_ini, "public_approve_joins"));
@@ -463,10 +483,16 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
     o.local_split = !longshot4 && LowerWord(IniGet(options_ini, "local_split").value_or(std::string())) == "on";
     o.gold_own = IniGet(options_ini, "gold_skulltulas").value_or("") == "own";
     o.race = On(IniGet(options_ini, "race"));
+    o.trial_feats_all = LowerWord(IniGet(options_ini, "trial_feat_rewards").value_or(std::string())) == "all";
     o.floor_switches = IniGet(options_ini, "floor_switches").value_or("") != "off";
+    o.group_save_offer = !Off(IniGet(options_ini, "group_save_offer"));   // (on unless turned off: phase 4)
     o.pickups_shared = IniGet(options_ini, "pickups").value_or("") == "shared";
     o.pause_world = !Off(IniGet(options_ini, "pause_world"));   // (on unless turned off: owner 2026-11-29)
     o.trial_arena = IniGet(options_ini, "trial_arena").value_or("");   // (design-rogue-core 3; "": BarinadeStage)
+    o.trial_kit = IniGet(options_ini, "trial_kit").value_or("");       // (design-trial-hero-kits-0153; "": Starter kit)
+    if (const auto shrines = IniGet(options_ini, "trial_shrines"); shrines && !shrines->empty()) {
+        o.trial_shrines = On(shrines);
+    }
     {   // Heroes vs Villains: the same keys and values as the host's MOD_SETTINGS (coop/protocol/heroes_villains.hpp)
         std::vector<coop::protocol::ModSetting> hv;
         for (const auto& e : coop::protocol::hv_setting_entries(coop::protocol::HvSettings{.hero_respawns = 0})) {
@@ -479,6 +505,7 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
     // hand-set to off (same_network_open = off). The host still lets only a private source address in that way.
     o.same_network_open = !On(IniGet(options_ini, "same_network_password")) && !Off(IniGet(options_ini, "same_network_open"));
     o.auto_rejoin = On(IniGet(options_ini, "auto_rejoin"));
+    o.match_host_mods = !Off(IniGet(options_ini, "match_host_mods"));
     if (const std::string pct = IniGet(options_ini, "damage_taken").value_or("");
         !pct.empty() && pct.size() <= 4 && pct.find_first_not_of("0123456789") == std::string::npos) {
         o.damage_taken = CoopDifficulty::DamageTakenStep(std::stoi(pct));
@@ -493,6 +520,7 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
         o.steam = !v || Trim(*v).empty() ? 0 : Off(std::string(Trim(*v))) ? 2 : 1;
     }
     o.upnp = !Off(IniGet(options_ini, "upnp"));
+    o = WithAccessNow(std::move(o), options_ini);
     if (const auto v = IniGet(options_ini, "server_password"); v && PasswordOk(*v)) {
         o.password = *v;
     }
@@ -528,8 +556,12 @@ Options Options::Read(std::string_view coop_ini, std::string_view options_ini, b
     }
     o.map_names = !Off(IniGet(options_ini, "LICHII_COOP_MAP_NAMES"));
     o.name_tags = !Off(IniGet(options_ini, "LICHII_COOP_NAME_TAGS"));   // (on unless 0: player-markers-toggle-0144)
+    o.aim_stick = CoopAimStick::FromKey(IniGet(options_ini, "LICHII_COOP_AIM_STICK").value_or(""));   // (all off: no line)
+    o.dpad = CoopDpadSlots::Read(IniGet(options_ini, "LICHII_COOP_DPAD").value_or(""));   // (as the game has it: no line)
     o.others_models = !Off(IniGet(options_ini, "LICHII_COOP_OTHERS_MODELS"));   // (on unless 0: design-custom-models-0145)
     o.enemy_hearts = On(IniGet(options_ini, "LICHII_COOP_ENEMY_HEARTS"));   // (off unless on: design-enemy-health-display)
+    o.party_bar = On(IniGet(options_ini, "LICHII_COOP_PARTY_BAR"));   // (hearts unless on)
+    o.chat_background = On(IniGet(options_ini, "LICHII_COOP_CHAT_BACKGROUND"));   // (off unless on)
     // The relay lines Host.bat reads too (coop-options.ini, "Advanced: relay"): the Multiplayer tab's Host uses them
     // the same way. Read only: the menu writes none of them.
     o.relay = std::string(Trim(IniGet(options_ini, "relay").value_or(kDefaultRelay)));
@@ -628,6 +660,7 @@ void Options::Write(std::string& coop_ini, std::string& options_ini) const {
     if (!local_fit.empty() && LocalFitWord(IniGet(o, "local_fit")) != local_fit) {
         o = IniSet(o, "local_fit", local_fit, true);
     }
+    o = enhance ? IniUnset(o, "enhance") : IniSet(o, "enhance", "off", true);   // (on, the default: no line)
     o = party_wait ? IniUnset(o, "party_wait") : IniSet(o, "party_wait", "off", true);   // (on, the default: no line)
     if (On(IniGet(o, "approve_joins")) != approve_joins) {   // (Co-op settings' Approve joins; unchanged: as written)
         o = approve_joins ? IniSet(o, "approve_joins", "on", true) : IniUnset(o, "approve_joins");
@@ -636,8 +669,12 @@ void Options::Write(std::string& coop_ini, std::string& options_ini) const {
     o = ask_new_players ? IniUnset(o, "ask_new_players") : IniSet(o, "ask_new_players", "off", true);
     o = gold_own ? IniSet(o, "gold_skulltulas", "own", true) : IniUnset(o, "gold_skulltulas");
     o = race ? IniSet(o, "race", "on", true) : IniUnset(o, "race");
+    o = trial_feats_all ? IniSet(o, "trial_feat_rewards", "all", true) : IniUnset(o, "trial_feat_rewards");
     // (design-rogue-field-arena F1: the menu's Arena row; the first arena, BarinadeStage: no line)
     o = trial_arena.empty() ? IniUnset(o, "trial_arena") : IniSet(o, "trial_arena", trial_arena, true);
+    o = trial_kit.empty() ? IniUnset(o, "trial_kit") : IniSet(o, "trial_kit", trial_kit, true);
+    o = trial_shrines == kTrialShrinesByDefault ? IniUnset(o, "trial_shrines")
+                                                : IniSet(o, "trial_shrines", trial_shrines ? "on" : "off", true);
     o = floor_switches ? IniUnset(o, "floor_switches") : IniSet(o, "floor_switches", "off", true);
     o = pickups_shared ? IniSet(o, "pickups", "shared", true) : IniUnset(o, "pickups");   // (not shared: no line)
     o = pause_world ? IniUnset(o, "pause_world") : IniSet(o, "pause_world", "off", true);   // (on, the default: no line)
@@ -655,6 +692,7 @@ void Options::Write(std::string& coop_ini, std::string& options_ini) const {
         }
     }
     o = auto_rejoin ? IniSet(o, "auto_rejoin", "on", true) : IniUnset(o, "auto_rejoin");
+    o = match_host_mods ? IniUnset(o, "match_host_mods") : IniSet(o, "match_host_mods", "off", true);
     o = damage_taken == 100 ? IniUnset(o, "damage_taken") : IniSet(o, "damage_taken", std::to_string(damage_taken), true);
     o = original_game ? IniSet(o, "original_game", "on", true) : IniUnset(o, "original_game");
     // (one line for it, the kit's own: same_network_password = on while this network needs the password; the older
@@ -691,8 +729,16 @@ void Options::Write(std::string& coop_ini, std::string& options_ini) const {
     o = IniUnset(o, "LICHII_COOP_HUD_SIZE");   // (0.11.8's "Player list" size, removed: a kit's old line goes)
     o = map_names ? IniUnset(o, "LICHII_COOP_MAP_NAMES") : IniSet(o, "LICHII_COOP_MAP_NAMES", "0", false);
     o = name_tags ? IniUnset(o, "LICHII_COOP_NAME_TAGS") : IniSet(o, "LICHII_COOP_NAME_TAGS", "0", false);
+    {   // (design-n64-aim-stick-0152: a line only while a seat is not off, so an untouched file stays as it was)
+        const std::string aim = CoopAimStick::ToKey(aim_stick);
+        o = aim.empty() ? IniUnset(o, "LICHII_COOP_AIM_STICK") : IniSet(o, "LICHII_COOP_AIM_STICK", aim, false);
+        const std::string slots = CoopDpadSlots::Write(dpad);   // (the same)
+        o = slots.empty() ? IniUnset(o, "LICHII_COOP_DPAD") : IniSet(o, "LICHII_COOP_DPAD", slots, false);
+    }
     o = others_models ? IniUnset(o, "LICHII_COOP_OTHERS_MODELS") : IniSet(o, "LICHII_COOP_OTHERS_MODELS", "0", false);
     o = enemy_hearts ? IniSet(o, "LICHII_COOP_ENEMY_HEARTS", "1", false) : IniUnset(o, "LICHII_COOP_ENEMY_HEARTS");
+    o = party_bar ? IniSet(o, "LICHII_COOP_PARTY_BAR", "1", false) : IniUnset(o, "LICHII_COOP_PARTY_BAR");
+    o = chat_background ? IniSet(o, "LICHII_COOP_CHAT_BACKGROUND", "1", false) : IniUnset(o, "LICHII_COOP_CHAT_BACKGROUND");
     options_ini = std::move(o);
 }
 
@@ -731,6 +777,22 @@ void Options::WriteChanges(const Options& base, std::string& coop_ini, std::stri
     options_ini = std::move(o);
 }
 
+Options::Live Options::LiveChanges(const Options& base) const {
+    Live c;
+    c.voice = voice != base.voice || voice_ptt != base.voice_ptt;
+    c.voice_mic = voice_mic != base.voice_mic;
+    c.chat_key = chat_key != base.chat_key;
+    c.map = map_players != base.map_players || map_names != base.map_names;
+    c.name_tags = name_tags != base.name_tags;
+    c.aim_stick = CoopAimStick::ToKey(aim_stick) != CoopAimStick::ToKey(base.aim_stick);
+    c.enemy_hearts = enemy_hearts != base.enemy_hearts;
+    c.party_bar = party_bar != base.party_bar;
+    c.come_back = come_back != base.come_back;
+    c.dpad = dpad != base.dpad;
+    c.chat_background = chat_background != base.chat_background;
+    return c;
+}
+
 std::vector<std::pair<std::string, std::string>> Options::Environment() const {
     return {
         {"LICHII_COOP_COLOR", colour},
@@ -745,10 +807,40 @@ std::vector<std::pair<std::string, std::string>> Options::Environment() const {
         {"LICHII_COOP_MAP", map_players ? "" : "0"},
         {"LICHII_COOP_MAP_NAMES", map_names ? "" : "0"},
         {"LICHII_COOP_NAME_TAGS", name_tags ? "" : "0"},
+        {"LICHII_COOP_AIM_STICK", CoopAimStick::ToKey(aim_stick)},
+        {"LICHII_COOP_DPAD", CoopDpadSlots::Write(dpad)},
         {"LICHII_COOP_OTHERS_MODELS", others_models ? "" : "0"},
         {"LICHII_COOP_ENEMY_HEARTS", enemy_hearts ? "1" : ""},
+        {"LICHII_COOP_PARTY_BAR", party_bar ? "1" : ""},
+        {"LICHII_COOP_CHAT_BACKGROUND", chat_background ? "1" : ""},
         {"LICHII_COOP_COME_BACK", !come_back ? "0" : come_back_start ? "start" : ""},
     };
+}
+
+std::string WithLaunchSwitches(
+    std::string_view options_ini, const std::function<std::optional<std::string>(const std::string&)>& launched) {
+    std::string o(options_ini);
+    for (const auto& [key, unused] : Options{}.Environment()) {
+        if (const auto value = launched(key); value && !value->empty()) {
+            o = IniSet(o, key == "LICHII_COOP_COLOR" ? "color" : key, *value, false);
+        }
+    }
+    return o;
+}
+
+bool ColourTaken(const std::optional<std::string>& had, const std::optional<std::string>& now,
+                 const std::optional<std::string>& given) {
+    return now != had || (given && *given != now.value_or(""));
+}
+
+std::vector<std::string> ChangedSwitches(const Options& shown, const Options& saved) {
+    const auto was = shown.Environment();
+    const auto now = saved.Environment();
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        if (was[i].second != now[i].second) out.push_back(now[i].first);
+    }
+    return out;
 }
 
 std::string Options::VoiceMode() const { return voice_ptt ? "ptt" : "open"; }
@@ -910,6 +1002,38 @@ std::optional<std::string> LocalSeatJoinLine(std::string_view coop_ini) {
     return line;
 }
 
+std::string StartJoinLine(std::string_view host, std::uint16_t port, std::string_view password) {
+    host = Trim(host);
+    if (host.empty() || host.find(':') != std::string_view::npos || !AddressOk(host)) return {};
+    std::string line(host);
+    if (port != 0 && port != kDefaultPort) line += ":" + std::to_string(port);
+    password = Trim(password);
+    if (!password.empty() && PasswordOk(password)) line += " " + std::string(password);
+    return line;
+}
+
+std::string KeptStartLine(std::string_view coop_ini, std::string_view start_line) {
+    const std::size_t space = start_line.find(' ');
+    if (space == std::string_view::npos || IniGet(coop_ini, "last_invite").value_or("") == start_line ||
+        IniGet(coop_ini, "password").value_or("") == start_line.substr(space + 1)) {
+        return std::string(start_line);
+    }
+    return std::string(start_line.substr(0, space));
+}
+
+std::string LastInvite(std::string_view coop_ini, std::string_view start_line) {
+    std::string kept = IniGet(coop_ini, "last_invite").value_or("");
+    if (!kept.empty() && kept == start_line.substr(0, start_line.find(' '))) return std::string(start_line);
+    return kept;
+}
+
+bool ThisPcAddress(std::string_view host) {
+    host = Trim(host);
+    std::string lower(host);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower == "localhost" || (lower.starts_with("127.") && lower.find_first_not_of("0123456789.") == std::string::npos);
+}
+
 JoinTarget ReadJoin(std::string_view typed, const CodeResult& code) {
     const std::string_view t = Trim(typed);
     if (t.empty()) {
@@ -993,6 +1117,13 @@ std::string LanJoinText(std::string_view address, std::uint16_t port, std::strin
         t += password;
     }
     return t;
+}
+
+std::vector<LanAddress> HeardAddresses(std::vector<LanAddress> addresses, std::string_view server_bind) {
+    if (!server_bind.empty()) {
+        std::erase_if(addresses, [&](const LanAddress& a) { return a.address != server_bind; });
+    }
+    return addresses;
 }
 
 std::vector<std::string> LanLines(const std::vector<LanAddress>& addresses, std::uint16_t port,
@@ -1160,6 +1291,26 @@ std::vector<std::string> VpnLines(const std::vector<LanAddress>& vpn, std::uint1
 }
 
 
+namespace {
+
+// A status message ("the relay does not know this join code") as a line of the page.
+std::string AsSentence(std::string text) {
+    if (!text.empty() && text[0] >= 'a' && text[0] <= 'z') text[0] = static_cast<char>(text[0] - 'a' + 'A');
+    if (!text.empty() && text.back() != '.' && text.back() != '?' && text.back() != '!') text += '.';
+    return text;
+}
+
+}  // namespace
+
+bool NextHostChange(const Options& a, const Options& b) {
+    const auto rules = [](const Options& o) {
+        return std::tie(o.public_game, o.friends_only, o.approve_joins, o.public_approve_joins, o.ask_new_players,
+                        o.same_network_open, o.max_players, o.gold_own, o.race, o.floor_switches, o.pickups_shared,
+                        o.pause_world, o.relay, o.relay_room, o.list_room, o.host_port);
+    };
+    return rules(a) != rules(b);
+}
+
 std::vector<std::string> PlainStatus(const HostView& v) {
     std::vector<std::string> out;
     if (v.host && v.problem == HOS_COOP_PROBLEM_BAD_CODE && !v.invite.empty()) {   // the friend's answer code
@@ -1181,6 +1332,12 @@ std::vector<std::string> PlainStatus(const HostView& v) {
         return {"Co-op could not start.", "Check that this PC is online, then try again. If it keeps failing, restart the game."};
     case HOS_COOP_PROBLEM_BAD_NAME:
         return {"Your name is too long.", "Pick a shorter one in Multiplayer, Settings, You."};
+    case HOS_COOP_PROBLEM_BAD_ACCESS:
+        return {"Not hosted: a line in coop-options.ini is wrong.", "Fix server_allow or server_bind there, then Host again."};
+    case HOS_COOP_PROBLEM_BIND_NOT_HERE:
+        return {"Not hosted: server_bind's address is not on this PC.", "Start your VPN, or fix that line, then Host again."};
+    case HOS_COOP_PROBLEM_ACCESS_KIND:
+        return {"Not hosted: server_allow or server_bind is set.", "Host a private game, or remove those lines."};
     default:
         break;
     }
@@ -1192,7 +1349,8 @@ std::vector<std::string> PlainStatus(const HostView& v) {
         case HOS_COOP_STARTING:
             return {};
         case HOS_COOP_HOSTING:
-            if (!v.invite.empty() || !v.invite_done) {
+            if (v.this_pc_only) return {"Only this PC can join."};
+            if (!v.invite.empty() || v.code_shown || !v.invite_done) {
                 // (nothing: see above)
             } else {
                 out = {"No code could be made: your internet connection blocks it.",
@@ -1200,12 +1358,16 @@ std::vector<std::string> PlainStatus(const HostView& v) {
             }
             if (v.problem == HOS_COOP_PROBLEM_UPNP_PORT_TAKEN) {
                 // (UPnP is on, so "turn on UPnP" would be wrong: an old forward of this port is in the way)
-                out.push_back("Your router already forwards this port to another device: remove that in its settings.");
+                out.push_back("Your router sends this port to another device: undo that there.");
             } else if (v.problem == HOS_COOP_PROBLEM_UPNP_REFUSED || v.problem == HOS_COOP_PROBLEM_SYMMETRIC_NAT) {
-                out.push_back("Your router may block friends: if they cannot join, turn on UPnP in the router's settings.");
+                out.push_back("Your router may block friends: if so, turn on UPnP in its settings.");
             }
             return out;
         case HOS_COOP_FAILED:
+            // (a Steam refusal says why: being online is not what is missing)
+            if (v.problem == HOS_COOP_PROBLEM_STEAM && !v.message.empty()) {
+                return {"Hosting did not start.", AsSentence(v.message)};
+            }
             return {"Hosting did not start.", "Check that this PC is online, then press Host again."};
         default:
             return {};
@@ -1242,12 +1404,26 @@ std::vector<std::string> PlainStatus(const HostView& v) {
                     "Check that game 1 is still open and hosting, then press Join again (no code is needed).",
                     "Still nothing: close every game and start Local Co-op again."};
         }
+        // (fix-refusal-text-in-game-0152: what the relay, Steam or the password check said was in the log only here, under
+        // "check the code": too many wrong codes, say, needs a wait)
+        if (!v.message.empty()) {
+            if (v.problem == HOS_COOP_PROBLEM_RELAY_JOIN || v.problem == HOS_COOP_PROBLEM_STEAM) {
+                return {"Your friend could not be reached.", AsSentence(v.message)};
+            }
+            if (v.problem == HOS_COOP_PROBLEM_NO_PASSWORD || v.problem == HOS_COOP_PROBLEM_BAD_PASSWORD) {
+                return {AsSentence(v.message)};
+            }
+        }
         return {"Your friend could not be reached.",
                 "Check that they are hosting right now and that the code is their newest one.",
                 "Same home network or VPN as them? Ask them to copy their network or VPN line for you instead."};
     default:
         return {};
     }
+}
+
+bool SessionRuns(int state, bool launcher) {
+    return launcher || state == HOS_COOP_HOSTING || state == HOS_COOP_CONNECTED || state == HOS_COOP_WAIT_HOST;
 }
 
 int ShownState(int state, bool host, bool in_session) {
@@ -1262,12 +1438,39 @@ std::string ShortReason(const std::string& reason) {
     return reason.substr(0, reason.find(':'));
 }
 
+std::string HostSentence(const std::string& reason) {
+    using coop::protocol::RefuseReason;
+    const std::string what = ShortReason(reason);
+    // (the server's words for a kick or ban the host did not make: coop::net::removed_by_other)
+    if (what.starts_with("you were ")) return "Y" + what.substr(1) + ".";
+    for (const RefuseReason r : {RefuseReason::kicked, RefuseReason::banned}) {
+        if (what == ShortReason(std::string(coop::net::refuse_reason_text(r)))) return "T" + what.substr(1) + ".";
+    }
+    return {};
+}
+
+bool IsHostSentence(const std::string& line) {
+    if (!line.ends_with('.')) return false;
+    const std::string rest = line.substr(1, line.size() - 2);
+    return (line.starts_with("The host ") && HostSentence("t" + rest) == line) ||
+           (line.starts_with("You were ") && HostSentence("y" + rest) == line);
+}
+
+std::string TurnedAwayLine(const std::string& reason) {
+    const std::string host = HostSentence(reason);
+    return host.empty() ? "Turned away: " + ShortReason(reason) : host;
+}
+
 std::string RefusedLine(const std::string& reason) {
+    if (std::string host = HostSentence(reason); !host.empty()) return host;
+    // (nobody turned it away: the link kept dropping and the client stopped, coop::net::link_loop_text)
+    if (reason.starts_with(coop::net::kLinkLoopSays)) return reason + ".";
     return "Your friend's game turned this one away: " + ShortReason(reason) + ".";
 }
 
-void SaveWait::Start(std::uint64_t now_ms, std::string host) {
+void SaveWait::Start(std::uint64_t now_ms, std::string host, bool rows_wait) {
     phase_ = Phase::kWait;
+    rows_wait_ = rows_wait;
     host_ = Trim(host).empty() ? std::string("your friend") : std::string(Trim(host));
     last_ms_ = now_ms;
     waited_ms_ = 0;
@@ -1278,8 +1481,8 @@ SaveWait::Tick SaveWait::Step(std::uint64_t now_ms, const Input& in) {
     Tick t;
     const std::uint64_t dt = std::min<std::uint64_t>(now_ms >= last_ms_ ? now_ms - last_ms_ : 0, kStepGapMs);
     last_ms_ = now_ms;
-    if (in.in_game && watching()) {
-        phase_ = Phase::kDone;   // (Link is in: the host's save, or a file the player chose)
+    if ((in.in_game || in.hosting) && (watching() || told())) {
+        phase_ = Phase::kDone;   // (Link is in: the host's save, or a file the player chose; or no other host's save now)
         return t;
     }
     if (in.session_live) {
@@ -1287,8 +1490,8 @@ SaveWait::Tick SaveWait::Step(std::uint64_t now_ms, const Input& in) {
     } else if (live_seen_ && waiting()) {
         phase_ = Phase::kHostGone;   // (the host dropped before the save came: nothing more comes)
         return t;
-    } else if (live_seen_ && phase_ == Phase::kOwnSaves) {
-        phase_ = Phase::kDone;   // (the race session ended: the line goes with it)
+    } else if (live_seen_ && (phase_ == Phase::kOwnSaves || phase_ == Phase::kReady || phase_ == Phase::kHostNone)) {
+        phase_ = Phase::kDone;   // (the session ended: the line goes with it; the title lists our own saves again)
         return t;
     }
     if (phase_ == Phase::kChose) {
@@ -1463,6 +1666,9 @@ const char* SkipTitleHold(const SkipTitleInput& in) {
     }
     if (in.save_wait || in.save_coming) {
         return "the host's save is on its way";
+    }
+    if (in.trial_asked) {
+        return "the launcher asked for Trial of Courage";
     }
     switch (in.host_state) {
     case HOS_COOP_IDLE: return nullptr;

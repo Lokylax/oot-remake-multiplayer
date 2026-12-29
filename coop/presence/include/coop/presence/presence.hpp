@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "coop/protocol/messages.hpp"
+#include "coop/presence/blend.hpp"
 #include "coop/presence/show_delay.hpp"
 
 namespace coop::presence {
@@ -38,6 +39,8 @@ struct Settings {
   // How far behind the receiver's estimate of the server clock the players
   // are drawn. Bigger hides more jitter and loss; smaller is less late.
   std::uint64_t show_delay_us = 100'000;
+  // design-sync-all-0152 S1: everything of a player is drawn with its one delay (ShowDelay::step `one`).
+  bool one_delay = false;
   // How far past the last sample the pose is carried on with its velocity.
   std::uint64_t extrapolate_us = 150'000;
   // After the extrapolation ends, how long the held pose takes to fade from
@@ -73,6 +76,11 @@ struct Pose {
   How how = How::interpolated;
   float fade = 1.0f;  // 1 fully shown, 0 gone
   std::uint64_t at_us = 0;  // the server time this pose is for
+  // design-sync-smoothness-0152 P5 (Presence::shown only; pose_at leaves both 0): add it to `position` to draw a
+  // body WE place (a posed puppet), so it slides back after a hold or a gap instead of jumping. `position` stays
+  // where the player is: whatever walks by itself toward it (the real Player keep) must not get the slide.
+  Vec3 slide{};
+  Vec3 slide_velocity{};  // how fast the slide itself changes, as `velocity`
 };
 
 // One buffered sample. Only samples with a position are buffered. Every
@@ -132,6 +140,8 @@ class Player {
   friend class Presence;
 
   SampleResult add(const protocol::PlayerSample& sample);
+  // Fills Pose::slide for the pose shown at `now_us` (the receiver's estimate of the server clock).
+  void slide(std::optional<Pose>& pose, std::uint64_t now_us, const Settings& settings);
 
   std::uint8_t number_;
   std::string nickname_;
@@ -142,6 +152,12 @@ class Player {
   std::optional<std::uint32_t> age_sequence_;
   std::deque<Sample> samples_;
   std::optional<std::uint64_t> last_shown_us_;
+  // P5 (slide): the offset; whether the pose last shown was a guess (extrapolated or held) and its speed; the first
+  // sample of a scene other than the one before, until it is shown.
+  blend::JumpBlend blend_;
+  bool guessed_ = false;
+  float guess_speed_ = 0.0f;
+  std::optional<std::uint32_t> scene_from_;
   ShowDelay delay_;  // report 37: how late this player is drawn
   // fix-players-choppy-0144: per bone of Link's pose, its last made time and value.
   std::vector<std::pair<std::uint64_t, protocol::PoseBone>> bone_sent_;
@@ -189,6 +205,8 @@ class Presence {
   // the same delay, so it must cover their age and interval too (ShowDelay::seen_pose).
   // Its gap is the longest time since one of the moving bones it carries was last sent (the bone budget's resend).
   void seen_pose(std::uint8_t number, const protocol::PlayerPose& pose, std::uint64_t server_now_us);
+  // design-sync-all-0152 S1: what the other things of `number` drawn now need of its delay (ShowDelay::need).
+  void need(std::uint8_t number, const DelayNeed& need);
   // How late `number` is drawn now (at least Settings::show_delay_us); the
   // floor for a player not known.
   std::uint64_t show_delay_us(std::uint8_t number) const;

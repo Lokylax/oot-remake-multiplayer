@@ -166,6 +166,9 @@ try {
         [System.IO.File]::WriteAllText($opt, "$off`r`n")
         Check (-not (Read-KitServerAccess $opt).PartyWait) "'$off': Wait for the party is off"
     }
+    Check ((Read-KitServerAccess $opt).Enhance) 'no enhance line: Multiplayer fights is on'
+    [System.IO.File]::WriteAllText($opt, "enhance = off`r`n")
+    Check (-not (Read-KitServerAccess $opt).Enhance) 'enhance = off: Multiplayer fights is off'
     $ss = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\kit\scripts\start-server.ps1'))
     Check ($ss.Contains('@(''--pvp'', $(if ($kitAccess.Pvp) { ''on'' } else { ''off'' }))') -and $ss.Contains('@(''--party-wait'', $(if ($kitAccess.PartyWait) { ''on'' } else { ''off'' }))')) 'Host.bat names --pvp and --party-wait on or off for coop_server'
     [System.IO.File]::WriteAllText($opt, "# server_allow = 9.9.9.9`r`n")
@@ -264,21 +267,21 @@ try {
     Check ((Get-PuppetPackHint $man $tool) -match 'without the other players'' sounds.*make-puppet-pack\.cmd') 'a pack without "sound": run make-puppet-pack again'
     Write-File $man '{"actors": [], "sound": false}'
     Check ((Get-PuppetPackHint $man $tool) -match 'sounds') 'a --no-sound pack: the same line'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"
     (Get-Item (Join-Path $tool 'b_c.py')).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(10)
     Check ($null -eq (Get-PuppetPackHint $man $tool)) 'the same tool, its files dated hours ahead (a zip from another time zone): nothing said'
     Check ($null -eq (Get-PuppetPackHint $man (Join-Path $ph 'no-tool'))) 'no tool folder: nothing said'
     # Row 489: a pack whose voice step made no voices says why at each start, but is never made again for it (the hint
     # is the remake reason: that would make it on every start).
     Check (-not (Get-PuppetPackVoiceNote $man)) 'no characters in the pack: no voice note'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"characters`": {`"mod`": `"m`", `"barslist`": {`"voices`": true, `"voices_made`": false, `"voices_why`": `"[Errno 2] No such file: voice_table.json`", `"voices_no_numpy`": false}}}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"characters`": {`"mod`": `"m`", `"barslist`": {`"voices`": true, `"voices_made`": false, `"voices_why`": `"[Errno 2] No such file: voice_table.json`", `"voices_no_numpy`": false}}}"
     Check ((Get-PuppetPackVoiceNote $man) -match '^Character Select''s characters are silent: \[Errno 2\] No such file: voice_table\.json\. Run make-puppet-pack\.cmd again') "voices not made: the note names why [$(Get-PuppetPackVoiceNote $man)]"
     Check (-not (Get-PuppetPackHint $man $tool)) 'voices not made: no remake hint (no pack made on every start)'
     Write-File $man "{`"actors`": [], `"characters`": {`"mod`": `"m`", `"barslist`": {`"voices`": true, `"voices_made`": false, `"voices_why`": `"numpy is not installed`", `"voices_no_numpy`": true}}}"
     Check (-not (Get-PuppetPackVoiceNote $man)) 'no numpy (by design, C2-1): no voice note'
     Write-File $man "{`"actors`": [], `"characters`": {`"mod`": `"m`", `"barslist`": {`"voices`": true, `"voices_made`": true}}}"
     Check (-not (Get-PuppetPackVoiceNote $man)) 'voices made: no voice note'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"   # (as before, for the checks below)
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"   # (as before, for the checks below)
     # puppets-missing-0121: 0.13.0 rc1's pack (made with --puppet-liftable) showed no young Link of the others: made again
     # while the kit's command does not ask for lifting; and the kit's command asks for neither body nor lifting.
     Check (@(Get-KitPackArgs '' '' '') -contains '--puppet-carry') 'the kit''s pack command: --puppet-carry (row 7, puppet-carry-0121: the pose on <copy>_Carry twins)'
@@ -312,7 +315,7 @@ try {
     Write-File (Join-Path $cmoPack 'romfs\x') 'tunic'
     Write-File (Join-Path $cmoPack 'coop_self\green.Angin_Tile_S_Alb.bntx.zs') 'GREENS'
     $cmoKey = Get-KitCoopModelsKey $cmoProfile
-    Write-File (Join-Path $cmoPack 'coop_puppet.json') "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"models_key`": `"$cmoKey`"}"
+    Write-File (Join-Path $cmoPack 'coop_puppet.json') "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"models_key`": `"$cmoKey`"}"
     Check ($null -eq (Get-PuppetPackHint (Join-Path $cmoPack 'coop_puppet.json') $tool)) 'coop-models: the same models: nothing said'
     Write-File (Join-Path $cmoProfile 'coop-models\SS Link (v2)\romfs\Model\Player_Adult.Player_Adult.bfres.zs') 'bb'
     Check ((Get-PuppetPackHint (Join-Path $cmoPack 'coop_puppet.json') $tool) -match 'other custom models') 'coop-models: a model changed since the pack: made again'
@@ -351,6 +354,37 @@ try {
     Write-File (Join-Path $cmoProfile 'coop-model.txt') ''
     [void](Set-KitCoopModelEnv $cmoProfile)
     Check (-not (Test-Path (Join-Path $cmoActor 'Armor_Adult_Zora.pack.zs')) -and (Get-Content -Raw (Join-Path $cmoActor 'Player_Adult.pack.zs')) -eq 'pack own adult') 'coop-models P3: back to Link: the game''s own tunic again (the model''s file gone)'
+    # fix-custom-model-pause-preview-0152: the pause menu's own Link (PouchPlayer_<Age>) wears the model too, and is the
+    # game's again (no file) with Link; a model of one age brings that age's only.
+    Write-File (Join-Path $cmoPack 'coop_skin_self\SSLinkv2\PouchPlayer_Adult.pack.zs') 'menu adult'
+    Write-File (Join-Path $cmoPack 'coop_puppet.json') ('{"actors": [], "skins": [{"id": "SSLinkv2", "self_files": {' +
+        '"Pack/Actor/Player_Adult.pack.zs": "coop_skin_self/SSLinkv2/Player_Adult.pack.zs", ' +
+        '"Pack/Actor/PouchPlayer_Adult.pack.zs": "coop_skin_self/SSLinkv2/PouchPlayer_Adult.pack.zs"}}]}')
+    Write-File (Join-Path $cmoProfile 'coop-model.txt') 'SSLinkv2'
+    [void](Set-KitCoopModelEnv $cmoProfile)
+    [void](Set-KitCoopModelEnv $cmoProfile)
+    Check ((Get-Content -Raw (Join-Path $cmoActor 'PouchPlayer_Adult.pack.zs')) -eq 'menu adult' -and -not (Test-Path (Join-Path $cmoActor 'PouchPlayer_Child.pack.zs'))) 'coop-models: the pause menu Link wears the model too (its age only)'
+    Write-File (Join-Path $cmoProfile 'coop-model.txt') ''
+    [void](Set-KitCoopModelEnv $cmoProfile)
+    Check (-not (Test-Path (Join-Path $cmoActor 'PouchPlayer_Adult.pack.zs')) -and (Get-Content -Raw (Join-Path $cmoActor 'Player_Adult.pack.zs')) -eq 'pack own adult') 'coop-models: back to Link: the pause menu Link is the game own again'
+    # design-model-folder-weapons-0152: the model's sword is your own Link's too, the game's (or the pack's own) put back
+    # with Link; a sheath is never a self file.
+    foreach ($f in 'Weapon_Sword_Master', 'Weapon_Sword_Kokiri', 'Weapon_Shield_Hylian', 'Weapon_Sheath_070') { Write-File (Join-Path $cmoPack "coop_skin_self\SSLinkv2\$f.pack.zs") "model $f" }
+    Write-File (Join-Path $cmoActor 'Weapon_Sword_Kokiri.pack.zs') 'pack own kokiri'
+    Write-File (Join-Path $cmoPack 'coop_puppet.json') ('{"actors": [], "skins": [{"id": "SSLinkv2", "self_files": {' +
+        '"Pack/Actor/Player_Adult.pack.zs": "coop_skin_self/SSLinkv2/Player_Adult.pack.zs", ' +
+        '"Pack/Actor/Weapon_Sword_Master.pack.zs": "coop_skin_self/SSLinkv2/Weapon_Sword_Master.pack.zs", ' +
+        '"Pack/Actor/Weapon_Sword_Kokiri.pack.zs": "coop_skin_self/SSLinkv2/Weapon_Sword_Kokiri.pack.zs", ' +
+        '"Pack/Actor/Weapon_Shield_Hylian.pack.zs": "coop_skin_self/SSLinkv2/Weapon_Shield_Hylian.pack.zs", ' +
+        '"Pack/Actor/Weapon_Sheath_070.pack.zs": "coop_skin_self/SSLinkv2/Weapon_Sheath_070.pack.zs"}}]}')
+    Write-File (Join-Path $cmoProfile 'coop-model.txt') 'SSLinkv2'
+    [void](Set-KitCoopModelEnv $cmoProfile)
+    $cmoSaid = (Set-KitCoopModelEnv $cmoProfile 6>&1 | Out-String)
+    Check ((Get-Content -Raw (Join-Path $cmoActor 'Weapon_Sword_Master.pack.zs')) -eq 'model Weapon_Sword_Master' -and (Get-Content -Raw (Join-Path $cmoActor 'Weapon_Sword_Kokiri.pack.zs')) -eq 'model Weapon_Sword_Kokiri' -and (Get-Content -Raw (Join-Path $cmoActor 'Weapon_Shield_Hylian.pack.zs')) -eq 'model Weapon_Shield_Hylian' -and -not (Test-Path (Join-Path $cmoActor 'Weapon_Sheath_070.pack.zs'))) 'coop-models weapons: your own Link holds the model''s swords and shield (never a sheath file)'
+    Check ($cmoSaid -match 'Your model: SSLinkv2 \(adult; Kokiri Sword, Master Sword, Hylian Shield\)\.') "coop-models weapons: the start line names them [$cmoSaid]"
+    Write-File (Join-Path $cmoProfile 'coop-model.txt') ''
+    [void](Set-KitCoopModelEnv $cmoProfile)
+    Check (-not (Test-Path (Join-Path $cmoActor 'Weapon_Sword_Master.pack.zs')) -and -not (Test-Path (Join-Path $cmoActor 'Weapon_Shield_Hylian.pack.zs')) -and (Get-Content -Raw (Join-Path $cmoActor 'Weapon_Sword_Kokiri.pack.zs')) -eq 'pack own kokiri') 'coop-models weapons: back to Link: the swords from before again'
     foreach ($v in 'LICHII_COOP_SKIN', 'LICHII_COOP_MODELS', 'LICHII_COOP_MODEL_FILE') { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
     $pa526 = @(Get-KitPackArgs 'T' '' '')
     Check ($pa526.Count -ge 4 -and $pa526[0] -eq '-I' -and $pa526[1] -eq '-B' -and $pa526[2] -eq '-u' -and $pa526[3] -eq 'T') "row 526: the kit's pack command runs python -I -B -u <tool> [$pa526]"
@@ -375,22 +409,22 @@ try {
     Write-File (Join-Path $formsHs 'ENEMY-FORMS.txt') 'test'
     Check ((@(Get-KitFormsPackArgs $formsHs) -join ' ') -eq '--enemy-forms') 'a kit with hookshot\ENEMY-FORMS.txt (a forms test module): --enemy-forms'
     Check (@(Get-KitFormsPackArgs '').Count -eq 0) 'no hookshot folder: no --enemy-forms'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"liftable`": true}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`", `"liftable`": true}"
     Check ($null -eq (Get-PuppetPackHint $man $tool)) 'a lifting pack while the kit asks for lifting: nothing said (lift-create-0121)'
-    Write-File $man '{"actors": [], "sound": true, "tunics": {"Red": ["x"]}}'
+    Write-File $man '{"actors": [], "sound": true, "hud_icons": 0, "tunics": {"Red": ["x"]}}'
     Check ((Get-PuppetPackHint $man $tool) -match 'older version of the pack tool') 'sound and no tool hash (a pack from before the hash): made again (pack-retry)'
     Check ($null -eq (Get-PuppetPackHint $man (Join-Path $ph 'no-tool'))) 'no tool hash and no tool folder: nothing said'
-    Write-File $man '{"actors": [], "sound": true}'
+    Write-File $man '{"actors": [], "sound": true, "hud_icons": 0}'
     Check ((Get-PuppetPackHint $man $tool) -match 'without the tunic colours.*green.*make-puppet-pack\.cmd') 'a pack from before the tunics: run make-puppet-pack again (#202)'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {}, `"tunics_off`": true, `"tool_sha256`": `"$hash`"}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {}, `"tunics_off`": true, `"tool_sha256`": `"$hash`"}"
     Check ($null -eq (Get-PuppetPackHint $man $tool)) 'a --tunics none pack: no tunic line'
-    Write-File $man '{"actors": [], "sound": true, "tunics": {}, "tool_sha256": "0000"}'
+    Write-File $man '{"actors": [], "sound": true, "hud_icons": 0, "tunics": {}, "tool_sha256": "0000"}'
     Check ((Get-PuppetPackHint $man $tool) -match 'without the tunic colours') 'a pack with no tunics made: the tunic line first'
-    Write-File $man '{"actors": [], "sound": true, "tunics": {"Red": ["x"]}, "tool_sha256": "0000"}'
+    Write-File $man '{"actors": [], "sound": true, "hud_icons": 0, "tunics": {"Red": ["x"]}, "tool_sha256": "0000"}'
     Check ((Get-PuppetPackHint $man $tool) -match 'another version of the pack tool') 'another tool hash: run make-puppet-pack again'
     # An incomplete pack (pack-retry: a tool stopped half way, antivirus): a file the manifest names is gone.
     Write-File (Join-Path $ph 'coop_look\gear.bin') 'gear'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"look_files`": {`"gear`": `"coop_look/gear.bin`", `"red`": `"coop_look/red.bin`"}, `"tool_sha256`": `"$hash`"}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"look_files`": {`"gear`": `"coop_look/gear.bin`", `"red`": `"coop_look/red.bin`"}, `"tool_sha256`": `"$hash`"}"
     $h = Get-PuppetPackHint $man $tool
     Check ($h -match 'incomplete \(coop_look/red\.bin is missing\)') "a look file gone: incomplete, named [$h]"
     Check ((Test-KitPuppetPackStale $man $tool) -and (Test-KitPuppetPackStale $man (Join-Path $ph 'no-tool'))) 'a look file gone: stale, with or without the tool (the start makes it again)'
@@ -398,20 +432,28 @@ try {
     Check ($null -eq (Get-PuppetPackHint $man $tool)) 'every look file there: nothing said'
     # fix-pack-stale-why-0144 (row 1591): a pack without your own green copy is one the module calls "older than this
     # module": stale, with or without the tool, so the start makes it again; a --tunics none pack needs none.
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"], `"green`": [`"x`"]}, `"look_files`": {`"gear`": `"coop_look/gear.bin`", `"red`": `"coop_look/red.bin`"}, `"tool_sha256`": `"$hash`"}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"], `"green`": [`"x`"]}, `"look_files`": {`"gear`": `"coop_look/gear.bin`", `"red`": `"coop_look/red.bin`"}, `"tool_sha256`": `"$hash`"}"
     Check ($null -eq (Get-PuppetPackHint $man $tool)) 'a pack with green and its own green copy: nothing said'
     Remove-Item -LiteralPath (Join-Path $ph 'coop_self\green.Angin_Tile_S_Alb.bntx.zs') -Force
     $h = Get-PuppetPackHint $man $tool
     Check ($h -match 'older than this module \(no own green tunic copies') "no own green copy: older than this module [$h]"
     Check ((Test-KitPuppetPackStale $man $tool) -and (Test-KitPuppetPackStale $man (Join-Path $ph 'no-tool'))) 'no own green copy: stale, with or without the tool'
     $manOff = Join-Path $ph 'off.json'
-    Write-File $manOff "{`"actors`": [], `"sound`": true, `"tunics`": {}, `"tunics_off`": true, `"tool_sha256`": `"$hash`"}"
+    Write-File $manOff "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {}, `"tunics_off`": true, `"tool_sha256`": `"$hash`"}"
     Check ($null -eq (Get-PuppetPackHint $manOff $tool)) 'no own green copy in a --tunics none pack: nothing said'
     $manRed = Join-Path $ph 'red-only.json'
-    Write-File $manRed "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"
+    Write-File $manRed "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"
     Check ($null -eq (Get-PuppetPackHint $manRed $tool)) 'no own green copy in a pack made without green: nothing said (never made again for it)'
+    # design-trial-hud-icons-0152 phase 2: a manifest without "hud_icons" is from an older pack tool (names-only Trial HUD):
+    # stale, with or without the tool; "hud_icons": 0 (no icons made) is current, so no pack is made on every start.
+    $manHud = Join-Path $ph 'no-hud.json'
+    Write-File $manHud "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`"]}, `"tool_sha256`": `"$hash`"}"
+    $h = Get-PuppetPackHint $manHud $tool
+    Check ($h -match 'older than this module \(no Trial HUD icons\).*make-puppet-pack\.cmd') "no hud_icons key: older than this module [$h]"
+    Check ((Test-KitPuppetPackStale $manHud $tool) -and (Test-KitPuppetPackStale $manHud (Join-Path $ph 'no-tool'))) 'no hud_icons key: stale, with or without the tool'
+    Check ($null -eq (Get-PuppetPackHint $manRed $tool)) 'a pack with "hud_icons": 0: nothing said (never made again for it)'
     Write-File (Join-Path $ph 'coop_self\green.Angin_Tile_S_Alb.bntx.zs') 'GREENS'
-    Write-File $man "{`"actors`": [], `"sound`": true, `"tunics`": {`"Red`": [`"x`", `"Tex/gone.bntx.zs`"], `"Blue`": [`"y`"]}, `"tool_sha256`": `"$hash`"}"
+    Write-File $man "{`"actors`": [], `"sound`": true, `"hud_icons`": 0, `"tunics`": {`"Red`": [`"x`", `"Tex/gone.bntx.zs`"], `"Blue`": [`"y`"]}, `"tool_sha256`": `"$hash`"}"
     $h = Get-PuppetPackHint $man $tool
     Check ($h -match 'incomplete \(romfs/Tex/gone\.bntx\.zs is missing and 1 more\)') "tunic files gone: incomplete, the first named and how many more [$h]"
     Check (@(Get-KitPuppetPackGaps $man ([System.IO.File]::ReadAllText($man) | ConvertFrom-Json)).Count -eq 2) 'pack gaps: two tunic files gone'
@@ -421,7 +463,7 @@ try {
     # A Hookshot-only kit has no make-puppet-pack.cmd: play.ps1 points the hints at the launcher.
     $packRemake = $script:KitPackRemake
     $script:KitPackRemake = 'Start "Start Squadala.bat" again: it makes the pack again.'
-    Write-File $man '{"actors": [], "sound": true}'
+    Write-File $man '{"actors": [], "sound": true, "hud_icons": 0}'
     $h = Get-PuppetPackHint $man $tool
     Check ($h -match 'Start Squadala\.bat' -and $h -notmatch 'make-puppet-pack') "a Hookshot-only kit: the pack hint names the launcher [$h]"
     $script:KitPackRemake = $packRemake
@@ -530,7 +572,7 @@ try {
     # Use-KitPuppetPack: one pack step for the emulator and Hookshot (play.ps1, G5)
     $oldEnv = @{}; foreach ($n in 'LICHII_COOP_COLOR', 'LICHII_COOP_TUNICS', 'LICHII_COOP_SELF_TUNIC', 'LICHII_COOP_PUPPET') { $oldEnv[$n] = [Environment]::GetEnvironmentVariable($n) }
     try {
-        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "tunics": {"red": ["x"], "green": ["y"]}, "self_tiles": {"red": "coop_self/red.bntx.zs"}}'
+        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "hud_icons": 0, "tunics": {"red": ["x"], "green": ["y"]}, "self_tiles": {"red": "coop_self/red.bntx.zs"}}'
         $env:LICHII_COOP_COLOR = 'red'; $env:LICHII_COOP_TUNICS = $null; $env:LICHII_COOP_SELF_TUNIC = $null; $env:LICHII_COOP_PUPPET = '1'
         $said = @(Use-KitPuppetPack (Join-Path $sp 'coop_puppet.json') (Join-Path $ph 'no-tool') @('MISSING') 6>&1)
         Check ($said[-1] -eq $true -and $env:LICHII_COOP_SELF_TUNIC -eq 'red' -and [System.IO.File]::ReadAllText($tile) -eq 'RED') "pack step: found, red: LICHII_COOP_SELF_TUNIC=red and the tile in [$($said -join '|')]"
@@ -539,14 +581,14 @@ try {
         $said = @(Use-KitPuppetPack (Join-Path $sp 'coop_puppet.json') (Join-Path $ph 'no-tool') @('MISSING') 6>&1)
         Check (-not $env:LICHII_COOP_SELF_TUNIC -and -not (Test-Path -LiteralPath $tile)) 'pack step: LICHII_COOP_TUNICS=0: no own colour, the game''s tile'
         $env:LICHII_COOP_TUNICS = $null
-        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "tunics": {}}'
+        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "hud_icons": 0, "tunics": {}}'
         $said = @(Use-KitPuppetPack (Join-Path $sp 'coop_puppet.json') (Join-Path $ph 'no-tool') @('MISSING') 6>&1)
         Check ((($said -join '|') -match 'without the tunic colours') -and (($said -join '|') -match 'Your Link stays green') -and -not $env:LICHII_COOP_SELF_TUNIC) "pack step: an old pack: the hint and 'stays green' [$($said -join '|')]"
         # Set-KitDefaultColor: no colour chosen = the colour of the likely player number, own Link included
         $env:LICHII_COOP_COLOR = $null
         $said = @(Set-KitDefaultColor 'host' '127.0.0.1' 6>&1)
         Check ($said[-1] -eq 'blue' -and $env:LICHII_COOP_COLOR -eq 'blue' -and (($said -join '|') -match 'player 1')) "default colour: the host is blue [$($said -join '|')]"
-        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "tunics": {"blue": ["x"], "green": ["y"]}, "self_tiles": {"blue": "coop_self/blue.bntx.zs"}}'
+        Write-File (Join-Path $sp 'coop_puppet.json') '{"sound": true, "hud_icons": 0, "tunics": {"blue": ["x"], "green": ["y"]}, "self_tiles": {"blue": "coop_self/blue.bntx.zs"}}'
         Write-File (Join-Path $sp 'coop_self\blue.bntx.zs') 'BLUE'
         [void](Use-KitPuppetPack (Join-Path $sp 'coop_puppet.json') (Join-Path $ph 'no-tool') @('MISSING') 6>&1)
         Check ($env:LICHII_COOP_SELF_TUNIC -eq 'blue' -and [System.IO.File]::ReadAllText($tile) -eq 'BLUE') 'default colour: the host''s own Link wears the blue tile'
@@ -606,6 +648,11 @@ try {
         $script:seconds = $sw.Elapsed.TotalSeconds
     }
     function Get-Played([string]$Kit) { @(Get-Content -LiteralPath (Join-Path $Kit 'played.txt') -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() }) }
+    # The start's one line about its update step (play.ps1 Write-KitUpdateLine, logs\update-starts.txt): one, and what it says.
+    function Test-UpdateLine([string]$Kit, [string]$Want, [string]$Run) {
+        $rows = @(Get-Content -LiteralPath (Join-Path $Kit 'logs\update-starts.txt') -ErrorAction SilentlyContinue)
+        Check ($rows.Count -eq 1 -and $rows[0] -match $Want) "${Run}: one update line says so [$($rows -join ' | ')]"
+    }
     function Test-Started([string]$Kit, [string]$Run) {
         Check (($out -join ' ') -match 'Emulator started') "${Run}: the game starts"
         Check ((Read-File "$Kit\emulator\user\config\coop.ini") -match '(?m)^name = Saria') "${Run}: coop.ini is written"
@@ -624,6 +671,7 @@ try {
     Check ((Read-File "$kit\emulator\lichii.exe") -match 'coop: loaded v0\.1\.0-beta4') 'the emulator is the new one'
     Check ((Read-File "$kit\emulator\user\keys\prod.keys") -eq 'my keys') 'the keys are kept'
     Test-Started $kit 'asked, yes'
+    Test-UpdateLine $kit 'update: checked: updated from v0\.1\.0-beta3 to v0\.1\.0-beta4$' 'asked, yes'
 
     # No key at all (an unattended start): yes.
     $kit = Join-Path $tmp 'kit default'; New-Kit $kit 'v0.1.0-beta3' 'old'
@@ -636,6 +684,7 @@ try {
     Check (((Get-Played $kit) -join '|') -eq 'old') "declined: only the old play.ps1 ran [$((Get-Played $kit) -join '|')]"
     Check ((Get-Content "$kit\VERSION.txt" -TotalCount 1) -match 'v0\.1\.0-beta3') 'declined: the kit is unchanged'
     Test-Started $kit 'declined'
+    Test-UpdateLine $kit 'update: skipped: v0\.1\.0-beta4 is out; the player said no$' 'declined'
 
     # auto_update = yes: no question.
     $kit = Join-Path $tmp 'kit auto yes'; New-Kit $kit 'v0.1.0-beta3' 'old'
@@ -657,6 +706,7 @@ try {
     Start-Play $kit 'y' $good
     Check (($out -join ' ') -notmatch 'is out' -and ((Get-Played $kit) -join '|') -eq 'old') 'nothing newer: no question, the kit starts'
     Test-Started $kit 'nothing newer'
+    Test-UpdateLine $kit 'update: checked: no newer release for this kit \(v0\.1\.0-beta4\)$' 'nothing newer'
 
     # No network (the list cannot be read): starts as now, quickly.
     $kit = Join-Path $tmp 'kit offline'; New-Kit $kit 'v0.1.0-beta3' 'old'
@@ -664,6 +714,7 @@ try {
     Check (($out -join ' ') -notmatch 'is out' -and ((Get-Played $kit) -join '|') -eq 'old') 'no network: no question, the kit starts'
     Check ($seconds -lt 15) ("no network: started in {0:N1} s" -f $seconds)
     Test-Started $kit 'no network'
+    Test-UpdateLine $kit 'update: failed: the check: \S' 'no network'
 
     # A damaged download: the update fails, nothing changes, the old kit starts.
     $kit = Join-Path $tmp 'kit damaged'; New-Kit $kit 'v0.1.0-beta3' 'old'
@@ -671,6 +722,7 @@ try {
     Check (($out -join ' ') -match 'damaged' -and ($out -join ' ') -match 'this version starts as it is') 'a failed update says so'
     Check (((Get-Played $kit) -join '|') -eq 'old' -and (Get-Content "$kit\VERSION.txt" -TotalCount 1) -match 'beta3') 'a failed update: the old kit starts unchanged'
     Test-Started $kit 'failed update'
+    Test-UpdateLine $kit 'update: failed: the update to v0\.1\.0-beta4 ended 1: .*damaged' 'failed update'
 
     # An update that did not finish (update-in-progress.txt): asked again, and done.
     $kit = Join-Path $tmp 'kit unfinished'; New-Kit $kit 'v0.1.0-beta4' 'old'
@@ -695,7 +747,7 @@ try {
     # A game mod installed (issue 136): play stops before the server or the game starts, and
     # names the folder; turned off in the game's Add-Ons, the game starts.
     $kit = Join-Path $tmp 'kit mod'; New-Kit $kit 'v0.1.0-beta4' 'old'
-    Write-File "$kit\emulator\user\load\0400486024DEC000\coop-puppet\coop_puppet.json" '{"actors": [], "sound": true}'
+    Write-File "$kit\emulator\user\load\0400486024DEC000\coop-puppet\coop_puppet.json" '{"actors": [], "sound": true, "hud_icons": 0}'
     Write-File "$kit\emulator\user\load\0400486024DEC000\Hyrule-Cheat-Menu\exefs\subsdk8" 'x'
     Start-Play $kit '' (Join-Path $tmp 'no-such-releases.json')
     Check (($out -join ' ') -match 'Press any key') 'a mod: play stops with an error (play.cmd pauses so the player can read it)'
@@ -855,7 +907,7 @@ try {
     Write-File (Join-Path $g 'longshot.exe') 'exe'
     Write-File (Join-Path $g 'hookshot_coop.dll') 'MODULE 1'
     $pack = Join-Path $g 'mods\contents\0400486024DEC000\coop-puppet\coop_puppet.json'
-    Write-File $pack '{"sound": true, "tunics": {"red": ["x"]}, "look_files": {"gear": "coop_look/gear.bin"}}'
+    Write-File $pack '{"sound": true, "hud_icons": 0, "tunics": {"red": ["x"]}, "look_files": {"gear": "coop_look/gear.bin"}}'
     Write-File (Join-Path (Split-Path -Parent $pack) 'coop_look\gear.bin') 'gear'
     Write-File (Join-Path (Split-Path -Parent $pack) 'romfs\x') 'tunic'
     Write-File (Join-Path (Split-Path -Parent $pack) 'coop_self\green.Angin_Tile_S_Alb.bntx.zs') 'GREENS'
@@ -890,7 +942,7 @@ try {
     Write-File (Join-Path $hk 'hookshot\PIN') "repo=x`ncommit=0000000000000000000000000000000000000000`n"
     Write-File (Join-Path $hk 'hookshot\PIN') "repo=x`ncommit=e7ed2f7a6526cd6b841b86678b3ac96eb6e5b1c8`n"
     Write-File $pack '{"sound": false}'
-    Write-File $pack '{"sound": true, "tunics": {"red": ["x"]}}'
+    Write-File $pack '{"sound": true, "hud_icons": 0, "tunics": {"red": ["x"]}}'
     # the randomizer the kit brings (hookshot\OOTRR.txt): fetched into the game's tools\ootrr by the module step
     $osha = 'a' * 64
     $offlineWas = $env:OOT_COOP_OFFLINE
@@ -1017,6 +1069,37 @@ try {
     $r = Install-KitOotrr $ik $ig
     Check ($r.Ok -and $r.Had -eq 'v0.5.0' -and (Get-Content -LiteralPath (Join-Path $ig 'tools\ootrr\coop-ootrr.txt') -TotalCount 1).Trim() -eq "v0.7.0 $goodSha" -and
            -not (Test-Path -LiteralPath (Join-Path $ig 'tools\ootrr.old'))) "OOTRR install: a stopped swap is put back first, then the new release goes in [$($r.Lines -join ' | ')]"
+    # The extra enemy files (hookshot\enemies-extra -> tools\ootrr\extra-behaviors): in only with the pin's
+    # extra_behaviors=1 and an enemy file; changed ones replace the folder and say so (ExtraHad / Extra); out without the line.
+    $ex = Join-Path $ig 'tools\ootrr\extra-behaviors'; $exPin = Join-Path $ik 'hookshot\OOTRR.txt'; $exPinWas = [System.IO.File]::ReadAllText($exPin)
+    $exExe = Join-Path $ig 'tools\ootrr\ootrr.exe'
+    Write-File (Join-Path $ik 'hookshot\enemies-extra\multiplayer.schema.json') '{}'
+    Write-File (Join-Path $ik 'hookshot\enemies-extra\cards\gate.json') '{}'
+    Write-File $exPin "$($exPinWas)extra_behaviors=1`n"
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.ExtraHad -ceq '' -and $r.Extra -ceq '' -and -not (Test-Path -LiteralPath $ex) -and (Get-KitExtraBehaviors $exExe) -eq '') 'extra enemy files: none in the kit -> no folder'
+    Write-File (Join-Path $ik 'hookshot\enemies-extra\001-gohma.json') '{"a": 1}'
+    Write-File $exPin $exPinWas
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.Extra -ceq '' -and -not (Test-Path -LiteralPath $ex)) 'extra enemy files: a pin without extra_behaviors=1 -> not put in (as before)'
+    Write-File $exPin "$($exPinWas)extra_behaviors=1`n"
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.ExtraHad -ceq '' -and $r.Extra -match '^001-gohma\.json [0-9a-f]{64}\ncards/gate\.json ' -and (Test-Path -LiteralPath (Join-Path $ex 'cards\gate.json')) -and
+           (Get-KitExtraBehaviors $exExe) -eq $ex) "extra enemy files: extra_behaviors=1 -> in, beside ootrr.exe [$($r.Lines -join ' | ')]"
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.Extra -and $r.ExtraHad -ceq $r.Extra) 'extra enemy files: the same again -> unchanged'
+    Write-File (Join-Path $ik 'hookshot\enemies-extra\001-gohma.json') '{"a": 2}'
+    Remove-Item -LiteralPath (Join-Path $ik 'hookshot\enemies-extra\cards') -Recurse -Force
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.Extra -and $r.ExtraHad -cne $r.Extra -and -not (Test-Path -LiteralPath (Join-Path $ex 'cards')) -and
+           (Get-Content -Raw -LiteralPath (Join-Path $ex '001-gohma.json')).Trim() -eq '{"a": 2}') 'extra enemy files: a new kit''s ones replace the folder, told by ExtraHad / Extra'
+    $hold = [System.IO.File]::Open((Join-Path $ex '001-gohma.json'), 'Open', 'Read', 'None')
+    Write-File (Join-Path $ik 'hookshot\enemies-extra\001-gohma.json') '{"a": 3}'
+    try { $bad = Set-KitExtraBehaviors (Join-Path $ik 'hookshot\enemies-extra') (Join-Path $ig 'tools\ootrr') $true } finally { $hold.Close() }
+    Check ($bad -and (Get-Content -Raw -LiteralPath (Join-Path $ex '001-gohma.json')).Trim() -eq '{"a": 2}' -and -not (Test-Path -LiteralPath "$ex.new")) "extra enemy files: a held file keeps the folder, says why [$bad]"
+    Write-File $exPin $exPinWas
+    $r = Install-KitOotrr $ik $ig
+    Check ($r.Ok -and $r.ExtraHad -and $r.Extra -ceq '' -and -not (Test-Path -LiteralPath $ex)) 'extra enemy files: the line gone -> the folder goes'
     # Offline with no zip here: no try, the old one kept, said.
     $offWas = $env:OOT_COOP_OFFLINE; $env:OOT_COOP_OFFLINE = '1'
     Write-File (Join-Path $ik 'hookshot\OOTRR.txt') "# pin`nrelease=v0.8.0`nurl=https://example.invalid/ootrr`nwindows=OOTRR-none.zip`nwindows_sha256=$('0' * 64)`n"
@@ -1446,13 +1529,13 @@ try {
         $tabJson = Join-Path $nMod 'coop_puppet.json'
         if (-not (Test-Path -LiteralPath $tabJson)) {
             $noTool = Join-Path $ck 'no-tool'
-            Write-File $tabJson '{"sound": true, "tunics_off": true, "charsel_native": ["RSDB/UIScreen.Product.111.rstbl.byml.zs"]}'
+            Write-File $tabJson '{"sound": true, "hud_icons": 0, "tunics_off": true, "charsel_native": ["RSDB/UIScreen.Product.111.rstbl.byml.zs"]}'
             Check ((Get-PuppetPackHint $tabJson $noTool) -match "with co-op's own Characters tab while Character Select's own is in mods now") "row 530: a pack made before he came: made again [$(Get-PuppetPackHint $tabJson $noTool)]"
-            Write-File $tabJson '{"sound": true, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": false}'
+            Write-File $tabJson '{"sound": true, "hud_icons": 0, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": false}'
             Check ($null -eq (Get-PuppetPackHint $tabJson $noTool)) "row 530: a pack made for his tab: nothing said [$(Get-PuppetPackHint $tabJson $noTool)]"
             Remove-Item -LiteralPath $csExefs -Force
             Check ((Get-PuppetPackHint $tabJson $noTool) -match "for Character Select's Characters tab, which is not in mods any more") "row 530: his code gone: made again with ours [$(Get-PuppetPackHint $tabJson $noTool)]"
-            Write-File $tabJson '{"sound": true, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": true}'
+            Write-File $tabJson '{"sound": true, "hud_icons": 0, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": true}'
             Check ($null -eq (Get-PuppetPackHint $tabJson $noTool)) 'row 530: ours wanted but not made (this game): nothing said, no loop'
             Remove-Item -LiteralPath $tabJson -Force
         } else { Remove-Item -LiteralPath $csExefs -Force }
@@ -1465,7 +1548,7 @@ try {
         Write-File (Join-Path $v4Cs 'exefs\E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348.ips') 'his'
         Write-File (Join-Path $v4 'profile.json') '{"v": 1, "mods": [{"id": "local/OoT CS", "path": "mods/OoT CS", "on": false}]}'
         $v4Json = Join-Path $v4 'mods\coop-puppet\coop_puppet.json'
-        Write-File $v4Json '{"sound": true, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": true}'
+        Write-File $v4Json '{"sound": true, "hud_icons": 0, "tunics_off": true, "charsel_native": [], "charsel_native_wanted": true}'
         Check ((Get-KitWantedNativeTab $v4Json) -eq 'own') "row 530: Longshot 4, his code switched off in profile.json: ours wanted [$(Get-KitWantedNativeTab $v4Json)]"
         Check ($null -eq (Get-PuppetPackHint $v4Json (Join-Path $ck 'no-tool'))) "row 530: Longshot 4, a pack made with him off: nothing said, no remake loop [$(Get-PuppetPackHint $v4Json (Join-Path $ck 'no-tool'))]"
         Write-File (Join-Path $v4 'profile.json') '{"v": 1, "mods": [{"id": "local/OoT CS", "path": "mods/OoT CS", "on": true}]}'
@@ -1505,7 +1588,7 @@ try {
         Check ((Get-KitCharacterSelectFileHash $pm 'OoT Character Select' $blRel) -eq $blSha) 'Character Select voices: the hash of the mod''s sound lists in mods'
         Check ((Get-KitCharacterSelectFileHash $pm 'OoT Character Select' '../characters.json') -eq '') 'Character Select voices: a path out of romfs is refused'
         Check ((Get-KitCharacterSelectFileHash $pm '..' $blRel) -eq '') 'Character Select voices: a mod name out of mods is refused'
-        $pmJson = { param($sha) '{"actors": [], "sound": true, "tunics": {}, "tunics_off": true, "characters": {"mod": "OoT Character Select", "numbers": {"5": 7}, "variants": {"5": ["Child", "Adult"]}, "colours": {"offset": 62574416, "head": "fd7bbfa9000100b40b2c40b96b1d0051"}, "barslist": {"file": "' + $blRel + '", "sha256": "' + $sha + '", "voices": true}}}' }
+        $pmJson = { param($sha) '{"actors": [], "sound": true, "hud_icons": 0, "tunics": {}, "tunics_off": true, "characters": {"mod": "OoT Character Select", "numbers": {"5": 7}, "variants": {"5": ["Child", "Adult"]}, "colours": {"offset": 62574416, "head": "fd7bbfa9000100b40b2c40b96b1d0051"}, "barslist": {"file": "' + $blRel + '", "sha256": "' + $sha + '", "voices": true}}}' }
         Write-File $pm (& $pmJson $blSha)
         Check ($null -eq (Get-PuppetPackHint $pm (Join-Path $ck 'no-tool'))) "Character Select voices: the same sound lists: nothing said [$(Get-PuppetPackHint $pm (Join-Path $ck 'no-tool'))]"
         # fix-puppet-voices-0144: the start merge wrote the pack's lists into his file and kept his own in
@@ -1527,6 +1610,25 @@ try {
         Write-File (Join-Path $cm '_off\characters.json') $csJsonN
         Write-File (Join-Path $cm '_off\romfs\Model\Player_Adult_C006.Player_Adult.bfres.zs') 'm'
         Check ((Get-KitCharacterSelectSeen $pm) -eq $seenFull) 'Character Select seen: a folder starting with _ is skipped (the game skips it)'
+        # Rows 2095-2097: his release zip extracted into mods (<zip folder>\mods\OoT Character Select): the game finds it
+        # there, so the key, the tab decision and his file hashes do too (the pack tool's character_select_folders).
+        $nm = Join-Path $ck 'nested-cs\mods'
+        $npm = Join-Path $nm 'contents\0400486024DEC000\coop-puppet\coop_puppet.json'
+        $nDir = Join-Path $nm 'CS-v9\mods\OoT Character Select'
+        Write-File (Join-Path $nDir 'characters.json') $csJsonN
+        Write-File (Join-Path $nDir 'romfs\Model\Player_Adult_C006.Player_Adult.bfres.zs') 'm'
+        Write-File (Join-Path $nm '_old\mods\X\romfs\a') 'm'
+        Write-File (Join-Path $nm 'contents\0400486024DEC000\coop-puppet\romfs\a') 'm'
+        Check ((@(Get-KitCharacterSelectDirs $nm $false) -join '|') -ceq 'CS-v9|_old|contents|CS-v9/mods/OoT Character Select') "Character Select dirs: the top folders, then mod folders deeper down (none under _ or contents) [$(@(Get-KitCharacterSelectDirs $nm $false) -join '|')]"
+        Check ((Get-KitCharacterSelectSeen $npm -Folder) -eq $nDir) 'Character Select seen: one folder deep in its zip folder'
+        Check ("$(Get-KitCharacterSelectSeen $npm)".StartsWith('CS-v9/mods/OoT Character Select|')) "Character Select seen: the nested name as the pack tool records it [$(Get-KitCharacterSelectSeen $npm)]"
+        Check (Test-KitCharselNative $npm) 'Character Select nested, no code patch of his: co-op tab'
+        Write-File (Join-Path $nDir 'exefs\E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348.ips') 'IPS32EEOF'
+        Check (-not (Test-KitCharselNative $npm)) 'Character Select nested with his code patch: his tab'
+        Write-File (Join-Path $nDir "romfs\$blRel") 'lists'
+        Check ((Get-KitCharacterSelectFileHash $npm 'CS-v9/mods/OoT Character Select' $blRel) -eq $blSha) 'Character Select voices: the hash of a nested mod''s sound lists'
+        Check ((Get-KitCharacterSelectFileHash $npm 'CS-v9/../..' $blRel) -eq '') 'Character Select voices: a nested mod name out of mods is refused'
+        Remove-Item -LiteralPath (Join-Path $ck 'nested-cs') -Recurse -Force
         # v0.2.2: the pin's tool_folder (the zip's build-from-your-game) makes the game-derived files from the game's RomFS with the
         # kit's Python (a junction to a real Python here; skipped without one). A fake player.py writes Model\Made_By_Tool.bin
         # holding its arguments, warns on stderr, and exits 1 when FAIL_TOOL is in its folder.
@@ -1755,6 +1857,23 @@ exit 0
     $ba = @((Get-Content -LiteralPath (Join-Path $hk 'v4-build-args.txt') -TotalCount 1) -split '\|')
     Check ($lines.Count -eq 1 -and $lines[0] -match 'built again' -and (Get-Content -Raw -LiteralPath (Join-Path $v4m "randomizer-AB\$rst")).Trim() -eq 'new' -and
            $ba[2] -eq $v4nup -and $ba[3] -eq (Join-Path $v4m 'oot-remake-randomizer\_seed-build') -and $ba[4] -eq 'randomizer-AB') "rando seeds v4: built again in profile\mods from the .nup [$($ba -join ' ')] [$($lines -join ' | ')]"
+    Check ($ba.Count -eq 7) 'rando seeds v4: no extra enemy files beside OOTRR -> the build arguments as before'
+    # The extra enemy files beside the OOTRR that builds go into the build; other ones than before: the seeds go
+    # (-Enemies: the same world made again), a kept one stays as it is, one with no seed file here is kept and said.
+    Write-File (Join-Path $hk 'extra-behaviors\001-gohma.json') '{}'
+    Write-File (Join-Path $v4m 'randomizer-AB\coop-seed-tables.txt') 'other tables'
+    $env:FAKE_BUILD_ARGS = Join-Path $hk 'v4-build-args2.txt'
+    try { $lines = @(Update-KitRandoSeeds $v4h $fake $v4m $v4nup) } finally { $env:FAKE_BUILD_ARGS = ''; Remove-Item -LiteralPath (Join-Path $hk 'extra-behaviors') -Recurse -Force }
+    $ba = @((Get-Content -LiteralPath (Join-Path $hk 'v4-build-args2.txt') -TotalCount 1) -split '\|')
+    Check ($lines.Count -eq 1 -and $ba.Count -eq 9 -and $ba[7] -eq '--extra-behaviors' -and $ba[8] -eq (Join-Path $hk 'extra-behaviors')) "rando seeds v4: the extra enemy files go into the build [$($ba -join ' ')]"
+    $xm = Join-Path $hk 'extra-mods'
+    foreach ($s in 'randomizer-GO', 'randomizer-KE', 'randomizer-NF') { Write-File (Join-Path $xm "$s\coop-seed.txt") 'W'; Write-File (Join-Path $xm "$s\coop-rando.txt") 'default' }
+    foreach ($s in 'randomizer-GO', 'randomizer-KE') { Write-File (Join-Path $xm "oot-remake-randomizer\$s.ootrr") '{}' }
+    Write-File (Join-Path $xm 'randomizer-KE\coop-seed-kept.txt') 'note'
+    $lines = @(Remove-KitRandoSeeds 'unused' 'v1' 'v1' $xm $null -Enemies)
+    Check ($lines.Count -eq 2 -and ($lines -join ' ') -match 'randomizer-GO removed for the new extra enemy files: .*the same world' -and ($lines -join ' ') -match 'randomizer-NF kept' -and
+           -not (Test-Path -LiteralPath (Join-Path $xm 'randomizer-GO')) -and (Get-Content -Raw -LiteralPath (Join-Path $xm 'randomizer-KE\coop-seed-kept.txt')).Trim() -eq 'note' -and
+           (Test-Path -LiteralPath (Join-Path $xm 'randomizer-NF\coop-seed-kept.txt'))) "rando seeds: new extra enemy files [$($lines -join ' | ')]"
     # Row 474: a host's tab seed copied by hand (coop-rando.txt, settings.txt, spoiler.txt; no seed file in this PC's
     # control folder), older than the pack. Made again from its settings string + word only when proven the same world.
     $cpName = 'randomizer-N8B-full_open-e0f7'
@@ -2196,6 +2315,14 @@ try {
     $lexe = Join-Path $lt 'Squadala.exe'
     & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $release 'launcher\build-launcher.ps1') -Out $lexe -Release 'v0.15.0' | Out-Null
     Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $lexe) -and ([Diagnostics.FileVersionInfo]::GetVersionInfo($lexe).FileVersion -eq '0.15.0.0')) 'launcher: build-launcher.ps1 builds Squadala.exe (version from the tag)'
+    # fix-launcher-av-0152: anyone can build the published exe again (the same bytes, in another folder), and it says what it is.
+    $lagain = Join-Path $sk 'launcher-again\Squadala.exe'
+    # (two builds in one PowerShell: the second one must work as well)
+    & $ps -NoProfile -ExecutionPolicy Bypass -Command "& '$release\launcher\build-launcher.ps1' -Out '$lagain' -Release 'v0.15.0-test'; & '$release\launcher\build-launcher.ps1' -Out '$lagain' -Release 'v0.15.0'" | Out-Null
+    Check ($LASTEXITCODE -eq 0 -and (Get-FileHash -LiteralPath $lagain).Hash -eq (Get-FileHash -LiteralPath $lexe).Hash) 'launcher: built twice, Squadala.exe has the same bytes'
+    $lvi = [Diagnostics.FileVersionInfo]::GetVersionInfo($lexe)
+    Check ($lvi.CompanyName -eq 'dauro' -and $lvi.ProductName -eq 'Squadala' -and $lvi.LegalCopyright -match 'GPL-3\.0' -and $lvi.Comments -match 'github\.com/daurosk/oot-remake-multiplayer') "launcher: the exe's details name its maker, licence and source [$($lvi.CompanyName) | $($lvi.LegalCopyright) | $($lvi.Comments)]"
+    Remove-Item -LiteralPath (Split-Path -Parent $lagain) -Recurse -Force -ErrorAction SilentlyContinue
     function Invoke-Launcher([string]$Exe, [string]$Arguments) {
         $si = New-Object System.Diagnostics.ProcessStartInfo $Exe, $Arguments
         $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
@@ -2204,7 +2331,7 @@ try {
         return @($p.ExitCode, $o.Trim())
     }
     $lcmd = if ($env:ComSpec -and (Test-Path -LiteralPath $env:ComSpec)) { $env:ComSpec } else { Join-Path ([Environment]::SystemDirectory) 'cmd.exe' }
-    foreach ($b in @(@('play', 'Start Squadala.bat'), @('local', 'Start Squadala Local Co-op.bat'), @('update', 'Tools\Update.bat'), @('report', 'collect-logs.cmd'))) {
+    foreach ($b in @(@('play', 'Start Squadala.bat'), @('local', 'Start Squadala Local Co-op.bat'), @('update', 'Tools\Update.bat'), @('report', 'Squadala files\scripts\player-report.cmd'), @('logs', 'collect-logs.cmd'))) {
         $lr = Invoke-Launcher $lexe "--print $($b[0])"
         Check ($lr[0] -eq 0 -and $lr[1] -eq "$lcmd /d /c """"$lt\$($b[1])""""") "launcher: $($b[0]) runs ""$($b[1])"" with cmd.exe in the kit [$($lr[1])]"
     }
@@ -2217,6 +2344,371 @@ try {
     Copy-Item -LiteralPath $lexe -Destination "$lz\Squadala.exe"
     $lr = Invoke-Launcher "$lz\Squadala.exe" '--print play'
     Check ($lr[0] -eq 1 -and $lr[1] -match 'still inside its zip file') "launcher: a copy outside its kit (zip temp) starts nothing and says to unzip [$($lr[1])]"
+    # design-launcher-session-ui phase 1: the Player page's values are the game's OWN lines (the kit's coop-options.ini color and
+    # LICHII_COOP_VOICE, the game's coop.ini name), read (--get) and saved (--set, the page's own code) by the game's rules: the
+    # active line, else the first commented line of that key, else a new last line; every other line and the line ends kept;
+    # nothing saved while a game runs or for a value the game would not take. --shot draws each page at 100 to 200%
+    # without showing it and names every text that does not fit. None of them starts anything or writes launcher-ok.txt.
+    $lopt = Join-Path $k 'coop-options.ini'
+    $loptHad = if (Test-Path -LiteralPath $lopt) { [System.IO.File]::ReadAllBytes($lopt) } else { $null }
+    $lhome = Join-Path $sk 'launcher-home'
+    $lcoop = "$lhome\profile\squadala\coop.ini"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lcoop), "$lhome\longshot-9\squadala", "$sk\launcher-shots" | Out-Null
+    $lenvHad = @{}; foreach ($n in 'SQUADALA_HOME', 'OOT_COOP_LAUNCHER_GAME', 'OOT_COOP_LAUNCHER_SCALE', 'OOT_COOP_LAUNCHER_UNSEEN', 'OOT_COOP_LAUNCHER_STAMP_MS', 'OOT_COOP_LAUNCHER_CLIP_FILE', 'OOT_COOP_LAUNCHER_GAME_AFTER', 'OOT_COOP_LAUNCHER_DESK', 'STUB_SEED', 'STUB_SECONDS', 'STUB_EXIT') { $lenvHad[$n] = [Environment]::GetEnvironmentVariable($n) }
+    try {
+        $env:SQUADALA_HOME = $lhome; $env:OOT_COOP_LAUNCHER_GAME = '0'
+        [System.IO.File]::WriteAllText($lopt, "# top comment`r`n# color = blue`r`npvp = on`r`n# LICHII_COOP_VOICE=open`r`nlocal_players = 3`r`nlocal_layout = monitors`r`n")
+        [System.IO.File]::WriteAllText($lcoop, "port = 27510`nname = Goron-4821`n")
+        $lr = Invoke-Launcher $lexe '--get'
+        $lg = @{}; foreach ($line in ($lr[1] -split "\r?\n")) { $i = $line.IndexOf('='); if ($i -gt 0) { $lg[$line.Substring(0, $i)] = $line.Substring($i + 1) } }
+        Check ($lr[0] -eq 0 -and $lg['name'] -eq 'Goron-4821' -and $lg['color'] -eq '' -and $lg['voice'] -eq 'off' -and $lg['voice_key'] -eq 'V' -and $lg['options'] -ieq $lopt -and
+            $lg['coop'] -ieq $lcoop -and $lg['game'] -eq '0' -and $lg['local'] -eq 'Last setup: 3 players, a monitor each.') "launcher page: --get reads the name from the game's coop.ini, colour, voice and the local setup from the kit's coop-options.ini [$($lr[1] -replace '\r?\n', ' | ')]"
+        $lr = Invoke-Launcher $lexe '--set color Purple'
+        $lr2 = Invoke-Launcher $lexe '--set voice ptt'
+        Check ($lr[0] -eq 0 -and $lr[1] -eq 'saved' -and $lr2[0] -eq 0 -and (Read-File $lopt) -ceq "# top comment`r`ncolor = purple`r`npvp = on`r`nLICHII_COOP_VOICE=ptt`r`nlocal_players = 3`r`nlocal_layout = monitors`r`n") "launcher page: colour and voice go into their commented lines as the game writes them, every other line and CRLF kept [$((Read-File $lopt) -replace '\r?\n', ' | ')]"
+        $lr = Invoke-Launcher $lexe '--get'
+        Check ($lr[1] -match '(?m)^color=purple\r?$' -and $lr[1] -match '(?m)^voice=ptt\r?$') 'launcher page: what was saved is read back'
+        $lr = Invoke-Launcher $lexe '--set color ""'
+        $lr2 = Invoke-Launcher $lexe '--set voice off'
+        Check ($lr[0] -eq 0 -and $lr2[0] -eq 0 -and (Read-File $lopt) -ceq "# top comment`r`n# color = purple`r`npvp = on`r`nLICHII_COOP_VOICE=off`r`nlocal_players = 3`r`nlocal_layout = monitors`r`n") "launcher page: By player number comments the colour line out, voice off is LICHII_COOP_VOICE=off (as the game's own rows) [$((Read-File $lopt) -replace '\r?\n', ' | ')]"
+        $lr = Invoke-Launcher $lexe '--set name "Deku Scrub 7"'
+        Check ($lr[0] -eq 0 -and (Read-File $lcoop) -ceq "port = 27510`nname = Deku Scrub 7`n") "launcher page: the name goes into the game's coop.ini name line, its LF line ends kept [$((Read-File $lcoop) -replace '\r?\n', ' | ')]"
+        $lwas = (Read-File $lopt) + (Read-File $lcoop)
+        $lbad = @()
+        foreach ($a in '--set name ""', '--set name "seventeen letters"', '--set color mauve', '--set voice loud', '--set speed 9') { $lr = Invoke-Launcher $lexe $a; if ($lr[0] -eq 0 -or $lr[1] -eq 'saved') { $lbad += $a } }
+        $env:OOT_COOP_LAUNCHER_GAME = '1'
+        foreach ($a in '--set name Bo', '--set color red', '--set voice open') { $lr = Invoke-Launcher $lexe $a; if ($lr[0] -ne 1 -or $lr[1] -notmatch 'A game is running') { $lbad += "game runs: $a" } }
+        $env:OOT_COOP_LAUNCHER_GAME = '0'
+        Check ($lbad.Count -eq 0 -and ((Read-File $lopt) + (Read-File $lcoop)) -ceq $lwas) "launcher page: a value the game would not take, and any value while a game runs, is refused and nothing is written [$($lbad -join '; ')]"
+        [System.IO.File]::WriteAllText($lopt, "color = #FF8020 # mine`nLICHII_COOP_VOICE_KEY=b`nLICHII_COOP_VOICE=1`n")
+        $lr = Invoke-Launcher $lexe '--get'
+        Check ($lr[1] -match '(?m)^color=#FF8020\r?$' -and $lr[1] -match '(?m)^voice=ptt\r?$' -and $lr[1] -match '(?m)^voice_key=B\r?$' -and $lr[1] -match '(?m)^local=No setup is saved yet') "launcher page: a hand-written colour is shown as written, an older voice 1 is push to talk, its key [$($lr[1] -replace '\r?\n', ' | ')]"
+        # The game's coop.ini place: the profile's first, else the program folder's (install.json version_dir); none: no name.
+        # Files other hands touched: a UTF-8 mark, a key set twice, a file another program has open for writing (read, never taken
+        # for an empty one) or holds alone (refused, nothing lost), a read-only one, bytes that are no UTF-8; names the game reads back.
+        $lutf = New-Object System.Text.UTF8Encoding $true
+        [System.IO.File]::WriteAllText($lopt, "color = red`r`npvp = on`r`ncolor = blue`r`n", $lutf)
+        $lr = Invoke-Launcher $lexe '--set color green'
+        Check ($lr[0] -eq 0 -and [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($lopt)) -ceq "color = green`r`npvp = on`r`n# color = blue`r`n") "launcher page: a UTF-8 mark and a key set twice are saved as the game saves them [$((Read-File $lopt) -replace '\r?\n', ' | ')]"
+        $lh = New-Object System.IO.FileStream $lopt, 'Open', 'ReadWrite', 'ReadWrite, Delete'
+        try { $lr = Invoke-Launcher $lexe '--set color pink' } finally { $lh.Dispose() }
+        Check ($lr[0] -eq 0 -and (Read-File $lopt) -ceq "color = pink`r`npvp = on`r`n# color = blue`r`n") "launcher page: a file another program has open for writing keeps its other lines [$($lr[1])] [$((Read-File $lopt) -replace '\r?\n', ' | ')]"
+        $lh = New-Object System.IO.FileStream $lopt, 'Open', 'ReadWrite', 'None'
+        try { $lr = Invoke-Launcher $lexe '--set color cyan' } finally { $lh.Dispose() }
+        Check ($lr[0] -eq 1 -and $lr[1] -match '^Could not save coop-options\.ini' -and (Read-File $lopt) -ceq "color = pink`r`npvp = on`r`n# color = blue`r`n") "launcher page: a file another program holds alone is not saved, and said [$($lr[1])]"
+        Set-ItemProperty -LiteralPath $lopt -Name IsReadOnly -Value $true
+        try { $lr = Invoke-Launcher $lexe '--set color cyan' } finally { Set-ItemProperty -LiteralPath $lopt -Name IsReadOnly -Value $false }
+        Check ($lr[0] -eq 0 -and (Read-File $lopt) -ceq "color = cyan`r`npvp = on`r`n# color = blue`r`n") "launcher page: a read-only file is saved, as the game does [$($lr[1])]"
+        $lmutex = New-Object System.Threading.Mutex $false, 'Local\Squadala-launcher-start'
+        try { $lr = Invoke-Launcher $lexe '--set color red' } finally { $lmutex.Dispose() }
+        Check ($lr[0] -eq 1 -and $lr[1] -match 'is starting' -and (Read-File $lopt) -match '(?m)^color = cyan') "launcher page: nothing is saved while another Squadala window's start runs [$($lr[1])]"
+        $lheld = Enter-KitStartLock $k
+        try { $lr = Invoke-Launcher $lexe '--set color red' } finally { if ($lheld) { $lheld.ReleaseMutex(); $lheld.Dispose() } }
+        Check ($null -ne $lheld -and $lr[0] -eq 1 -and $lr[1] -match 'is starting' -and (Read-File $lopt) -match '(?m)^color = cyan') "launcher page: nothing is saved while Start Squadala.bat itself runs (its start lock) [$($lr[1])]"
+        $lnames = @()
+        $lkana = -join [char[]](0x30EA, 0x30F3, 0x30AF)
+        foreach ($head in [byte[]]@(), [byte[]](0x23, 0x20, 0xE9, 0x0A)) {
+            foreach ($n in $lkana, '#1 = "Zo;ra"') {
+                [System.IO.File]::WriteAllBytes($lcoop, [byte[]]($head + [System.Text.Encoding]::ASCII.GetBytes("name = x`n")))
+                $lr = Invoke-Launcher $lexe ('--set name "' + $n.Replace('"', '\"') + '"')
+                $want = [byte[]]($head + [System.Text.Encoding]::UTF8.GetBytes("name = $n`n"))
+                if ($lr[0] -ne 0 -or [BitConverter]::ToString([System.IO.File]::ReadAllBytes($lcoop)) -ne [BitConverter]::ToString($want)) { $lnames += "$n ($($head.Count)): $($lr[1])" }
+            }
+        }
+        $lwas = Read-File $lcoop
+        foreach ($n in 'Link #1', 'Link ;)') { $lr = Invoke-Launcher $lexe "--set name ""$n"""; if ($lr[0] -ne 1 -or (Read-File $lcoop) -cne $lwas) { $lnames += "$($n): $($lr[1])" } }
+        Check ($lnames.Count -eq 0) "launcher page: a name with other letters, quotes, = or # is UTF-8 in the file, one the game would read back shorter is refused [$($lnames -join '; ')]"
+        Remove-Item -LiteralPath $lcoop -Force
+        $lr = Invoke-Launcher $lexe '--set name Bo'
+        $lr2 = Invoke-Launcher $lexe '--get'
+        Check ($lr[0] -eq 1 -and $lr[1] -match 'first start' -and $lr2[1] -match '(?m)^coop=\r?$' -and -not (Test-Path -LiteralPath $lcoop)) "launcher page: no coop.ini yet (the game never started): the name is not saved and no file is made [$($lr[1])]"
+        [System.IO.File]::WriteAllText("$lhome\install.json", (@{ version_dir = "$lhome\longshot-9"; kit = $k } | ConvertTo-Json))
+        [System.IO.File]::WriteAllText("$lhome\longshot-9\squadala\coop.ini", "name = Zora-1`r`n")
+        $lr = Invoke-Launcher $lexe '--set name Bo'
+        Check ($lr[0] -eq 0 -and (Read-File "$lhome\longshot-9\squadala\coop.ini") -ceq "name = Bo`r`n") "launcher page: without a profile coop.ini the name is the program folder's (install.json version_dir) [$($lr[1])]"
+        Check (@(Get-ChildItem -LiteralPath $k, "$lhome\longshot-9\squadala" -Filter '*.launcher-new' -ErrorAction SilentlyContinue).Count -eq 0) 'launcher page: no half-written file is left beside the settings'
+        $lr = Invoke-Launcher $lexe '--print local 3'
+        Check ($lr[0] -eq 0 -and $lr[1] -eq "$lcmd /d /c """"$lt\Start Squadala Local Co-op.bat"" 3""") "launcher: Local co-op with 3 players chosen runs ""Start Squadala Local Co-op.bat"" 3 [$($lr[1])]"
+        Add-Type -AssemblyName System.Drawing
+        $lshots = @(); $lnodesk = ''
+        foreach ($scale in 100, 125, 150, 175, 200) {
+            $env:OOT_COOP_LAUNCHER_SCALE = "$scale"
+            foreach ($pg in 'play', 'host', 'hostpublic', 'hosthv', 'hosttrial', 'hostcode', 'hoststarting', 'join', 'joinasking', 'joinnone', 'joinsilent', 'joinold', 'joinwild', 'joinstarting', 'local', 'localfour', 'localloading', 'localfailed', 'player', 'kit', 'rando', 'randomaking', 'randoready', 'randofailed', 'randooff', 'randoblocked', 'seedmore', 'starting', 'focus', 'hover') {
+                $png = "$sk\launcher-shots\$pg-$scale.png"
+                $lr = Invoke-Launcher $lexe "--shot $pg ""$png"""
+                if ($lr[0] -eq 4) { $lnodesk = $lr[1]; continue }
+                $size = ''
+                if (Test-Path -LiteralPath $png) { $img = [System.Drawing.Image]::FromFile($png); $size = "$($img.Width)x$($img.Height)"; $img.Dispose() }
+                if ($lr[0] -ne 0 -or $lr[1] -match 'cut:' -or $size -ne "$(960 * $scale / 100)x$(600 * $scale / 100)") { $lshots += "$pg $scale%: exit $($lr[0]) $size $($lr[1] -replace '\r?\n', ' | ')" }
+            }
+        }
+        if ($lnodesk) { Write-Host "SKIP launcher window pictures: $lnodesk" }
+        Check ($lshots.Count -eq 0) "launcher window: every page is drawn at 100 to 200% with no text cut (960x600 at 100%: fits 1280x720) [$($lshots -join '; ')]"
+        # design-launcher-look2: the Host page's rows are the game's own coop-options.ini lines (--set runs the page's own code):
+        # one game mode at a time, who can join (a public game gets a room name), the players, the room, approve joins (its own
+        # line for a public game), and Trial of Courage's arena, kit and shrines. Other lines and the line ends stay.
+        [System.IO.File]::WriteAllText($lopt, "# top comment`r`n# race = on`r`npvp = on`r`n")
+        $lset = @()
+        function Get-LauncherValues { $r = Invoke-Launcher $lexe '--get'; $g = @{}; foreach ($line in ($r[1] -split "\r?\n")) { $i = $line.IndexOf('='); if ($i -gt 0) { $g[$line.Substring(0, $i)] = $line.Substring($i + 1) } }; return $g }
+        function Set-LauncherValue([string]$What, [string]$Value) { $r = Invoke-Launcher $lexe "--set $What ""$Value"""; return ($r[0] -eq 0 -and $r[1] -eq 'saved') }
+        $lg = Get-LauncherValues
+        if ("$($lg['mode'])|$($lg['who'])|$($lg['players'])|$($lg['room'])|$($lg['approve'])|$($lg['arena'])|$($lg['kit'])|$($lg['shrines'])" -cne 'normal|friends|4||off|||on') { $lset += "defaults: $($lg['mode'])|$($lg['who'])|$($lg['players'])|$($lg['room'])|$($lg['approve'])|$($lg['arena'])|$($lg['kit'])|$($lg['shrines'])" }
+        if (-not (Set-LauncherValue 'mode' 'race') -or (Read-File $lopt) -cne "# top comment`r`nrace = on`r`npvp = on`r`n") { $lset += "race: $((Read-File $lopt) -replace '\r?\n', '|')" }
+        if (-not (Set-LauncherValue 'mode' 'hv') -or (Read-File $lopt) -cne "# top comment`r`n# race = on`r`npvp = on`r`nheroes_villains = on`r`n" -or (Get-LauncherValues)['mode'] -cne 'hv') { $lset += "hv: $((Read-File $lopt) -replace '\r?\n', '|')" }
+        if (-not (Set-LauncherValue 'mode' 'trial') -or (Read-File $lopt) -cne "# top comment`r`n# race = on`r`npvp = on`r`n# heroes_villains = on`r`n") { $lset += "trial (no line of its own: the others off): $((Read-File $lopt) -replace '\r?\n', '|')" }
+        [void](Set-LauncherValue 'who' 'public'); $lg = Get-LauncherValues
+        if ($lg['who'] -cne 'public' -or $lg['room'] -notmatch '^[a-z]+-\d{4}$' -or $lg['approve'] -cne 'on' -or (Read-File $lopt) -notmatch '(?m)^public_game = on\r$') { $lset += "public: who $($lg['who']) room $($lg['room']) approve $($lg['approve'])" }
+        if (-not (Set-LauncherValue 'approve' 'off') -or (Read-File $lopt) -notmatch '(?m)^public_approve_joins = off\r$' -or (Read-File $lopt) -match '(?m)^approve_joins') { $lset += 'approve off of a public game is public_approve_joins = off' }
+        [void](Set-LauncherValue 'who' 'friends'); $lg = Get-LauncherValues
+        if ($lg['who'] -cne 'friends' -or $lg['approve'] -cne 'off' -or (Read-File $lopt) -notmatch '(?m)^# public_game = on\r$') { $lset += "friends: who $($lg['who']) approve $($lg['approve'])" }
+        if (-not (Set-LauncherValue 'approve' 'on') -or (Read-File $lopt) -notmatch '(?m)^approve_joins = on\r$') { $lset += 'approve on of a private game is approve_joins = on' }
+        if (-not (Set-LauncherValue 'players' '16') -or (Read-File $lopt) -notmatch '(?m)^max_players = 16\r$') { $lset += 'players 16' }
+        if (-not (Set-LauncherValue 'room' 'my_room-1') -or (Read-File $lopt) -notmatch '(?m)^relay_room = my_room-1\r$') { $lset += 'room my_room-1' }
+        if (-not (Set-LauncherValue 'arena' 'HyruleField') -or -not (Set-LauncherValue 'kit' 'magic') -or -not (Set-LauncherValue 'shrines' 'off') -or (Read-File $lopt) -notmatch '(?m)^trial_arena = HyruleField\r\ntrial_kit = magic\r\ntrial_shrines = off\r$') { $lset += "trial rows: $((Read-File $lopt) -replace '\r?\n', '|')" }
+        $lg = Get-LauncherValues
+        if ("$($lg['players'])|$($lg['room'])|$($lg['approve'])|$($lg['arena'])|$($lg['kit'])|$($lg['shrines'])" -cne '16|my_room-1|on|HyruleField|magic|off') { $lset += "read back: $($lg['players'])|$($lg['room'])|$($lg['approve'])|$($lg['arena'])|$($lg['kit'])|$($lg['shrines'])" }
+        foreach ($scale in 100, 150, 200) { $env:OOT_COOP_LAUNCHER_SCALE = "$scale"; $lr = Invoke-Launcher $lexe "--shot hosttrial ""$sk\launcher-shots\hyrule-$scale.png"""; if ($lr[0] -notin 0, 4) { $lset += "Hyrule Field's hint at ${scale}%: $($lr[1])" } }
+        $lwas = Read-File $lopt
+        foreach ($a in '--set mode chaos', '--set who nobody', '--set players 1', '--set players 17', '--set players x', '--set room ab', '--set room "bad room"', '--set room abcdefghijklmnopqrstuvwxy', '--set approve maybe', '--set arena Moon', '--set kit axe', '--set shrines maybe') { $lr = Invoke-Launcher $lexe $a; if ($lr[0] -ne 1 -or $lr[1] -notmatch 'not saved' -or (Read-File $lopt) -cne $lwas) { $lset += "taken: $a [$($lr[1])]" } }
+        $env:OOT_COOP_LAUNCHER_GAME = '1'
+        foreach ($a in '--set mode race', '--set who public', '--set players 8', '--set room abc', '--set approve off', '--set arena ""', '--set kit sword', '--set shrines on') { $lr = Invoke-Launcher $lexe $a; if ($lr[0] -ne 1 -or $lr[1] -notmatch 'A game is running' -or (Read-File $lopt) -cne $lwas) { $lset += "game runs: $a [$($lr[1])]" } }
+        $env:OOT_COOP_LAUNCHER_GAME = '0'
+        if (-not (Set-LauncherValue 'arena' '') -or -not (Set-LauncherValue 'kit' '') -or -not (Set-LauncherValue 'shrines' 'on') -or (Read-File $lopt) -notmatch '(?m)^# trial_arena = HyruleField\r\n# trial_kit = magic\r\n# trial_shrines = off\r$') { $lset += "trial rows back to the game's own: $((Read-File $lopt) -replace '\r?\n', '|')" }
+        Check ($lset.Count -eq 0) "launcher Host page: mode, who can join, players, room, approve joins and Trial of Courage's arena, kit and shrines are the game's own lines; a value the game would not take, or a game that runs, saves nothing [$($lset -join '; ')]"
+        # Keyboard only: each page's Tab order, from the header to its main button.
+        $lr = Invoke-Launcher $lexe '--order'
+        $lord = @{}; foreach ($line in ($lr[1] -split "\r?\n")) { $i = $line.IndexOf(': '); if ($i -gt 0) { $lord[$line.Substring(0, $i)] = $line.Substring($i + 2) } }
+        if ($lr[0] -eq 4) { Write-Host "SKIP launcher Tab order: $($lr[1])" }
+        else {
+            Check ($lr[0] -eq 0 -and $lord['play'] -match '^\[Play\] \[Player\] \[Randomizer\] \[Kit and help\] \[You: .*\] \[Play\] \[Host a game\..*\] \[Join a game\..*\] \[Local co-op\..*\]$' -and
+                $lord['host'] -match '\[Back to Play\] \[Game mode: Normal\..*\] \[Who can join\] \[Players: .*\] \[Approve joins\] \[Host: start the game and host\]$' -and
+                $lord['join'] -match '\[Back to Play\] \[Code, room or address\] \[Paste from the clipboard\] \[Password\] \[Join: start the game and join\] \[Refresh the public games\] \[Public games, 1 of 6: Squadala.*\. Enter joins\]$' -and
+                $lord['local'] -match '\[Back to Play\] \[Number of players\] \[Layout\] .*\[Player 1: screen\] \[Player 1: full screen or window\] \[Player 1: controller\] \[Player 2: screen\] .*\[Start local co-op\]$' -and $lord['player'] -match '\[Name\] \[Tunic colour\] \[Voice chat\]$' -and $lord['kit'] -match '\[Update now\..*\[Desktop shortcut\.' -and
+                $lord['randomizer'] -match '\[Preset\] \[Settings: change\] \[Seed: .*\] \[Generate seed\] \[Play with this seed\] \[Randomizer\] \[Copy seed\] \[Copy settings string\] \[Advanced\]$' -and
+                $lord['seedmore'] -match '\[Back to Randomizer\] \[Settings string\] .*\[Open the spoiler log \(it spoils the seed\)\]$') "launcher window: Tab goes through each page in reading order and ends on its main button [$($lr[1] -replace '\r?\n', ' | ')]"
+        }
+        # The Randomizer page: a second Squadala.exe has the kit's module make the seed (hos_coop_rando_desk, tested in
+        # tests/hookshot/rando_desk_test.cpp); a stub stands for the module here. It keeps each request (STUB_SEED's folder), and
+        # a make waits for Cancel (mode "wait") or ends. --seed runs the page's own code, --seed-page presses the page's button.
+        $lseed = @(); $lseedAt = Get-Date; $lsd = Join-Path $sk 'seed-stub'; New-Item -ItemType Directory -Force -Path $lsd | Out-Null
+        try {
+            $lr = Invoke-Launcher $lexe '--seed show'
+            if ($lr[0] -ne 1 -or $lr[1] -notmatch '(?m)^text=The co-op module \(hookshot_coop\.dll\) of this kit is missing') { $lseed += "no module: $($lr[1])" }
+            $env:OOT_COOP_LAUNCHER_DESK = Join-Path $lsd 'desk.exe'; $env:STUB_SEED = $lsd
+            Add-Type -OutputType ConsoleApplication -OutputAssembly $env:OOT_COOP_LAUNCHER_DESK -TypeDefinition @'
+using System; using System.IO; using System.Collections.Generic; using System.Threading;
+public static class SeedStub {
+    public static int Main(string[] a) {
+        string dir = Environment.GetEnvironmentVariable("STUB_SEED"), mode = File.Exists(dir + "\\mode.txt") ? File.ReadAllText(dir + "\\mode.txt") : "";
+        var r = new Dictionary<string, string>();
+        foreach (string l in File.ReadAllLines(a[0])) { int i = l.IndexOf(" = "); r[l.Substring(0, i)] = l.Substring(i + 3); }
+        string act = r["action"], choices = "choice = default\tDefault\nchoice = easy\tEasy\n", none = "kind = none\npreset = easy\n";
+        if (act == "show") { File.WriteAllText(r["answer"], "state = read\n" + none + (mode == "blocked" ? "blocked = Press Play once.\n" : "") + choices); return 0; }
+        File.AppendAllText(dir + "\\asked.txt", act + "|" + r["seed"] + "|" + r["preset"] + "|" + r["settings"] + "\r\n");
+        File.WriteAllText(r["answer"], "state = working\nkind = making\nnow_seed = AB\nstep = 1\nseconds = 1\n" + choices);
+        for (int i = 0; mode == "wait" && i < 300; i++) { if (File.Exists(r["stop"])) { File.WriteAllText(r["answer"], "state = stopped\ntext = Stopped. Nothing was changed.\n" + none + choices); return 1; } Thread.Sleep(100); }
+        if (mode == "die") return 9;
+        if (mode == "fail") { File.WriteAllText(r["answer"], "state = failed\ntext = The drive is full.\n" + none + choices); return 1; }
+        File.WriteAllText(r["answer"], "state = done\nkind = ready\nbuilt = 1\non = 1\nnow_seed = AB\nmade_seed = AB\npreset = easy\n" + choices);
+        return 0;
+    }
+}
+'@
+            function Set-SeedMode([string]$Mode) { [System.IO.File]::WriteAllText("$lsd\mode.txt", $Mode); Remove-Item -LiteralPath "$lsd\asked.txt" -Force -ErrorAction SilentlyContinue }
+            Set-SeedMode ''
+            $lr = Invoke-Launcher $lexe '--seed show'
+            if ($lr[0] -ne 0 -or $lr[1] -notmatch '(?m)^choice=easy\|Easy' -or (Test-Path "$lsd\asked.txt")) { $lseed += "show makes nothing: $($lr[1])" }
+            $lr = Invoke-Launcher $lexe '--seed make easy "KO KIRI" OOTRR1-AB'
+            if ($lr[0] -ne 0 -or (Read-File "$lsd\asked.txt") -cne "make|KO KIRI|easy|OOTRR1-AB`r`n") { $lseed += "make: $(Read-File "$lsd\asked.txt") $($lr[1])" }
+            Set-SeedMode 'die'; $lr = Invoke-Launcher $lexe '--seed make easy'
+            if ($lr[0] -ne 1 -or $lr[1] -notmatch '(?m)^text=The seed was not made: its program ended early') { $lseed += "a module that dies: $($lr[1])" }
+            Set-SeedMode ''; $env:OOT_COOP_LAUNCHER_GAME = '1'; $lr = Invoke-Launcher $lexe '--seed make easy'; $env:OOT_COOP_LAUNCHER_GAME = '0'
+            if ($lr[0] -ne 1 -or $lr[1] -notmatch '(?m)^text=A game is running' -or (Test-Path "$lsd\asked.txt")) { $lseed += "a game runs: $($lr[1])" }
+            $lsha = [System.Security.Cryptography.SHA256]::Create()
+            $lhash = $lsha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([System.IO.Path]::GetFullPath($k).TrimEnd('\').ToLowerInvariant())); $lsha.Dispose()
+            $llockName = 'Local\OoT-Coop-Start-' + [BitConverter]::ToString($lhash, 0, 8).Replace('-', '').ToLowerInvariant()
+            $llock = New-Object System.Threading.Mutex $false, $llockName
+            try { $lr = Invoke-Launcher $lexe '--seed make easy' } finally { $llock.Dispose() }
+            if ($lr[0] -ne 1 -or $lr[1] -notmatch '(?m)^text=The kit is busy' -or (Test-Path "$lsd\asked.txt")) { $lseed += "a start runs: $($lr[1])" }
+            # (the hidden Squadala.exe ended by force in the middle: what it started ends with it)
+            Set-SeedMode 'wait'; $lkill = Start-Process -FilePath $lexe -ArgumentList '--seed make easy' -PassThru -WindowStyle Hidden
+            for ($i = 0; $i -lt 150 -and -not (Test-Path "$lsd\asked.txt"); $i++) { Start-Sleep -Milliseconds 100 }
+            $lwork = @(Get-CimInstance Win32_Process -Filter "Name = 'Squadala.exe' and ParentProcessId = $($lkill.Id)")
+            foreach ($w in $lwork) { Stop-Process -Id $w.ProcessId -Force }
+            [void]$lkill.WaitForExit(15000)
+            $lleft = @(Get-Process -Name desk -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:OOT_COOP_LAUNCHER_DESK })
+            if ($lwork.Count -ne 1 -or -not $lkill.HasExited -or $lleft.Count -ne 0) { $lseed += "ended by force: workers $($lwork.Count), left $($lleft.Count)"; $lleft | Stop-Process -Force }
+            if (-not $lnodesk) {
+                $env:OOT_COOP_LAUNCHER_UNSEEN = '1'
+                foreach ($c in @(@('', '--seed-page AB', 'make|AB|easy|', '^Seed AB is ready\. Press Play, then start a New Game \| Generate seed \| Seed AB is ready\..* \| play on$'),
+                                 @('wait', '--seed-page-cancel', 'make||easy|', '^No seed yet\. .* \| Generate seed \| Stopped\. Nothing was changed\. \| play on$'),
+                                 @('fail', '--seed-page', 'make||easy|', '^Seed was not made\. The drive is full\. \| Try again \|  \| play on$'),
+                                 @('blocked', '--seed-page', '<none>', '^No seed yet\. Press Play once\. \| Generate seed \(off\) \|  \| play on$'))) {
+                    Set-SeedMode $c[0]; $lr = Invoke-Launcher $lexe $c[1]
+                    if ((Read-File "$lsd\asked.txt").Trim() -cne $c[2] -or $lr[1] -cnotmatch $c[3]) { $lseed += "page '$($c[0])': [$((Read-File "$lsd\asked.txt").Trim())] $($lr[1])" }
+                }
+            }
+            if (-not $lnodesk) {
+                # (a start holds the kit: the page says so, the button waits, and is back when the start is done)
+                Set-SeedMode ''; $llock = New-Object System.Threading.Mutex $false, $llockName
+                try { $lr = Invoke-Launcher $lexe '--seed-page' } finally { $llock.Dispose() }
+                if ($lr[1] -cnotmatch '^The kit is busy\. .* \| Generate seed \(off\)' -or (Test-Path "$lsd\asked.txt")) { $lseed += "page while a start runs: $($lr[1])" }
+            }
+            if (@(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter 'squadala-seed-*' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -gt $lseedAt }).Count -ne 0) { $lseed += 'a request folder is left in TEMP' }
+        } finally { foreach ($n in 'OOT_COOP_LAUNCHER_DESK', 'STUB_SEED', 'OOT_COOP_LAUNCHER_UNSEEN') { [Environment]::SetEnvironmentVariable($n, $lenvHad[$n]) } }
+        Check ($lseed.Count -eq 0) "launcher Randomizer page: nothing is asked for before Generate seed; made, cancelled, failed, no module, a game or a start running are said, and nothing is left behind [$($lseed -join '; ')]"
+        # design-launcher-session-ui phase 3: the public games come from the kit's own server program ("coop_server --list-rooms
+        # <relay>", asked hidden; --rooms runs the page's own code). A stub stands for it here (no relay is asked): it writes down its
+        # arguments, prints STUB_ROOMS_FILE and ends with STUB_ROOMS_EXIT. Names are strangers' text: cleaned, never trusted.
+        $lsrv = Join-Path $k 'server\coop_server.exe'; $lsrvHad = Test-Path -LiteralPath $lsrv
+        $lrooms = @()
+        try {
+            [System.IO.File]::WriteAllText($lopt, "pvp = on`r`n")
+            $lr = Invoke-Launcher $lexe '--rooms'
+            if (-not $lsrvHad -and $lr[1] -notmatch '(?m)^state=This kit cannot list public games here\.') { $lrooms += "no server program: $($lr[1])" }
+            if ($lr[1] -notmatch "(?m)^relay=$([regex]::Escape($script:KitDefaultRelay))\r?$") { $lrooms += "the launcher's own relay is not kit-paths.ps1's $($script:KitDefaultRelay): $($lr[1])" }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lsrv) | Out-Null
+            $lstub = Join-Path $sk 'stub-server.cs'
+            [System.IO.File]::WriteAllText($lstub, 'using System; using System.IO; static class P { static int Main(string[] a) { string f = Environment.GetEnvironmentVariable("STUB_ROOMS_FILE"); File.WriteAllText(Environment.GetEnvironmentVariable("STUB_ROOMS_ARGS"), String.Join("|", a)); if (!String.IsNullOrEmpty(f)) { using (Stream o = Console.OpenStandardOutput()) { byte[] b = File.ReadAllBytes(f); try { o.Write(b, 0, b.Length); } catch (IOException) { } } } Console.Error.WriteLine(new string((char)120, 20000)); return Int32.Parse(Environment.GetEnvironmentVariable("STUB_ROOMS_EXIT")); } }')
+            $lcsc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+            & $lcsc /nologo "/out:$lsrv" $lstub | Out-Null
+            $env:STUB_ROOMS_ARGS = Join-Path $sk 'stub-args.txt'; $ljson = Join-Path $sk 'stub-rooms.json'
+            function Get-LauncherRooms([string]$Json, [int]$Exit) {
+                if ($Json) { [System.IO.File]::WriteAllText($ljson, $Json); $env:STUB_ROOMS_FILE = $ljson } else { $env:STUB_ROOMS_FILE = '' }
+                $env:STUB_ROOMS_EXIT = "$Exit"
+                return (Invoke-Launcher $lexe '--rooms')[1] -split "\r?\n"
+            }
+            function Get-RoomJson([string]$Room, [string]$HostName, [string]$More, [string]$Join) { '{"room":"' + $Room + '","host":"' + $HostName + '",' + $More + ',"join":"' + $Join + '"}' }
+            $lgood = '"players":2,"max":4,"public":true,"official":false,"version":"same","joinable":true,"difficulty":"hard","scaled":false,"world":"Randomizer KOKIRI (keys)"'
+            $lhead = '{"list":1,"relay":"r.example:27530","protocol":31,"rooms":['
+            [System.IO.File]::WriteAllText($lopt, "relay = r.example:27531`r`n")
+            $lo = Get-LauncherRooms ($lhead + (@(
+                (Get-RoomJson 'forest-gang' 'Sa\u202eria\u0007\n\u00e9 \"x\" & |' $lgood 'forest-gang@r.example:27530 squadala-public-game:forest-gang'),
+                (Get-RoomJson 'priv-1' 'priv-1' ($lgood -replace '"public":true', '"public":false') 'priv-1@r.example:27530'),
+                (Get-RoomJson 'full-1' 'f' ($lgood -replace '"players":2', '"players":4') 'full-1@r.example:27530 p'),
+                (Get-RoomJson 'new-1' 'n' ($lgood -replace '"same"', '"newer"') 'new-1@r.example:27530 p'),
+                (Get-RoomJson 'old-1' 'o' ($lgood -replace '"same"', '"older"') 'old-1@r.example:27530 p'),
+                (Get-RoomJson 'bad name' 'x' $lgood 'bad name@r.example p'), (Get-RoomJson 'other-1' 'x' $lgood 'evil@r.example p'),
+                (Get-RoomJson 'line-1' 'x' $lgood 'line-1@r.example p\nq'), '7', 'null', '{"room":3}') -join ',') + ']}') 0
+            $lwant = @('relay=r.example:27531', 'state=', "room=forest-gang|Saria $([char]0xE9) ""x"" & ||2/4|Hard (not scaled), Randomizer KOKIRI (keys)||open|forest-gang@r.example:27530 squadala-public-game:forest-gang",
+                "room=priv-1|priv-1|2/4|Asks its host's password, Hard (not scaled), Randomizer KOKIRI (keys)||password|priv-1@r.example:27530", 'room=full-1|f|4/4|Hard (not scaled), Randomizer KOKIRI (keys)|Full|open|full-1@r.example:27530 p',
+                'room=new-1|n|2/4|You need to update: Kit and help, Update now.|Newer version|open|new-1@r.example:27530 p', 'room=old-1|o|2/4|Its host needs to update.|Older version|open|old-1@r.example:27530 p')
+            # (the letter with an accent: this PowerShell may read the output in another code page)
+            for ($i = 0; $i -lt [Math]::Max($lo.Count, $lwant.Count); $i++) { if (("$($lo[$i])" -replace '[^\x20-\x7e]+', '?') -cne ($lwant[$i] -replace '[^\x20-\x7e]+', '?')) { $lrooms += "line $($i): [$($lo[$i])] not [$($lwant[$i])]" } }
+            if ((Read-File $env:STUB_ROOMS_ARGS) -cne '--list-rooms|r.example:27531') { $lrooms += "arguments: $(Read-File $env:STUB_ROOMS_ARGS)" }
+            $lmany = $lhead + ((1..300 | ForEach-Object { Get-RoomJson "room-$_" 'h' $lgood "room-$_@r.example p" }) -join ',') + ']}'
+            if (@(@(Get-LauncherRooms $lmany 0) -like 'room=*').Count -ne 100) { $lrooms += '300 rooms are not cut to 100' }
+            foreach ($c in @(@('none open', ($lhead + ']}'), 0, 'No public games right now'), @('no answer', '', 3, 'The game list does not answer'), @('an older server program', '', 2, 'This kit cannot list public games here'),
+                @('a crash', '', -1073741515, 'This kit cannot list public games here'), @('no JSON', 'hello', 0, 'could not be read'), @('nothing', '', 0, 'could not be read'), @('cut JSON', $lhead, 0, 'could not be read'),
+                @('another list', '{"list":2,"rooms":[]}', 0, 'could not be read'), @('deep JSON', ('[' * 5000), 0, 'could not be read'), @('huge', ('{"list":1,"rooms":["' + ('x' * 400000) + '"]}'), 0, 'could not be read'))) {
+                $lo = @(Get-LauncherRooms $c[1] $c[2])
+                if ("$($lo[1])" -notmatch "^state=.*$([regex]::Escape($c[3]))" -or $lo.Count -ne 2) { $lrooms += "$($c[0]): $($lo | Select-Object -First 3)" }
+            }
+            foreach ($bad in 'r.example & calc', 'r.example --relay', 'r.example:99999') {
+                Remove-Item -LiteralPath $env:STUB_ROOMS_ARGS -Force -ErrorAction SilentlyContinue
+                [System.IO.File]::WriteAllText($lopt, "relay = $bad`r`n")
+                $lo = Get-LauncherRooms ($lhead + ']}') 0
+                if ("$($lo[1])" -notmatch 'server \(Relay\) is not right' -or (Test-Path -LiteralPath $env:STUB_ROOMS_ARGS)) { $lrooms += "relay '$bad': $($lo -join ' | ')" }
+            }
+            # An ask from before a start (Rooms.Stop) that has not come to its program yet starts none; one made after it does.
+            [System.IO.File]::WriteAllText($lopt, "relay = r.example:27531`r`n")
+            $lask = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($lexe)).GetType('Squadala.Rooms')
+            $lturn = $lask.GetProperty('Turn').GetValue($null, $null)
+            [void]$lask.GetMethod('Stop').Invoke($null, @())
+            [void]$lask.GetMethod('Ask').Invoke($null, [object[]]@([string]$lt, [int]$lturn))
+            if (Test-Path -LiteralPath $env:STUB_ROOMS_ARGS) { $lrooms += 'an ask from before a start still ran the server program' }
+            [void]$lask.GetMethod('Ask').Invoke($null, [object[]]@([string]$lt, [int]($lask.GetProperty('Turn').GetValue($null, $null))))
+            if (-not (Test-Path -LiteralPath $env:STUB_ROOMS_ARGS)) { $lrooms += 'an ask made after a stop does not run the server program' }
+        } finally {
+            foreach ($n in 'STUB_ROOMS_FILE', 'STUB_ROOMS_EXIT', 'STUB_ROOMS_ARGS') { [Environment]::SetEnvironmentVariable($n, $null) }
+            if (-not $lsrvHad) { Remove-Item -LiteralPath (Split-Path -Parent $lsrv) -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        Check ($lrooms.Count -eq 0) "launcher Join page: the public games are the kit's own server program's list, strangers' names cleaned; none open, no answer, an older program, a broken answer and a wrong relay each say so in one line [$($lrooms -join '; ')]"
+        # The one-shot request (session-request.ini beside the game's coop.ini): written by Host / Join / Trial of Courage before
+        # the start, stamped anew while the start runs, deleted when the start fails or a join's clipboard changed, left for
+        # the game otherwise and never made again once the game took it. A code or a password is in no file and no command
+        # line. A stub kit: its start waits STUB_SECONDS and ends with STUB_EXIT; a file stands for the clipboard; the window
+        # is off screen and never takes the focus.
+        $lf = Join-Path $sk 'launcher-flow'
+        New-Item -ItemType Directory -Force -Path "$lf\Squadala files\scripts" | Out-Null
+        Copy-Item -LiteralPath $lexe -Destination "$lf\Squadala.exe"
+        [System.IO.File]::WriteAllText("$lf\Squadala files\scripts\start.ps1", "# a stub`r`n")
+        [System.IO.File]::WriteAllText("$lf\Start Squadala.bat", "@echo off`r`necho started %*> ""%~dp0Squadala files\played.txt""`r`n""%SystemRoot%\System32\PING.EXE"" -n %STUB_SECONDS% 127.0.0.1 >nul`r`nexit /b %STUB_EXIT%`r`n")
+        [System.IO.File]::WriteAllText($lcoop, "port = 27510`nname = Bo`n")      # (the game's own settings folder: the request goes beside it)
+        $lreq = "$lhome\profile\squadala\session-request.ini"; $lclip = "$sk\launcher-clip.txt"; $lplayed = "$lf\Squadala files\played.txt"
+        $env:OOT_COOP_LAUNCHER_UNSEEN = '1'; $env:OOT_COOP_LAUNCHER_STAMP_MS = '400'; $env:OOT_COOP_LAUNCHER_CLIP_FILE = $lclip
+        $lsecret = 'KOKIRI-SECRET-77'
+        function Invoke-LauncherFlow([string]$Arg, [string]$After, [int]$Seconds, [int]$Exit, [scriptblock]$Mid) {
+            $env:OOT_COOP_LAUNCHER_GAME_AFTER = $After; $env:STUB_SECONDS = "$Seconds"; $env:STUB_EXIT = "$Exit"
+            Remove-Item -LiteralPath $lreq, $lplayed -Force -ErrorAction SilentlyContinue
+            $si = New-Object System.Diagnostics.ProcessStartInfo "$lf\Squadala.exe", $Arg
+            $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($si)
+            $made = @(); $texts = @(); $cmds = @(); $until = (Get-Date).AddSeconds($Seconds + 8); $t0 = Get-Date; $did = $false
+            while (-not $p.HasExited -and (Get-Date) -lt $until) {
+                $text = ''; try { if (Test-Path -LiteralPath $lreq) { $text = [System.IO.File]::ReadAllText($lreq) } } catch { }
+                $m = ([regex]::Match($text, 'made = (\d+)')).Groups[1].Value
+                if ($m -and $made -notcontains $m) { $made += $m; $texts += $text }
+                if (-not $did -and ((Get-Date) - $t0).TotalSeconds -gt 1.5) {
+                    $did = $true
+                    $cmds = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($lf) } | ForEach-Object { $_.CommandLine })
+                    if ($Mid) { & $Mid }
+                }
+                Start-Sleep -Milliseconds 150
+            }
+            return @{ p = $p; alive = (-not $p.HasExited); made = $made; texts = $texts; cmds = $cmds; left = (Test-Path -LiteralPath $lreq); started = (Read-File $lplayed) }
+        }
+        function Stop-LauncherFlow($R) { if (-not $R.p.HasExited) { try { $R.p.Kill() } catch { } }; [void]$R.p.WaitForExit(5000); $R.p.Dispose() }
+        try {
+            # Host, and the start fails: the request is there while the start runs, stamped anew, and gone after.
+            [System.IO.File]::WriteAllText($lclip, 'what the player had copied')
+            $lr = Invoke-LauncherFlow '--host -NoUpdate' '0' 4 1 $null
+            Check ($lr.made.Count -ge 3 -and (($lr.texts | Where-Object { $_ -cne "request = 1`r`nmade = $(([regex]::Match($_, 'made = (\d+)')).Groups[1].Value)`r`naction = host`r`n" }) -eq $null) -and -not $lr.left -and -not $lr.alive -and $lr.started -match 'started -NoUpdate') "launcher request: Host writes request = 1, made, action = host, stamps it anew while the start runs ($($lr.made.Count) stamps) and deletes it when the start fails [left $($lr.left), alive $($lr.alive), $($lr.started)] [$($lr.texts[0] -replace '\r?\n', '|')]"
+            Stop-LauncherFlow $lr
+            # Join: the line goes over the clipboard only. Changed on the way: the request is gone before the game could take it.
+            [System.IO.File]::WriteAllText($lclip, "$lsecret hostpass-$lsecret")
+            $script:lmid = $null
+            $lr = Invoke-LauncherFlow '--join' '1' 5 0 { [System.IO.File]::WriteAllText($lclip, 'something else'); Start-Sleep -Milliseconds 1500; $script:lmid = Test-Path -LiteralPath $lreq }
+            Check ($lr.made.Count -ge 1 -and $script:lmid -eq $false -and -not $lr.left -and -not $lr.alive) "launcher request: a join whose clipboard changed while the game starts is taken back at once (no join of something else) [gone mid-start $script:lmid, left $($lr.left)]"
+            Stop-LauncherFlow $lr
+            [System.IO.File]::WriteAllText($lclip, "$lsecret hostpass-$lsecret")
+            $lr = Invoke-LauncherFlow '--join' '1' 4 0 $null
+            $lsaid = $lr.p.StandardOutput.ReadToEnd()
+            Check ($lr.left -and -not $lr.alive -and (Read-File $lreq) -match '(?m)^action = join\r$') "launcher request: a join that starts leaves the request for the game and the window closes [left $($lr.left), alive $($lr.alive)]"
+            Check ($lr.cmds.Count -ge 2 -and -not (($lr.cmds + $lr.texts + @($lsaid, $lr.started, (Read-File $lreq))) -join "`n").Contains($lsecret)) "launcher request: the code and the password are in no command line ($($lr.cmds.Count) seen), not in the request file and not in what the launcher prints"
+            Stop-LauncherFlow $lr
+            # Host with a game after: the window waits; once the game took the file it is never made again; the code the game
+            # copies shows with Copy.
+            [System.IO.File]::WriteAllText($lclip, 'what the player had copied')
+            $lr = Invoke-LauncherFlow '--host' '1' 3 0 $null
+            $lwait = "$($lr.alive) $($lr.left)"
+            Remove-Item -LiteralPath $lreq -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 1500
+            $lremade = Test-Path -LiteralPath $lreq
+            [System.IO.File]::WriteAllText($lclip, "$lsecret hostpass")
+            $lline = $lr.p.StandardOutput.ReadLineAsync(); $lgot = if ($lline.Wait(8000)) { $lline.Result } else { '' }
+            Check ($lwait -eq 'True True' -and -not $lremade -and -not $lr.p.HasExited -and $lgot -match '^Your game is hosting\. The code is on the clipboard' -and -not $lgot.Contains($lsecret)) "launcher request: a host waits for the game, never makes the request again once the game took it, and shows the game's code when it comes [waits $lwait, made again $lremade, said: $lgot]"
+            Stop-LauncherFlow $lr
+            # Trial of Courage: alone (action = trial) and with friends (action = host, mode = trial).
+            $lr = Invoke-LauncherFlow '--trial' '1' 3 0 $null
+            Check ($lr.left -and -not $lr.alive -and (Read-File $lreq) -match '^request = 1\r\nmade = \d+\r\naction = trial\r\n$') "launcher request: Trial of Courage alone asks action = trial and the window closes [$((Read-File $lreq) -replace '\r?\n', '|')]"
+            Stop-LauncherFlow $lr
+            $lr = Invoke-LauncherFlow '--host-trial' '0' 3 1 $null
+            Check ($lr.made.Count -ge 2 -and (($lr.texts | Where-Object { $_ -notmatch '^request = 1\r\nmade = \d+\r\naction = host\r\nmode = trial\r\n$' }) -eq $null) -and -not $lr.left) "launcher request: Trial of Courage with friends asks action = host with mode = trial, each stamp too, deleted when the start fails [$($lr.texts[0] -replace '\r?\n', '|')]"
+            Stop-LauncherFlow $lr
+            # No settings folder of the game yet (never started): nothing is started, and it says what to do.
+            $env:SQUADALA_HOME = "$lhome\none"
+            Remove-Item -LiteralPath $lplayed -Force -ErrorAction SilentlyContinue
+            $lr = Invoke-Launcher "$lf\Squadala.exe" '--host'
+            Check ($lr[0] -eq 1 -and $lr[1] -match 'Press Play once, then host from here' -and -not (Test-Path -LiteralPath $lplayed)) "launcher request: before the game's first start Host starts nothing and says to press Play once [$($lr[0]): $($lr[1])]"
+            $env:SQUADALA_HOME = $lhome
+        } finally {
+            Remove-Item -LiteralPath $lf, $lclip -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        foreach ($n in $lenvHad.Keys) { [Environment]::SetEnvironmentVariable($n, $lenvHad[$n]) }
+        if ($null -ne $loptHad) { [System.IO.File]::WriteAllBytes($lopt, $loptHad) } else { Remove-Item -LiteralPath $lopt -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $lhome, "$sk\launcher-shots" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # design-launcher-exe-0144 P2: --print writes no launcher-ok.txt; any other start does (with this PC's id, a hash of its name: then
     # update.ps1 moves the kit's shortcuts and Steam entries to Squadala.exe). "Desktop shortcut" (--desktop-shortcut, no
     # window): Squadala.lnk -> Squadala.exe --play with its icon; another kit's Squadala.lnk stays. A temp desktop only.
@@ -2229,7 +2721,7 @@ try {
         $lr = Invoke-Launcher $lexe '--desktop-shortcut'
         $ll = $lsh.CreateShortcut("$ldesk\Squadala.lnk")
         Check ($lr[0] -eq 0 -and $lr[1] -ieq "$ldesk\Squadala.lnk" -and $ll.TargetPath -ieq $lexe -and $ll.Arguments -eq '--play' -and $ll.IconLocation -ieq "$lexe,0" -and
-            $ll.WorkingDirectory -ieq $lt) "launcher P2: Desktop shortcut makes Squadala.lnk -> Squadala.exe --play, its icon [$($lr[1]) | $($ll.TargetPath) $($ll.Arguments) $($ll.IconLocation)]"
+            $ll.WorkingDirectory -ieq $lt -and $ll.Description -eq 'Start Squadala') "launcher P2: Desktop shortcut makes Squadala.lnk -> Squadala.exe --play, its icon [$($lr[1]) | $($ll.TargetPath) $($ll.Arguments) $($ll.IconLocation)]"
         $pcSha = [System.Security.Cryptography.SHA256]::Create()
         $pcId = (($pcSha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([Environment]::MachineName.ToUpperInvariant()))[0..7] | ForEach-Object { $_.ToString('x2') }) -join ''); $pcSha.Dispose()
         Check ((Read-File $lok) -match "(?m)^pc: $pcId\r?$" -and (Read-File $lok) -notmatch [regex]::Escape([Environment]::MachineName)) "launcher P2: a start writes launcher-ok.txt with this PC's id, never its name [$(Read-File $lok)]"
@@ -2240,6 +2732,9 @@ try {
         $lr = Invoke-Launcher $lexe '--desktop-shortcut'
         Check ($lr[0] -eq 0 -and $lr[1] -ieq "$ldesk\Squadala ($(Split-Path -Leaf $lt)).lnk" -and $lsh.CreateShortcut("$ldesk\Squadala.lnk").TargetPath -ieq "$sk\elsewhere\Squadala.exe" -and
             $lsh.CreateShortcut($lr[1]).TargetPath -ieq $lexe) "launcher P2: another kit's Squadala.lnk stays; this kit's is ""Squadala (<kit folder>)"" [$($lr[1])]"
+        [System.IO.File]::WriteAllText("$ldesk\Squadala.lnk", 'not a shortcut')
+        $lr = Invoke-Launcher $lexe '--desktop-shortcut'
+        Check ($lr[0] -eq 0 -and $lr[1] -ieq "$ldesk\Squadala ($(Split-Path -Leaf $lt)).lnk" -and [System.IO.File]::ReadAllText("$ldesk\Squadala.lnk") -eq 'not a shortcut') "launcher P2: a Squadala.lnk Windows cannot read stays as it is [$($lr[1])]"
     } finally {
         Remove-Item env:OOT_COOP_DESKTOP -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $ldesk, $lok -Recurse -Force -ErrorAction SilentlyContinue

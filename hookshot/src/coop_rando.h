@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -32,6 +33,7 @@
 #include <system_error>
 #include <thread>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "coop_mods.h"
@@ -62,8 +64,9 @@ inline constexpr const char* kHostOffFile = "host-switched-off.txt";
 // In kFolder: the host's hand-put seed folder a host's world switched ON in this guest's game (it had it off), switched
 // off again when it plays alone (Want::host_on, Plan::remember_on / forget).
 inline constexpr const char* kHostOnFile = "host-switched-on.txt";
-// fix-rando-old-seed-merge-0144 (rows 1240, 1260): in kFolder, the one seed folder the start merge may read
-// (Plan::merge_seed; merge_tables.py SEED_KEEP_FILE). Every other seed folder that is on is left out of the merge.
+// fix-rando-old-seed-merge-0144 (rows 1240, 1260): in kFolder, the one seed folder this game keeps (Plan::merge_seed;
+// merge_tables.py SEED_KEEP_FILE). With another seed still on above it the start merge goes into that one, whose files
+// the game reads, and names this one as the seed the settings ask for (row 2308).
 inline constexpr const char* kMergeSeedFile = "merge-seed.txt";
 inline constexpr const char* kTablesFile = "coop-tables.txt";      // in a seed: the size tables it was built beside
 // In a seed, for the players to share (player report: no spoiler log to post): OOTRR's own spoiler log (`generate
@@ -71,7 +74,7 @@ inline constexpr const char* kTablesFile = "coop-tables.txt";      // in a seed:
 // (the seed file's "settings"). Every build writes both, host and guest alike (each builds the same seed).
 inline constexpr const char* kSpoilerFile = "spoiler.txt";
 inline constexpr const char* kSettingsFile = "settings.txt";
-inline constexpr const char* kPresets[] = {"default", "races", "easy", "open_world", "keysanity", "full_shuffle", "open", "open_fast", "full_open", "dungeons_hard"};
+inline constexpr const char* kPresets[] = {"default", "races", "easy", "keysanity", "full_shuffle", "open_world", "open", "open_fast", "full_open", "dungeons_hard"};   // (the website's order, then the kit's own)
 // The kit's own presets (rows 250/255): OOTRR's easy and open_world presets ask for settings its build cannot apply
 // (small keys removed, adult start, open bridge: "This build cannot apply these settings yet"), so these two are
 // OOTRR1- settings strings made of only the openness settings it does apply (forest, Kakariko, Zora, Door of Time,
@@ -126,6 +129,11 @@ bool IsSettingsString(std::string_view text);
 std::string SettingsString(std::string_view text);
 // The settings as the tab and the log name them: a preset, or "settings OOTRR1-EYAQCT..." (cut).
 std::string SettingsName(std::string_view preset);
+// rando-log-full-settings-0153: the log's lines of what a build makes, once per build: "seed AB12 is made from the preset
+// default" or its whole settings string, so a player's log makes the seed again ("ootrr generate <string> <seed>"). A long
+// string goes in parts of kSettingsLogPart, "... (1/3): ...", as one log line may be cut.
+inline constexpr std::size_t kSettingsLogPart = 800;
+std::vector<std::string> SettingsLogLines(std::string_view seed, std::string_view preset);
 // A new seed for a host who has none: 8 letters and digits from `entropy`.
 std::string NewSeed(std::uint64_t entropy);
 
@@ -181,7 +189,7 @@ struct Plan {
     std::vector<std::string> remember_on;  // a guest: the host's hand-put seed switched on, into kHostOnFile
     bool forget = false;                // kHostOffFile and kHostOnFile are done with (removed)
     // fix-rando-old-seed-merge-0144: the seed folder this game keeps (folder; a guest's host hand-put seed: Want::keep),
-    // "" none. Written to kMergeSeedFile: the start merge reads only that seed (two seeds' saved values: "room twice").
+    // "" none. Written to kMergeSeedFile (the start merge names it when another seed is on above it).
     std::string merge_seed;
 };
 // What the game must do for `want`, given the seeds built and which mods are on now (Loader rows). `tables`: the
@@ -217,9 +225,13 @@ std::string SeedFilesHash(const std::filesystem::path& folder, const std::functi
 // rows, saved values or archive members into (as SeedFilesHash), else the file itself. Any mod's folder. For Character
 // Select (IsCharacterSelectMod) also nothing for its look files (IsLookFile): each player's own choice (its NPC
 // part is an opt-in download, its looks are per player), never the world; its UI, menus (Sequence), saved values
-// (GameData), actor tables (RSDB), text (Mals), SLink2 and actor packs (Pack) still count.
+// (GameData), actor tables (RSDB), text (Mals), SLink2 and actor packs (Pack) still count. A Link model the kit's start
+// rewrote (merge_tables.py merge_self_models, _coop-models) is read from the mod's own kept copy, but for seeds.
 std::optional<std::filesystem::path> ShareStandIn(const std::filesystem::path& folder,
                                                   const std::filesystem::path& file, const std::string& key);
+// The way ShareStandIn's hash of that mod is made, for its mark (coop/protocol/mod_world.hpp mark_hash_way):
+// kHashWayModels when the mod has a Link model the kit rewrites (rewritten on this PC or not), else kHashWay.
+std::uint8_t ShareHashWay(const std::filesystem::path& folder);
 // Character Select's folder: a mod whose name has "character select" in any case (the kit installs it as "OoT Character
 // Select"; the same rule as coop_pause_tab.h SnailCodeBuiltIn).
 bool IsCharacterSelectFolder(std::string_view name);
@@ -267,8 +279,15 @@ bool SeedTokensOffSkulltulas(std::string_view seed_file_text);
 // location name -> item name), or none when the location is not listed (it keeps its vanilla item) or the file has
 // no placements. lichii/hook/coop_story.h GiftShuffled (row 237): Saria's gift and the moat's ocarina.
 std::optional<std::string> SeedPlacement(std::string_view seed_file_text, std::string_view location);
+// The folder of extra enemy files beside an OOTRR program (extra-behaviors; the kit puts enemies/extra there when its
+// OOTRR knows the option), empty when there is none or it holds no enemy file (a .json that is not one of the builder's
+// two own names). There: every seed build with that program takes it (kit-paths.ps1 Get-KitExtraBehaviors, lib.sh
+// kit_extra_behaviors: one rule).
+std::filesystem::path ExtraBehaviors(const std::filesystem::path& ootrr);
+// extra: ExtraBehaviors of the program that builds; empty = no such arguments.
 std::vector<std::string> BuildArgs(const std::filesystem::path& seed_file, const std::filesystem::path& game_folder,
-                                   const std::filesystem::path& mods_root, const std::string& folder);
+                                   const std::filesystem::path& mods_root, const std::string& folder,
+                                   const std::filesystem::path& extra = {});
 // The game uses one resource size table, the one of the mod that wins (the seed), so the seed's must hold every
 // other mod's entries. OOTRR 0.5.0 merges those only from mods/<name>/romfs, and the puppet pack is deeper
 // (mods/contents/<title>/coop-puppet): without its entries the game aborts while it loads; 0.6.0 reads deeper
@@ -349,8 +368,13 @@ inline constexpr const char* kMergedFile = "coop-merged.txt";
 inline constexpr const char* kPackFolder = CoopProfileMods::kPackV3;   // (v3's row name; the code uses PackName())
 std::string Fnv64Hex(std::string_view bytes);
 bool MergedByKit(const std::filesystem::path& mods_root, std::string_view mod, std::string* rule = nullptr);
-// The RSDB tables the puppet pack adds rows to (ActorInfo, GameActorInfo: CoopPuppet_*, ...), file names in its
-// romfs/RSDB, sorted.
+// fix-rando-tag-table-rows-check (row 1994): whether the game refuses to create an actor with no row in this RSDB
+// table (its file name): ActorInfo and GameActorInfo. The pack ships other RSDB tables too (Tag: the _Pvp actors'
+// enemy lock-on cursor, pvp-cursor; UIScreen: its menus' screens). A mod that wins one of those without the pack's rows
+// costs that feature only, never the puppets, so it must not hold the pack (it held every puppet as a fairy).
+bool GatesPuppetCreate(std::string_view table);
+// The RSDB tables the puppet pack adds rows to whose rows the game needs to create its actors (ActorInfo,
+// GameActorInfo: CoopPuppet_*, ...; GatesPuppetCreate), file names in its romfs/RSDB, sorted.
 std::vector<std::string> PackActorTables(const std::filesystem::path& mods_root);
 // Player report 144/145: Longshot serves each RSDB file from the winning mod (OutsideSizeTable's order), so a mod
 // with its own copy of a pack table (an OOTRR seed whose settings change actors) hides the pack's rows and the game
@@ -395,6 +419,22 @@ enum class CharactersCode { none, character_select, pack };  // whose Characters
 std::optional<std::string> OutsideLayouts(const std::filesystem::path& mods_root,
                                           const std::vector<CoopMods::Row>& rows,
                                           const std::vector<std::string>* indexed, CharactersCode code);
+// The mod (or the pack) whose layout archive should win with co-op's own - menu tabs in it: one the kit merged whose
+// stamp says so (`tabs co-op`), or the pack's own when its coop_puppet.json does ("minus_tabs"). None when another mod's
+// own copy wins, when the tabs are not known to be in it (the pack off or made without them, a strip edit that failed,
+// an older kit), or when no Characters code is in the game. When the - menu then opens
+// without those tabs, the game reads another file than this order says (Rando::StripWithoutOurs).
+std::optional<std::string> LayoutsWithOurs(const std::filesystem::path& mods_root,
+                                           const std::vector<CoopMods::Row>& rows,
+                                           const std::vector<std::string>* indexed, CharactersCode code);
+// fix-ootrr-menu-3: the mod whose Sequence/MinusMenu.module.ainb (which page the - menu opens from which) the game reads
+// without a way to the Characters page (CharacterMenu.module): an OOTRR seed's own, not merged by the kit. L onto the
+// page then goes to a page nothing opens and the menu takes no button any more, so the page is held. None when the way
+// is in it, no mod ships the file, or no Characters code is in the game. Read from the file, not from a stamp.
+std::optional<std::string> MenuWithoutPage(const std::filesystem::path& mods_root,
+                                           const std::vector<CoopMods::Row>& rows,
+                                           const std::vector<std::string>* indexed, CharactersCode code);
+std::string MenuWithoutPageLine(std::string_view mod);
 // Its chat line (at the start, and again when the page is asked for).
 std::string LayoutsLine(std::string_view mod);
 // This game's chat line for it (it repeats when joining), and the line the other players get (at most kTellChars).
@@ -421,7 +461,8 @@ std::string ExitText(int code, std::chrono::seconds limit = kRunLimit);
 // threads read it). Callers that pass neither run as before.
 int RunProgram(const std::filesystem::path& program, const std::vector<std::string>& args,
                const std::filesystem::path& log_file, std::chrono::milliseconds limit, const std::atomic<bool>* stop,
-               const std::filesystem::path& stdin_file = {}, const std::vector<std::string>& env = {});
+               const std::filesystem::path& stdin_file = {}, const std::vector<std::string>& env = {},
+               const std::atomic<bool>* cancel = nullptr);   // (`cancel`: a second `stop`, Rando::Cancel's)
 // The child's environment: `base` ("NAME=value" each) without the names `extra` sets (any case when `fold_case`,
 // as Windows reads names), then `extra`. Entries without '=' past their first letter (Windows' "=C:=C:\\") are kept.
 std::vector<std::string> MergeEnvironment(const std::vector<std::string>& base, const std::vector<std::string>& extra,
@@ -436,7 +477,8 @@ const char* OotrrName();
 // else OOT_ROMFS (a named place is that place or none: never passed over), else Longshot 4's game file (game_file: the
 // .nup of Squadala's profile, profile.json "game"; empty on v3), else <game>\romfs or <game>\..\romfs (the files the
 // v3 kit's build unpacked). A folder counts when it has Pack and System; a named file when it ends .nup or .nx (any
-// case); game_file when it is an existing file (OOTRR checks the package itself and says "game: <why>"). OOTRR only reads.
+// case); game_file when it is an existing file (OOTRR checks the package itself and says "game: <why>"), or its romfs when
+// it is a folder with romfs and exefs (an earlier kit's game files). OOTRR only reads.
 std::optional<std::filesystem::path> FindOotrr(const std::string& setting, const std::filesystem::path& game_dir,
                                                const std::filesystem::path& mods_root,
                                                const std::filesystem::path& squadala_home = {});
@@ -453,7 +495,12 @@ std::string OotrrMissingText(const std::filesystem::path& game_dir, const std::f
 
 // What to do about a failed `ootrr build`, from its output: game files of another version than 1.1.1 (OOTRR says
 // "the game folder has no ...") say so plainly; anything else is empty (the caller gives the exit code).
+inline constexpr const char* kLongPathLine =
+    "the folder Squadala keeps its mods in has too long a path for a seed: move it nearer the drive's root";
 std::string BuildFailureHint(std::string_view ootrr_output);
+// What a failed OOTRR run said, for the one logged line a problem report keeps: its first error line and its last
+// line, absolute paths cut to their file names, at most 200 bytes.
+std::string OotrrSaid(std::string_view ootrr_output);
 // Which presets an OOTRR builds (player report #16: OOTRR 0.5.0's own full_shuffle preset exits 1, "This build cannot
 // apply these settings yet"). Tried once per OOTRR (its size and write time: `key`), kept in kPresetsFile as
 // "ootrr <key>" then "<preset> ok" or "<preset> bad" lines.
@@ -505,6 +552,65 @@ std::string ReadyLine(std::string_view seed);
 std::string RefreshLine(std::string_view seed);
 inline constexpr std::chrono::seconds kRepeat{180};
 
+// Shared by the game and the launcher's desk (coop_rando_desk.h).
+// The control mod's manifest for the presets the installed OOTRR is known to make (kPresetsFile in `control`; all when none
+// was tried), and it written there when it differs. False: it could not be.
+std::string OfferedManifest(const std::filesystem::path& control);
+bool WriteOfferedManifest(const std::filesystem::path& control);
+// Every seed row off but `keep`: ours, one the server counts as a seed (coop/protocol/mod_world.hpp is_seed_id), one named
+// randomizer-... in any case, and OOTRR's own output put in by hand (IsOotrrFolder). Loader::AskOn.
+bool AnySeed(std::string_view folder, std::string_view id);   // a seed's folder: ours, OOTRR's own or put in by hand
+bool SeedRowsOff(CoopMods::Loader& loader, const std::string& keep, std::string* problem);
+// Why there is no OOTRR / no game file to build from, for the player.
+std::string NoOotrrLine(const std::string& setting, const std::filesystem::path& game_dir,
+                        const std::filesystem::path& squadala_home);
+std::string NoGameLine(const std::string& setting, const std::filesystem::path& squadala_home);
+
+// What the player has picked but not made (design-rando-page-simple-0152): nothing of it is stored, sent or run before
+// Rando::Make. `settings`: a settings string in place of the preset, or empty. `seed` empty: a new word.
+struct Draft {
+    std::string preset = "default";
+    std::string settings = {};
+    std::string seed = {};
+};
+
+// Where the randomizer stands: the one source of the game's page and the launcher's.
+struct State {
+    enum class Kind {
+        none,         // no seed yet
+        making,       // step, seconds
+        ready,        // made and on: plays at the next start
+        playing,      // this run plays it (the launcher: never, no game runs)
+        off,          // made, switched off
+        turning_off,  // switched off, this run still plays it
+        failed,       // reason
+        guest,        // the host's seed counts
+        guest_none,   // the host plays without the randomizer
+        hand,         // a seed folder put in by hand plays
+    };
+    Kind kind = Kind::none;
+    std::string seed = {};      // the word (SeedWord); hand: the folder
+    std::string preset = {};    // its preset, or its settings string
+    int step = 0;               // making: 0 checking the presets (a new OOTRR), 1 the items, 2 the files, 3 finishing
+    int seconds = 0;            // making: since it began
+    std::string reason = {};    // failed; guest: why this game could not make the host's seed
+    bool built = false;         // the stored rows' seed has its folder (the On / Off switch has something to switch)
+    bool can_cancel = false;    // making: Rando::Cancel would stop it (not a seed made again at the start, nor its last moment)
+};
+const char* KindWord(State::Kind kind);   // "none", "making", ... (the desk's answer)
+struct StateIn {
+    bool making = false, guest = false, on = false;
+    bool built = false;         // the stored rows' seed has its folder
+    bool plays = false;         // this run plays that very seed
+    bool plays_any = false;     // this run plays a seed of ours
+    std::string making_seed = {}, making_preset = {};
+    int step = 0, seconds = 0;
+    std::string failed = {};    // why the last make (or the stored seed's build) failed
+    std::string seed = {}, preset = {};   // the stored rows' (a guest: the host's)
+    std::string hand = {};      // a hand-put seed folder that is on
+};
+State StateFrom(const StateIn& in);
+
 // In the game: watches the randomizer's settings and builds a seed in the background when they change.
 class Rando {
 public:
@@ -537,6 +643,10 @@ public:
         // Row 288: whose Characters tab code this game holds (its exefs_patches.txt; coop_pause_tab.h
         // SnailCodeBuiltIn / CharselCodeBuiltIn). Asked once, at Start. Empty: none.
         std::function<CharactersCode()> characters_code;
+        // Cancel sets it: `run` and `probe_run` end their program then too (RunProgram's `cancel`), kStopped.
+        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+        // False: Start does not act on the stored settings (the launcher's desk, which only makes the asked seed).
+        bool check_at_start = true;
         // The move of a built seed from its stage into the mods folder, and the copy tried when it fails (tests: a
         // move or copy that fails). Empty: fs::rename / fs::copy (recursive).
         std::function<void(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec)>
@@ -557,6 +667,15 @@ public:
 
     // Once, after the Loader started: writes the control mod when missing, switches folders, and listens.
     void Start();
+    // The page's "Generate seed", the only way to a new seed: makes the draft's seed in the background, then stores its
+    // settings at once (Loader::SetAll: one save, one send to the guests) and switches it on for the next start. False with
+    // why when it does not start (a guest, one being made, a bad settings string); a failure later is State's reason. Until
+    // it is ready nothing is stored or sent: a failure, Cancel or a closed game leaves the seed before it on.
+    bool Make(const Draft& draft, std::string* problem = nullptr);
+    // Stops Make's seed (false: none is being made). State reads `making` until OOTRR has ended.
+    bool Cancel();
+    // Where it stands (any thread, may be asked every frame).
+    CoopRando::State State() const;
     // Whether a build runs now, and the last line said (for the tab).
     bool Building() const;
     // Whether OOTRR makes a seed now (a build or refresh step of the worker; its files are not final). False while the
@@ -609,6 +728,10 @@ public:
     // Row 288: another mod's layout archive wins without the Characters page's layouts this run (OutsideLayouts): the
     // page must not be opened (the pause tab keeps the game from it: coop_pause_tab.h CharactersHold). Set at Start.
     bool LayoutsMissing() const { return layouts_out_.load(); }
+    // The - menu's strip opened without co-op's tabs. Where they had to be there (LayoutsWithOurs) the game reads some
+    // other archive, so the Characters page's layouts are not known to be in it either: the page is held from now on
+    // (opening it would lock the menu or crash). True when this call held it. Any thread.
+    bool StripWithoutOurs();
     // LayoutsLine into the chat again (the page was asked for). Any thread.
     void SayLayouts();
     // fix-form-held-pack-0141 (row 576): a form swap was refused because the pack is held (HoldPack): the line that
@@ -634,7 +757,8 @@ private:
     void NoteMergeSeed(const Plan& plan);     // kMergeSeedFile = plan.merge_seed (removed when empty)
     void Work(Plan plan, Want want);      // the worker: builds until the settings stop changing
     void Build(const Plan& plan, const Want& want);
-    void Say(std::string line);
+    void MakeWork(Plan plan, Want want, std::vector<std::pair<std::string, std::string>> values);   // Make's worker
+    void Say(std::string line, std::string_view log_detail = {});
     void TellOthers();                    // sends tell_ and outside_tell_ (Hooks::tell_others)
     void SayOutside();                    // outside_line_ into the chat again, outside_tell_ armed (mutex_ not held)
     void SayRestart(std::string line);    // a restart line for the chat, kept to repeat (mutex_ not held)
@@ -657,6 +781,14 @@ private:
     bool building_ = false;    // a worker runs (mutex_)
     bool again_ = false;       // the settings changed while it ran (mutex_)
     bool generating_ = false;  // the worker is in Build (mutex_; Generating)
+    bool making_ = false;      // ... for Make: its settings are not stored yet (mutex_)
+    bool storing_ = false;     // ... and now they are: Cancel comes too late (mutex_)
+    std::string make_failed_;  // why the last Make made no seed (mutex_; State), until a setting changes
+    std::string now_seed_, now_preset_;                  // what Build makes (mutex_; State)
+    std::chrono::steady_clock::time_point began_{};      // since when (mutex_)
+    int step_ = 0;                                       // State::step (mutex_)
+    mutable CoopRando::State state_kept_;                // State's last answer and when (mutex_)
+    mutable std::optional<std::chrono::steady_clock::time_point> state_at_;
     std::string table_loses_;  // set at Start (mutex_): the seed this run plays when another mod's size table wins
     std::string last_failed_;  // the folder whose build failed last (mutex_)
     std::string failed_why_;   // the line its failure said (mutex_; For)
@@ -682,6 +814,8 @@ private:
     std::string rows_mod_, rows_table_;  // that mod and table (mutex_): empty when none
     std::atomic<bool> layouts_out_{false};  // a layout archive wins without the Characters page's (LayoutsMissing)
     std::string layouts_mod_;         // that mod (mutex_): empty when none
+    std::string sequence_mod_;        // MenuWithoutPage at Start (mutex_): empty when none
+    std::string layouts_ours_;        // LayoutsWithOurs at Start (mutex_): empty when none
     bool outside_tell_ = false;       // OutsideTellLine not sent yet (mutex_)
     std::string bad_settings_;        // the "settings" value said to be no settings string (mutex_)
     std::string restart_;             // the restart line until this game restarts (mutex_): empty when none

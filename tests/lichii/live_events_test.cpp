@@ -99,6 +99,17 @@ TEST_CASE("live events: the decider starts a held event once per visit, near its
     CHECK(named.Next({"WaterTemple_X"}, "WaterTemple", false) == std::optional<std::string>("WaterTemple_X"));
 }
 
+TEST_CASE("fix-owner-deku-blocks-resync-0152: after the title the decider asks again in the same scene") {
+    CoopLiveEvents::Decider d;
+    const std::vector<std::string> held{"InsideTheDekuTree_Gimmick_FallingLadder"};
+    REQUIRE(d.Next(held, "InsideTheDekuTree", false, kSlingDoor).has_value());
+    CHECK_FALSE(d.Next(held, "InsideTheDekuTree", false, kSlingDoor).has_value());  // once a visit
+    d.Leave();  // the title: a save loads back into the Deku Tree
+    CHECK_FALSE(d.Next(held, "InsideTheDekuTree", false).has_value());  // no Link yet
+    CHECK(d.Next(held, "InsideTheDekuTree", false, kSlingDoor) ==
+          std::optional<std::string>("InsideTheDekuTree_Gimmick_FallingLadder"));
+}
+
 TEST_CASE("live events: the tester's Deku Tree switches each start in their own room only") {
     // Issue 176: the slingshot room eye (ladder), the 2nd eye, the compass
     // room's plate and the plate + torch that burns a web.
@@ -224,6 +235,31 @@ TEST_CASE("live events: the requester makes the node's calls in order, with the 
     call = r.Step(m, false, 0, kMain);
     REQUIRE(call);
     CHECK(call->function == kMain + addr::kArgBuild);
+}
+
+TEST_CASE("A402: our own ask of a story scene that the game does not take is not left allowed for a spirit") {
+    auto& spirit = CoopLiveEvents::TheSpiritStory();
+    const std::string scene = "Dm_Kokiri_0150";
+    spirit.Set(false);
+    spirit.Set(true);
+    Mem m;
+    m.Put64(kMain + addr::kManagerPtr, kHolder);
+    m.Put64(kHolder, kManager);
+    CoopLiveEvents::Requester r;
+    r.Want(scene);
+    bool asked = false;
+    for (auto call = r.Step(m, false, 0, kMain); call;) {
+        std::uint64_t result = Run(m, *call);
+        if (call->function == kMain + addr::kRequest) {
+            asked = true;
+            CHECK_FALSE(spirit.Refuses(scene));  // ours passes
+            result = 0;                          // and the game does not take it
+        }
+        call = r.Step(m, true, result, kMain);
+    }
+    CHECK(asked);
+    CHECK(spirit.Refuses(scene));  // so the next ask is the spirit's own
+    spirit.Set(false);
 }
 
 TEST_CASE("live events: no manager or no malloc asks nothing and frees what was built") {
@@ -703,6 +739,16 @@ std::uint32_t Get32(Mem& m, std::uint64_t a) {
     return v;
 }
 
+// A live actor for a starter (coop_actor_live.h): its record names it with its generation.
+void PutStarter(Mem& m, std::uint64_t actor) {
+    const std::uint64_t record = actor + 0x10000;
+    m.Put32(actor + 0x18, 77);
+    m.Put32(actor + 0x2c, 4);
+    m.Put64(actor + 0x1b0, record);
+    m.Put64(record + 0x40, actor);
+    m.Put32(record + 0x48, 77);
+}
+
 } // namespace
 
 TEST_CASE("live events: an event with arguments and a starter, as the game's map change is asked") {
@@ -712,6 +758,7 @@ TEST_CASE("live events: an event with arguments and a starter, as the game's map
     m.Put64(kHolder, kManager);
     CoopLiveEvents::Requester r;
     constexpr std::uint64_t kLink = 0x9500000000;
+    PutStarter(m, kLink);
     r.WantWith("Dm_SY_BancChangeGo",
                {Arg{"NextBanc", std::string("HyruleField_Child"), false},
                 Arg{"NextStartPos", std::string("HyruleField_FrontOfLostWoodBridge"), false},
@@ -774,6 +821,30 @@ TEST_CASE("live events: an event with arguments and a starter, as the game's map
         call = r.Step(m, true, RunWithArgs(m, *call, 8), kMain);
     }
     CHECK(order == std::vector<std::uint64_t>{addr::kArgBuild, addr::kRequest, addr::kStringFree, addr::kStringFree});
+}
+
+TEST_CASE("live events: a given starter that went while the ask waited is never linked, the event is asked without it") {
+    // fix-crash-gohma-fight-update-0152: its memory in use again (the record names another), or no longer mapped.
+    for (const bool reused : {true, false}) {
+        Mem m;
+        m.Put64(kMain + addr::kManagerPtr, kHolder);
+        m.Put64(kHolder, kManager);
+        constexpr std::uint64_t kLink = 0x9500000000;
+        if (reused) {
+            PutStarter(m, kLink);
+            m.Put64(kLink + 0x10000 + 0x40, 0x9600000000);
+        }
+        CoopLiveEvents::Requester r;
+        r.WantWith("Dm_SY_BancChangeGo", {}, kLink);
+        std::vector<std::uint64_t> order;
+        auto call = r.Step(m, false, 0, kMain);
+        while (call) {
+            order.push_back(call->function - kMain);
+            call = r.Step(m, true, RunWithArgs(m, *call, 8), kMain);
+        }
+        CHECK(order == std::vector<std::uint64_t>{addr::kMalloc, addr::kArgBuild, addr::kRequest, addr::kStringFree,
+                                                  addr::kStringFree});
+    }
 }
 
 TEST_CASE("live events: arguments that do not fit the request are not asked, and what was built is freed") {
@@ -847,6 +918,48 @@ struct ActorList {
     }
 };
 } // namespace
+
+TEST_CASE("carried-warp-269: a room asker's refused event is asked again through its own performer, or not at all") {
+    for (const char* const kind : {"EventRequestActor", "EventProxyRequestActor"}) {
+        Mem m;
+        m.Put64(kMain + addr::kManagerPtr, kHolder);
+        m.Put64(kHolder, kManager);
+        ActorList list(m);
+        constexpr std::uint64_t kAsker = 0x9800000000, kParts = 0x9840000000, kPerformer = 0x9850000000;
+        list.Add(kAsker, kind, {1.5f, 95.5f, -73.5f});
+        PutStarter(m, kAsker);
+        m.Put64(kAsker + CoopPuppet::addr::kActorParts, kParts);
+        m.Put64(kParts + addr::kPerformerSlot, kPerformer);
+        m.Put64(kPerformer + addr::kPerformerActor, kAsker);
+        m.Put32(kPerformer + addr::kPerformerState, 3);   // busy
+        CoopLiveEvents::Requester r;
+        std::vector<std::uint64_t> order;
+        std::uint64_t performer = 0;
+        const auto run = [&] {
+            order.clear();
+            auto call = r.Step(m, false, 0, kMain);
+            while (call) {
+                order.push_back(call->function - kMain);
+                if (call->function == kMain + addr::kPerformerRequest) performer = call->x[0];
+                call = r.Step(m, true, RunWithArgs(m, *call, 8), kMain);
+            }
+        };
+        r.WantWith("Gimmick_Story", {}, kAsker, true);
+        run();
+        CHECK(order == std::vector<std::uint64_t>{addr::kMalloc});
+        CHECK(r.Waiting() == 1);
+        m.Put32(kPerformer + addr::kPerformerState, 0);
+        run();
+        CHECK(order == std::vector<std::uint64_t>{addr::kPerformerRequest});
+        CHECK(performer == kPerformer);
+        // Gone while the ask waited: not asked by name alone.
+        r.WantWith("Gimmick_Story", {}, kAsker, true);
+        m.Put64(kAsker + 0x10000 + 0x40, 0x9600000000);
+        run();
+        CHECK(order.empty());
+        CHECK(r.Waiting() == 0);
+    }
+}
 
 TEST_CASE("live events: a room gimmick event is started by our room's asker, so the room's graph moves") {
     Mem m;
@@ -1393,4 +1506,79 @@ TEST_CASE("fix-twinrova-merge-0144: an ask by body passes Expire with the event 
         CHECK(n.find("SageOfSpirit_BossChange dropped") == std::string::npos);
     }
     CHECK(dropped);
+}
+
+TEST_CASE("design-ruto-meeting-under-way-0153: the way back asks through the scene's own asker, or not at all") {
+    Mem m;
+    m.Put64(kMain + addr::kManagerPtr, kHolder);
+    m.Put64(kHolder, kManager);
+    ActorList list(m);
+    const std::string kRuto = "Get_StoneOfWater_MeetRuto", kJabu = "InsideJabuJabuBelly";
+    constexpr std::array<float, 3> kPlace{1.5f, 95.5f, -73.5f};
+    constexpr std::uint64_t kAsker = 0x9800000000, kParts = 0x9840000000, kPerformer = 0x9850000000;
+    list.Add(0x9880000000, "EventRequestActor", {9.0f, 95.5f, -73.5f});  // another scene's asker in that room
+
+    std::vector<std::uint64_t> order;
+    std::uint64_t performer = 0;
+    std::string name;
+    const auto run = [&](CoopLiveEvents::Requester& r) {
+        order.clear();
+        auto call = r.Step(m, false, 0, kMain);
+        while (call) {
+            order.push_back(call->function - kMain);
+            if (call->function == kMain + addr::kPerformerRequest) {
+                performer = call->x[0];
+                name = m.Str(m.Get64(call->x[1]));
+            }
+            call = r.Step(m, true, Run(m, *call), kMain);
+        }
+    };
+    const auto said = [](CoopLiveEvents::Requester& r, const std::string& what) {
+        int n = 0;
+        for (const auto& line : r.TakeNotes()) n += line.find(what) != std::string::npos ? 1 : 0;
+        return n;
+    };
+
+    // Its asker is not here: never asked by name alone, nor through the other one.
+    CoopLiveEvents::Requester r;
+    r.WantByAsker(kRuto, kJabu, 0, 3'000'000, kPlace);
+    run(r);
+    CHECK(order == std::vector<std::uint64_t>{addr::kMalloc});
+    CHECK(r.Waiting() == 0);
+    CHECK(said(r, "its starter EventRequestActor is not here") == 1);
+
+    list.Add(kAsker, "EventRequestActor", {1.52f, 95.48f, -73.5f});
+    m.Put64(kAsker + CoopPuppet::addr::kActorParts, kParts);
+    m.Put64(kParts + addr::kPerformerSlot, kPerformer);
+    m.Put64(kPerformer + addr::kPerformerActor, kAsker);
+    m.Put32(kPerformer + addr::kPerformerState, 0);
+    r.WantByAsker(kRuto, kJabu, 0, 3'000'000, kPlace);
+    run(r);
+    CHECK(order == std::vector<std::uint64_t>{addr::kPerformerRequest});
+    CHECK(performer == kPerformer);
+    CHECK(name == kRuto);
+    CHECK(said(r, "asked by its starter EventRequestActor itself (result 1)") == 1);
+
+    // Waiting behind another event: dropped once the scene is over for the group, or after its max age.
+    r.WantByAsker(kRuto, kJabu, 0, 3'000'000, kPlace);
+    r.Expire(kJabu, 1'000'000, [](const std::string&) { return false; });
+    CHECK(r.Waiting() == 1);
+    r.Expire(kJabu, 1'000'000, [&](const std::string& n) { return n == kRuto; });
+    CHECK(r.Waiting() == 0);
+    r.WantByAsker(kRuto, kJabu, 0, 3'000'000, kPlace);
+    r.Expire(kJabu, 3'000'000, [](const std::string&) { return false; });
+    CHECK(r.Waiting() == 0);
+}
+
+TEST_CASE("guest-black-0153: a body ask that waited too long is given back, one dropped by leaving is not") {
+    CoopLiveEvents::Requester r;
+    const auto none = [](const std::string&) { return false; };
+    r.WantByBody("SageOfSpirit_BossEnd", "SpiritTemple", 1'000'000, 3'000'000, "Enemy_DungeonBoss_Twinrova");
+    r.Expire("SpiritTemple", 2'000'000, none);
+    CHECK(r.TakeLost().empty());
+    r.Expire("SpiritTemple", 4'000'000, none);
+    CHECK(r.TakeLost() == std::vector<std::string>{"SageOfSpirit_BossEnd"});
+    r.WantByBody("SageOfSpirit_BossEnd", "SpiritTemple", 1'000'000, 3'000'000, "Enemy_DungeonBoss_Twinrova");
+    r.Expire("HyruleField", 9'000'000, none);
+    CHECK(r.TakeLost().empty());
 }

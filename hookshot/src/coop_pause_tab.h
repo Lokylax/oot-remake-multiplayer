@@ -38,6 +38,18 @@ namespace CoopPauseTab {
 // its row and header read "Session ended", not "Could not start" (nothing failed to start; lane 2 shot 01:0x 11-30).
 inline constexpr const char* kHostEndedSays = "The host ended the session.";
 inline constexpr const char* kHostEndedHeader = "Session ended";
+// fix-reconnect-loop-breaker-0152: what it says (and the chat) when the tries to join again after a drop all failed;
+// its header, and the Join row's text, then and when the link kept dropping (coop::net::kLinkLoopSays).
+inline constexpr const char* kGaveUpSays =
+    "The connection was lost and could not be made again. Co-op stopped: choose Join again to retry.";
+inline constexpr const char* kLinkLostHeader = "Connection lost";
+// fix-left-guest-save-words-0153: the last line of every "co-op stopped" note while the game plays on in the co-op
+// folder (CoopSave::PlaysCoopSave), and once in the chat: the title does not offer that folder (the next join
+// keeps a copy of it for that game's host, never for the own Load list: CoopSave's KeepGroupLocked).
+inline constexpr const char* kStillInCoopSave =
+    "You are still in your friend's save. For your own saves go to the title screen: what you play here is not in them.";
+// guest-leave-to-title-0153: the note and the chat line of a guest's own Leave, which walks to the title by itself.
+inline constexpr const char* kLeftToTitle = "Co-op stopped. Back to the title screen and your own saves.";
 
 
 // The game's screens, by their class's vtable (offsets in main, build e0f3ccfaf50065ae; docs/game-ui.md).
@@ -97,6 +109,12 @@ inline constexpr std::uint64_t kPaneOwnY = 0x70, kPaneScreenX = 0x4c, kPaneScree
 // strip's "text in" animation fades, from 0 to 1 in about 250 ms as the strip opens (seen in a run, 2026-11-19, on the
 // fourth tab's N_MenuChangeTextIn_00). kPaneAlpha takes it as its pane.
 inline constexpr std::uint64_t kTextAlphaBlock = 0xb0, kTextAlpha = 0xb0 + 0x74;
+// fix-ootrr-menu-3: how long after the strip is open (state 2) its names may still be fading in; a name of the game's
+// below full alpha later than this was never faded in and is shown by us (NameStuck).
+inline constexpr std::uint64_t kNameFadeMs = 600;
+// Whether a game tab's name must be shown by us: the strip open for `open_ms` and one of its two alphas (its own, its
+// "text in" fade's) still below 1. An alpha that cannot be read (not finite, below 0 or above 1) is left alone.
+bool NameStuck(int strip_state, std::uint64_t open_ms, float own, float text);
 inline constexpr float kFollowMost = 200.0f;   // the most our tab is moved from its own place to follow the fourth
 // (pane): the pane's place marked changed (bit 0x40 of its first word) and its matrices made again, as the game's own
 // place setter (main+0x20a3e0: (pane, x, y, z)) ends for a part after storing x and y at +0x6c; nothing for a pane whose
@@ -290,6 +308,8 @@ public:
     // sends the menu its Back and gives the pad to the rows only once the menu is on its first page again:
     // MinusLeaveList), so B goes exactly one page back. Off: B gives the pad to the rows at once, as before.
     void SetMinusRawBackKeeps(bool keeps) { minus_raw_back_keeps_ = keeps; }
+    // The tree's button under the cursor opens no page: it acts at once (Title screen, Restart to wear it).
+    void SetMinusNoPage(bool none) { minus_no_page_ = none; }
     // The rows have the pad again (the module: the tree's menu is back on its first page, or Left left the list).
     void MinusLeaveList() { minus_list_ = false, minus_moves_ = 0; }
     // Another tab of ours shown as R / L would (the module: Your game's Players row opens the Lobby tab, G3a), with
@@ -301,6 +321,9 @@ public:
     // has a line.
     void MinusViewChanged(int row);
     void MinusEnterList();
+    // The module opened a page on the list itself (the Lobby's Players or Let in): the list has the pad, also before
+    // this tab's lines are read (MinusTabMoved: none yet, so MinusEnterList refused and the page was shut again).
+    void MinusHoldList() { minus_list_ = minus_tab_ >= 0; }
     int MinusLine() const { return minus_line_; }
     int TakeMinusLineDecide() { return std::exchange(minus_line_decide_, -1); }
     bool TakeMinusListBack() { return std::exchange(minus_list_back_, false); }
@@ -393,6 +416,7 @@ private:
     bool minus_list_ = false;           // MinusInList
     bool minus_raw_ = false;            // SetMinusLines' raw
     bool minus_raw_back_ = false;       // SetMinusRawBack
+    bool minus_no_page_ = false;        // SetMinusNoPage
     bool minus_raw_up_ = false, minus_raw_down_ = false;   // SetMinusRawEnds
     bool minus_raw_back_keeps_ = false;                    // SetMinusRawBackKeeps
     std::uint64_t minus_repeated_ = 0;   // this read's held Up / Down repeats (not presses): OnPad
@@ -589,6 +613,8 @@ struct ListLine {
     // A note of co-op's menu (RowKind::kNote): words only, drawn as CoopTabLayout's kNote (no strip, no arrow). Before,
     // it took the button's look, its right arrow too, on a line no pad or mouse could pick (0.14.1, a player's shot).
     bool plain = false;
+    // A row of co-op's menu that cannot be used now (CoopPauseMenu::Row::fixed): drawn dim, the only dim rows.
+    bool unusable = false;
 };
 
 // Row 339b: the line of `lines` that is an empty list's note (ListLine::note) when it is the only line shown besides
@@ -736,10 +762,13 @@ struct SessionView {
     std::string lan_game;                 // a game's view: the game picked, as its row said it
     std::string turned_away;              // a guest the host's game turned away (kicked, banned, full: the Lobby's
                                           // refusal, its short reason), "" not; Leave, then join again
+    std::string turned_next;              // what helps instead of joining again, for co-op the launcher started
+                                          // (coop::net::refuse_next_step: another release, a wrong password); "" none
     bool banned = false;                  // (by the host's ban: joining again cannot work)
+    bool link_loop = false;               // (not by the host: the link kept dropping, CoopLobby::Seen::link_loop)
     std::string host_password;            // the host's Session view: the join password, once A asked for it
     std::string says;                     // the Session view: why the page's last Host or Join did not start
-                                          // (CoopPause::PageSays), while that view shows after it; "" none.
+                                          // (as Menu::SetEnded's), while that view shows after it; "" none.
                                           // kHostEndedSays: the host ended the session (no start failed)
     int typing = -1;                  // the field typed into (0 the room, 1 the password), -1 none
     // While any field is typed into (the Join view's, a game's view's, the host's new password): the list's rows as its
@@ -1007,11 +1036,12 @@ std::string HelpText(const std::string& utf8, std::size_t width_max = kHelpWidth
 // A help longer than the caption, shown whole a page at a time instead of cut with "...": the pages the Mods tab's
 // About text uses (CoopModsTab::HelpPages: each fits kHelpWidth x kHelpLines, ending at a stop or a space), the next
 // one every kHelpPageMs, round again after the last; a new help starts at its first page. Any language: the words
-// stay as they are. Co-op's own helps all fit one page (fix-menu-help-fit-0141, i18n_test "help pages"): what still
-// pages is a mod's About (its author's words) and the title's one-line hint.
+// stay as they are. The helps of co-op's first pages fit one page (fix-menu-help-fit-0141, i18n_test "help pages"); a
+// longer one, and a mod's About (its author's words), turns its pages at a sentence's or a clause's end.
 inline constexpr std::uint64_t kHelpPageMs = 6000;
 // A help as one-line pages (the title's hint line): each at most `letters` letters of width and `bytes` bytes
-// (CoopTextFit's measure), ending at a space where one is in its second half; line ends read as spaces.
+// (CoopTextFit's measure), ending at a sentence's end, else at a space, where one is in its
+// second half; line ends read as spaces.
 std::vector<std::string> LinePages(const std::string& utf8, std::size_t letters, std::size_t bytes);
 class HelpPager {
 public:
@@ -1126,24 +1156,19 @@ std::array<std::array<int, 2>, N> NoneSeen() {   // (LayoutOwnShown's slots, non
 // and our tabs. The width its word drew (tab-gap-0119) did not tell it: the owner's 0.11.9 kit still had the gap.
 // So slot 3 counts when it is visible and the game holds his code (SnailCodeBuiltIn: another mod's code fills no tab;
 // review-0119-b) (charsel-tab-0119).
-// A text pane's kept box of its words (docs/game-ui.md, checked on the strip's words; CoopTextFit::CentredBoxReads
-// checks each read): four f32 from +0x134, the left (-width/2 for centred words), +0x138, the drawn width, the height.
-// The game keeps them only for centred words (row 429).
-inline constexpr std::uint64_t kPaneTextBox = 0x134;
-inline constexpr std::uint64_t kPaneTextLeft = kPaneTextBox;            // f32
-inline constexpr std::uint64_t kPaneTextWidth = kPaneTextBox + 2 * 4;   // f32: the drawn width (0x13c)
-inline constexpr std::uint64_t kPaneTextHeight = kPaneTextBox + 3 * 4;  // f32
-static_assert(kPaneTextWidth == 0x13c && kPaneTextHeight == 0x140);
-// Row 429: the - menu lists' rows (PaOptionBtnLevel_00): the name (left-aligned, no width kept) is measured by the
-// font's scale learned on the value of the same rows (centred, its width kept; the same font and size: test_coop_menu).
+// A text pane's kept drawn width (docs/game-ui.md, checked on the strip's words): 0 for left-aligned words (row 429), and
+// not kept up to date for the words we set on a list row's value (A386).
+inline constexpr std::uint64_t kPaneTextWidth = 0x13c;   // f32
+// The - menu lists' rows (PaOptionBtnLevel_00): the name and the value, the same font and size (test_coop_menu). Both are
+// fitted by the font's own widths (FitPut, CoopTextFit::FitRow), never by the pane's kept width.
 inline constexpr std::string_view kRowNamePane = "/T_Option_00", kRowValuePane = "/T_Text_00", kRowPart = "/Pa_List_";
 inline bool PathEndsWith(std::string_view s, std::string_view end) {
     return s.size() >= end.size() && s.substr(s.size() - end.size()) == end;
 }
-inline bool RowNamePane(std::string_view path) {   // measured (FitPut)
+inline bool RowNamePane(std::string_view path) {
     return path.find(kRowPart) != std::string_view::npos && PathEndsWith(path, kRowNamePane);
 }
-inline bool RowValuePane(std::string_view path) {  // the scale learned on it (FitPut)
+inline bool RowValuePane(std::string_view path) {
     return path.find(kRowPart) != std::string_view::npos && PathEndsWith(path, kRowValuePane);
 }
 inline constexpr std::uint64_t kPaneBoxWidth = 0x58;     // f32: a pane's own size, its width (f_8154b220 sets it; docs/game-ui.md)
@@ -1163,13 +1188,13 @@ bool SnailCodeBuiltIn(std::string_view exefs_list);
 // listed under the pack's folder (".../coop-puppet"). Either fills slot 3 and makes his Customize screen (the same
 // layout CharacterCustomize_00 in both) the one home of Link's look. The kit puts in one or the other, never both.
 bool CharselCodeBuiltIn(std::string_view exefs_list);
-// The - strip's tabs as one compact row (charsel-tab-0119; the owner, 0.11.9 kit: "It's extremely spread out"): before,
-// every tab sat one game step apart, a step the game sized for three or four tabs, so seven ran across the whole bar.
-// Now each two neighbours are as far apart as their words' half widths and the tightest gap the game itself leaves
-// between two of its shown words (at least a tenth of a step, at most a step); a pair with a word not drawn yet (<= 1)
-// keeps one step. The row is centred where the game's shown tabs were. `first`: the game's first tab's x; `step`: its
-// tabs' step; `game`: how many of `widths` (each tab's word width, left to right) are the game's. Each tab's x.
-std::vector<float> TabRowX(float first, float step, int game, const std::vector<float>& widths);
+// The - strip's tabs as one row: every tab one game step from the next, centred where the game's shown tabs were. The lit
+// tab's box is one step wide and the game sizes its step for its words, so no word runs under a neighbour's lit box.
+// (Until 2026-12-23 the row was packed by the words' drawn widths, +0x13c. The game does not write those for the - menu's
+// words: they read 0, or still the + menu's words' widths, so Map sat 114 px from Threads of Time, whose word needs 153,
+// and its lit box covered the word's end.) `first`: the game's first tab's x; `step`: its tabs' step; `game`: how many
+// of the `n` tabs are the game's. Each tab's x, left to right.
+std::vector<float> TabRowX(float first, float step, int game, int n);
 // Character Select's Customize screen while its own state reads open (1, 2): whether co-op takes it as open. Lane 062917
 // (0.11.9): his layout reads open again for about a second while the - menu closes (the strip at 3, closing), and an
 // opening taken there kept his rows' keys from the field. So an opening is taken only with the menu up, and only once the
@@ -1357,7 +1382,8 @@ std::uint64_t OnPad(std::uint64_t buttons, std::int32_t stick[4]) noexcept;
 // does not count), not counting the time an event in our game held it with the pause menu shut (the menu cannot open
 // then; the player's buttons reach the game meanwhile, so a talk can end). Any thread.
 inline constexpr std::uint64_t kToTitleMs = 25000;
-void ToTitle() noexcept;
+// `why`: the log line's words.
+void ToTitle(const char* why = "a join with a file loaded (the host's save is loaded there)") noexcept;
 bool GoingToTitle() noexcept;
 // The drive's phase: 0 none, 1 to System's Title Screen, 2 Title Screen pressed (the question comes), 3 answered. While
 // a map change is underway (CoopSceneFlow::Underway) the drive holds, as for an event (rows 860 890). Any thread.
@@ -1654,6 +1680,18 @@ struct SystemButtonSeen {
 // mouse (`mouse`: x, y in the layout's units), else the one the focus is coming to (1), else none.
 int SystemButtonOf(const std::vector<SystemButtonSeen>& seen, std::optional<std::pair<float, float>> mouse);
 
+// --- System's button of ours beside another mod's (fix-seed-system-button-0153) ---
+// The names it can have (tools/puppet_pack/pause_menu.py SETTINGS_BUTTONS): Pa_Button_05, or the next one where a
+// randomizer seed's layout has a button of its own there (its Save Warp).
+inline constexpr int kOwnButtonFirst = 5, kOwnButtonNames = 3;   // (Pa_Button_05..07)
+// Which one is ours: the last the layout has; -1 none. `framed`: the layout has the pack's part (Pa_CoopHelp_00, made
+// with the button, all or nothing); without it every button there is another mod's.
+int OurSystemButton(bool framed, const std::array<bool, kOwnButtonNames>& have);
+// The step between System's lower rows (Options and down) when `rows` of them show from `top` (y up): the game's own
+// `step`, or less where the last would sit lower than kLowestRowY (five rows: 160 apart, as 0.11.8's five were).
+inline constexpr float kLowestRowY = -780.0f;
+float SystemRowStep(float top, float step, int rows);
+
 // --- One cursor a page (player report 276: the outline on another row or line than the one lit) ---
 // A page's focus frame (the game's own W_Select_00 and the button's Select animation, on a row or on a line of the
 // list) and which row or line shows bright came from two places at two times: on the - menu's page the frame from the
@@ -1665,22 +1703,24 @@ struct PageCursor {
     int frame_row = -1;    // the row (0..kRows-1) whose focus frame shows; -1 none
     int frame_line = -1;   // the list's pane (0..kCursorLines-1) whose focus frame shows; -1 none
     bool list = false;     // the list (or a field's keys) has the pad: the rows dimmed, no frame on them
+    int open_row = -1;     // the rows' cursor, the section open in the list: bright also while the list has the pad
     bool operator==(const PageCursor&) const = default;
 };
 // `row` the rows' cursor, `rows_shown` the rows with words (bit r), `list` whether the list has the pad, `line` the
 // list's pane lit there (-1 none). The frame is on exactly the one thing shown lit, or on nothing.
 PageCursor CursorAt(int row, std::uint32_t rows_shown, bool list, int line);
-// A row's alpha on the - menu's page: the framed one bright, the others a little dim, all dimmed while the list has the
-// pad.
+// A row's alpha on the - menu's page: the framed one and the open section's bright, the others a little dim (dimmer
+// while the list has the pad).
 float MinusRowAlpha(const PageCursor& c, int r);
 // Whether the - page's words are read again at the next update (MinusWords): the Lobby tab's presses run on the game's
 // main thread a frame site later (CoopLobbyTab::NativeTick), so words read from a snapshot that does not hold every
 // queued press yet (fresh false) are stale; read again until it does. Every other tab's presses run at once.
 bool MinusWordsAgain(bool lobby, bool fresh);
 // A list pane's alpha on the - menu's page: `pickable` the panes that can be picked (bit i), `picked` the pane lit (co-op's
-// menu's own selection even while the rows have the pad): the heading (0) a little dim when it cannot be picked, a line of
-// text dim, and while the list has the pad the picked one bright and the others dimmed.
-float MinusLineAlpha(int i, std::uint32_t pickable, int picked, bool list);
+// menu's own selection even while the rows have the pad): the heading (0) a little dim when it cannot be picked, the
+// others readable, the picked one bright. `unusable` the rows that cannot be used now (bit i): the only really dim ones
+// (the one picked less so: it is there to be read).
+float MinusLineAlpha(int i, std::uint32_t pickable, int picked, bool list, std::uint32_t unusable = 0);
 
 // The frame the game's cursor is on (its focused button's name: Pa_Button_NN a row, Pa_List_NN a line of the list;
 // "" or any other none), for the frames a page gives back to the game.

@@ -11,6 +11,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <variant>
 
@@ -20,13 +21,17 @@
 #include "common/logging.h"
 #include "coop_boss_native.h"
 #include "coop_caller_orders.h"
+#include "coop_difficulty.h"
 #include "coop_enemy_forms_game.h"
 #include "coop_enemy_forms_kinds.h"
 #include "coop_fairy.h"
 #include "coop_form_copies.h"
 #include "coop_heroes_villains.h"
+#include "coop_hv_life.h"
+#include "coop_hv_malice.h"
 #include "coop_hv_mode.h"
 #include "coop_hv_possess.h"
+#include "coop_hv_raise.h"
 #include "coop_hv_side_game.h"
 #include "coop_objects.h"
 #include "coop_puppet.h"
@@ -45,6 +50,9 @@ namespace proto = coop::protocol;
 constexpr std::uint64_t kActorComponents = bn::addr::kActorComponents;  // 0x270
 constexpr std::uint64_t kComponentBsa = bn::addr::kComponentBsa;        // 0x188
 constexpr std::uint64_t kBsaBrainVerb = bn::addr::kBsaBrainVerb;        // 0x28
+constexpr std::uint64_t kComponentLife = bn::addr::kComponentLife;      // 0x2b8
+constexpr std::uint64_t kLifeValue = 0x1c10;  // its value entry, the life at its +8 (coop_objects.cpp kLifeValue)
+constexpr std::uint64_t kLifeMax = 0x1c18;    // its max entry, the max at its +8 (coop_objects.cpp kLifeMax)
 constexpr std::uint64_t kAskWaitMs = 3000;    // no answer to our POSSESS_ASK this long: asked again on the next touch
 constexpr std::uint64_t kAfterMs = 1000;      // after a refusal or an end: no touch counted
 constexpr std::uint64_t kFormWaitMs = 5000;   // the form not on this long after "possessed": the enemy put back
@@ -73,9 +81,14 @@ struct Shared {
     std::uint64_t main = 0;
     std::uint8_t self = 0;
     std::deque<proto::PossessState> in;                            // POSSESS_STATEs for the caller
-    std::deque<std::variant<proto::PossessAsk, proto::PossessState>> out;  // for the frame to send
+    std::deque<std::variant<proto::PossessAsk, proto::PossessState, proto::RaiseAsk>> out;  // for the frame to send
     hp::LastHit last_hit;
     std::vector<std::string> lines;  // -> our chat
+    std::vector<std::uint64_t> hidden;  // HiddenActors, for HiddenHere
+    CoopHvMalice::Meter malice;      // our Malice, as the server last said
+    CoopHvRaise::List raise;                 // our raises: the open ask, the enemies made
+    std::vector<std::uint64_t> risen;        // newly made ones, for the caller (CoopHvRaise::Risen)
+    std::set<proto::ObjectId> possessed;     // the enemies other Villains are in: no model of a raise
 };
 
 Shared& TheShared() {
@@ -95,7 +108,7 @@ void Chat(std::string line) {
     if (s.lines.size() < 8) s.lines.push_back(std::move(line));
 }
 
-void Send(std::variant<proto::PossessAsk, proto::PossessState> m) {
+void Send(std::variant<proto::PossessAsk, proto::PossessState, proto::RaiseAsk> m) {
     Shared& s = TheShared();
     std::lock_guard lock(s.mutex);
     s.out.push_back(std::move(m));
@@ -108,6 +121,16 @@ public:
         const bool holding = state_ == State::hiding || state_ == State::possessing || state_ == State::carrying ||
                              state_ == State::placing;
         return taken_ && holding && !taken_->died && !release_sent_ ? taken_->actor : 0;
+    }
+
+    // Every actor a possession hides here: our held enemy and our copies of the others' (for HiddenHere).
+    std::vector<std::uint64_t> HiddenActors() const {
+        std::vector<std::uint64_t> out;
+        if (const std::uint64_t held = HeldActor(); held != 0) out.push_back(held);
+        for (const auto& [id, copy] : copies_) {
+            if (!copy.show && copy.actor != 0) out.push_back(copy.actor);
+        }
+        return out;
     }
 
     std::optional<CoopPuppet::Call> Next(CoopPuppet::Guest& guest, bool after_call, std::uint64_t result,
@@ -126,6 +149,8 @@ public:
             link = s.link;
             self = s.self;
             in.swap(s.in);
+            for (const std::uint64_t a : s.risen) risen_.Add(a);
+            s.risen.clear();
         }
         const std::uint64_t now = NowMs();
         for (const proto::PossessState& m : in) {
@@ -162,10 +187,12 @@ private:
         std::int32_t old_verb = 0;
         std::array<float, 3> form_at{};
         std::int32_t life = 0;
+        std::optional<CoopHvLife::HandOver> over;  // bonus life L1: read once it is hidden (none: not read)
         bool form_seen = false;
         bool died = false;
         bool server_ended = false;  // the server ended it (leash, round) or we left the session: no message back
         bool by_press = false;      // the player's own forms-button end (reason none; any other end is forced)
+        bool life_back = false;     // a lower life was written back into it (hp::Ended: the leave is then forced)
         std::uint64_t since_ms = 0;
     };
     struct Copy {  // another player's possession: our copy of the enemy hidden
@@ -313,7 +340,7 @@ private:
                                          std::uint64_t main) {
         if (release_sent_ && release_again_ms_ != 0 && now >= release_again_ms_) {
             release_again_ms_ = 0;
-            Send(hp::Ended(taken_->id, taken_->died, 0, taken_->by_press));
+            Send(hp::Ended(taken_->id, taken_->died, 0, taken_->by_press, taken_->life_back));
         }
         if (release_sent_ && now - release_at_ms_ > hp::kReleaseWaitMs) {  // no answer: given up
             release_sent_ = false;
@@ -345,6 +372,11 @@ private:
             }
             return nullptr;
         };
+        const auto touched = [&](const Seen& e) {
+            const ef::Kind* kind = proto::hv_kind(e.name) ? kind_of(e) : nullptr;
+            return kind != nullptr && e.id && e.life > 0 && hv::Touching(*link, e.at, kind->camera_radius_m);
+        };
+        risen_.Step(enemies, touched);  // (one we raised is not taken as it rises, but once the spirit was off it)
         for (const Seen& e : enemies) {
             if (e.life <= 0 || proto::hv_kind(e.name)) continue;
             const ef::Kind* kind = kind_of(e);
@@ -359,13 +391,14 @@ private:
         bool spared_touched = false;
         const Seen* touching = hv::PickTouched(
             enemies, touch_.Spared(),
-            [&](const Seen& e) {
-                const ef::Kind* kind = proto::hv_kind(e.name) ? kind_of(e) : nullptr;
-                return kind != nullptr && e.id && e.life > 0 && hv::Touching(*link, e.at, kind->camera_radius_m);
-            },
+            [&](const Seen& e) { return !risen_.Holds(e.actor) && touched(e); },
             [](const Seen& e) { return e.actor; }, &spared_touched);
         const auto fired = touch_.Step(touching ? std::optional<std::uint64_t>(touching->actor) : std::nullopt, now,
                                        spared_touched);
+        if (touch_.SpareNote() && touching) {
+            Say("touched " + touching->name + " at " + At(touching->at) +
+                ": not asked, we were just in it (the spirit leaves its reach first)");
+        }
         if (!fired) {
             return std::nullopt;
         }
@@ -483,7 +516,7 @@ private:
                 return c;
             }
         }
-        return Resume(main);
+        return Resume(guest, main);
     }
 
     // The enemy's entity layer calls this frame (hp::CarriedBodies), chained through Answer (State::layering).
@@ -530,12 +563,74 @@ private:
         return c;
     }
 
-    std::optional<CoopPuppet::Call> Resume(std::uint64_t main) {
+    // The enemy's Life component's value and max words (0: not read).
+    struct LifeAt {
+        std::uint64_t component = 0, value = 0, max = 0;
+        CoopHvLife::Pair now;
+    };
+    static std::optional<LifeAt> ReadLife(CoopPuppet::Guest& guest, std::uint64_t actor) {
+        LifeAt l;
+        std::uint64_t table = 0;
+        if (!guest.Read(actor + kActorComponents, &table, sizeof table) || table == 0 ||
+            !guest.Read(table + kComponentLife, &l.component, sizeof l.component) || l.component == 0 ||
+            !guest.Read(l.component + kLifeValue, &l.value, sizeof l.value) || l.value == 0 ||
+            !guest.Read(l.component + kLifeMax, &l.max, sizeof l.max) || l.max == 0 ||
+            !guest.Read(l.value + 8, &l.now.life, sizeof l.now.life) ||
+            !guest.Read(l.max + 8, &l.now.max, sizeof l.now.max)) {
+            return std::nullopt;
+        }
+        return l;
+    }
+
+    // Bonus life L1 (design-hv-open-options-0152): the hidden enemy's life in force plus the host's bonus, for the form.
+    void TakeLife(CoopPuppet::Guest& guest, Taken& t) {
+        const auto l = ReadLife(guest, t.actor);
+        if (l) {
+            t.over = CoopHvLife::HandOver::Of(
+                l->now, CoopHvMode::InForce().bonus_pct,
+                CoopDifficulty::TheKinds().PctFor(l->component, CoopDifficulty::Now()));
+        }
+        if (!t.over) {
+            Say("hv life: " + t.name + "'s life not read: the form keeps its actor's own");
+            return;
+        }
+        t.life = t.over->enemy.life;
+        const CoopHvLife::Pair form = t.over->Form();
+        Say("hv life: form takes " + std::to_string(form.life) + " of " + std::to_string(form.max) + " (enemy " +
+            std::to_string(t.over->enemy.life) + " of " + std::to_string(t.over->enemy.max) + ", bonus " +
+            std::to_string(t.over->bonus_pct) + " %, difficulty " + std::to_string(t.over->pct) + " %)");
+    }
+
+    // The enemy let go alive: what the form has left, the bonus spent first, into its Life before its brain verb.
+    void GiveLifeBack(CoopPuppet::Guest& guest, Taken& t) {
+        if (t.died || !t.form_seen || !t.over) return;
+        const auto left = CoopEnemyFormsGame::PossessedLife();
+        const auto l = ReadLife(guest, t.actor);
+        if (!left || !l) {
+            Say(std::string("hv life: no hand-back (") + (left ? "the enemy's life not read" : "the form never held it") +
+                ")");
+            return;
+        }
+        const auto back = t.over->Back(left, l->now.life);
+        std::int32_t held = l->now.life;
+        if (back && (!guest.Write(l->value + 8, &*back, sizeof *back) ||
+                     !guest.Read(l->value + 8, &held, sizeof held) || held != *back)) {
+            Say("hv life: the enemy's Life did not take " + std::to_string(*back) + " (read back " +
+                std::to_string(held) + ")");
+            return;
+        }
+        t.life_back = back.has_value();
+        Say("hv life: handed back " + std::to_string(held) + " of " + std::to_string(l->now.max) + " (the form had " +
+            std::to_string(*left) + " left)");
+    }
+
+    std::optional<CoopPuppet::Call> Resume(CoopPuppet::Guest& guest, std::uint64_t main) {
+        GiveLifeBack(guest, *taken_);
         state_ = State::resuming;
         return Verb2(taken_->bsa, taken_->old_verb, main);
     }
 
-    std::optional<CoopPuppet::Call> Answer(CoopPuppet::Guest& /*guest*/, std::uint64_t /*result*/,
+    std::optional<CoopPuppet::Call> Answer(CoopPuppet::Guest& guest, std::uint64_t /*result*/,
                                            std::uint64_t main) {
         const std::uint64_t now = NowMs();
         switch (state_) {
@@ -545,10 +640,12 @@ private:
         case State::hiding: {
             if (taken_->server_ended) {  // ended while it was being hidden: no form, the enemy back
                 Say("the possession ended before the form: " + taken_->name + " is put back");
-                return Resume(main);
+                return Resume(guest, main);
             }
             const std::array<float, 3> at = taken_->form_at;
-            if (!CoopEnemyFormsGame::StartFor(taken_->name, true, &at)) {
+            TakeLife(guest, *taken_);
+            if (!CoopEnemyFormsGame::StartFor(taken_->name, true, &at,
+                                              taken_->over ? std::optional(taken_->over->Form()) : std::nullopt)) {
                 Say("the Villain form was refused at once: " + taken_->name + " is put back");
             }
             taken_->since_ms = now;
@@ -562,7 +659,7 @@ private:
             carried_.Done();
             return NextLayer(main);
         case State::placing:
-            return Resume(main);
+            return Resume(guest, main);
         case State::resuming: {
             Taken& t = *taken_;
             if (t.died) {
@@ -590,7 +687,7 @@ private:
                 killer = s.last_hit.Killer(now);
                 s.last_hit.Reset();
             }
-            Send(hp::Ended(t.id, t.died, killer, t.by_press));
+            Send(hp::Ended(t.id, t.died, killer, t.by_press, t.life_back));
             Say(std::string(t.died ? "died" : "released") + ": " + t.name + " at " + At(t.form_at) +
                 (t.died ? ", killer P" + std::to_string(killer) : std::string()));
             release_sent_ = true;
@@ -620,6 +717,7 @@ private:
     std::uint64_t release_at_ms_ = 0;
     std::map<proto::ObjectId, Copy> copies_;
     hv::TouchHold touch_;
+    CoopHvRaise::Risen risen_;
     hp::UntakeableNote untakeable_;  // fix-hv-kinds-0143: the "not a kind a Villain takes" chat line's rate
     hp::FormHeld form_held_;         // fix-hv-kinds-0143 L1: "hv form: held at"
     std::uint64_t quiet_until_ms_ = 0;
@@ -649,6 +747,12 @@ void NoteEnemies(std::uint64_t main, std::vector<Seen> enemies, const std::array
             if (main == 0) return std::optional<CoopPuppet::Call>{};
             auto call = ThePossession().Next(guest, after_call, result, main);
             HeldStore().store(ThePossession().HeldActor(), std::memory_order_relaxed);
+            {
+                auto hidden = ThePossession().HiddenActors();
+                Shared& s = TheShared();
+                std::lock_guard lock(s.mutex);
+                s.hidden = std::move(hidden);
+            }
             return call;
         });
         return true;
@@ -671,11 +775,125 @@ void OnEvent(const coop::net::Event& event, coop::net::Client& client) {
     s.self = event.kind == coop::net::EventKind::disconnected ? 0 : client.player_number();
     if (const auto* m = std::get_if<proto::PossessState>(&event.message)) {
         s.in.push_back(*m);
+        if (m->status == proto::PossessStatus::possessed && m->player_number != s.self) {
+            s.possessed.insert(m->id);
+        } else if (m->status == proto::PossessStatus::released || m->status == proto::PossessStatus::died) {
+            s.possessed.erase(m->id);
+        }
+    } else if (const auto* ms = std::get_if<proto::MaliceState>(&event.message)) {
+        if (auto line = s.malice.On(*ms, s.self)) {
+            Say("malice: " + std::to_string(ms->points) + " points, ask " + std::to_string(ms->ask) + ", reason " +
+                std::to_string(static_cast<int>(ms->reason)));
+            if (s.lines.size() < 8) s.lines.push_back(std::move(*line));
+        }
+        if (s.self != 0 && ms->player_number == s.self) {
+            using A = CoopHvRaise::List::Answered;
+            const A a = s.raise.Answer(ms->ask, ms->reason == proto::PossessReason::none, NowMs());
+            if (a == A::allowed) {
+                const CoopHvRaise::Made& m = s.raise.All().back();
+                Say("hv raise: allowed, " + m.name + " to rise at " + At(m.at));
+            } else if (a == A::late) {
+                Say("hv raise: answer late, nothing made (the Malice is spent)");
+            }
+        }
+    }
+    using coop::net::EventKind;
+    if (event.kind == EventKind::welcomed || event.kind == EventKind::reconnected ||
+        event.kind == EventKind::disconnected) {
+        s.malice.Reset();  // (a new connection has a new meter)
+        s.raise.DropAsk();
+        s.possessed.clear();
     }
 }
 
+void AskRaise(bool said) {
+    const proto::HvSettings hv = CoopHvMode::InForce();
+    if (!said && (!hv.on || !hv.malice)) return;  // (Y with the option off: nothing, as before it)
+    const auto refuse = [](proto::PossessReason why) { Chat(CoopHvMalice::RefusedLine(why)); };
+    if (!hv.on) {
+        Chat("No raise: Heroes vs Villains is off");
+        return;
+    }
+    if (!hv.malice) return refuse(proto::PossessReason::mode_off);
+    if (CoopHvSideGame::MySide() != proto::HvSide::villain) return refuse(proto::PossessReason::not_villain);
+    if (CoopEnemyFormsGame::OurFormStarted() || HeldActor() != 0) return refuse(proto::PossessReason::taken);
+    const std::uint64_t now = NowMs();
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    const Seen* model = s.link ? CoopHvRaise::PickModel(s.enemies, *s.link,
+                                                        [&s](const Seen& e) { return s.possessed.contains(*e.id); })
+                               : nullptr;
+    if (model == nullptr) {
+        if (s.lines.size() < 8) s.lines.emplace_back("No raise: no enemy near enough to raise another of");
+        return;
+    }
+    const CoopHvRaise::Point at = CoopHvRaise::SpotBeside(model->at, *s.link);
+    const auto number = s.raise.Ask(model->name, at, now);
+    if (!number) return;  // (one is open, or just was)
+    proto::RaiseAsk ask;
+    ask.ask = *number;
+    ask.kind = model->name;
+    ask.at = {at[0], at[1], at[2]};
+    s.out.push_back(std::move(ask));
+    Say("hv raise: ask " + std::to_string(*number) + ", " + model->name + " at " + At(at) + " beside the one at " +
+        At(model->at));
+}
+
+void RaiseScene(std::string_view scene) {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    s.raise.Scene(scene);
+}
+
+RaiseWalk OnRaiseWalk(const std::vector<std::uint64_t>& actors, const std::map<std::uint64_t, std::uint64_t>& live) {
+    RaiseWalk out;
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    if (s.raise.All().empty()) return out;
+    out.bound = s.raise.Bind(live);
+    for (const CoopHvRaise::Made& m : out.bound) {
+        s.risen.push_back(m.address);
+        Say("hv raise: " + m.name + " made at " + At(m.at));
+    }
+    for (const CoopHvRaise::Made& m : s.raise.Keep(actors, NowMs())) {
+        Say("hv raise: " + m.name + " not made (the Malice is spent)");
+        if (s.lines.size() < 8) s.lines.emplace_back("No raise: the game did not make the enemy");
+    }
+    for (const CoopHvRaise::Made& m : s.raise.All()) {
+        if (m.address == 0) out.waiting.push_back(m.name);
+    }
+    return out;
+}
+
+std::vector<CoopHvRaise::Made> Raised() {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    return s.raise.All();
+}
+
+void ForgetRaised() {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    s.raise.Forget();
+    s.risen.clear();
+}
+
+bool OnChat(std::string_view text) {
+    if (CoopHvMalice::IsCommand(text, CoopHvMalice::kRaiseWord)) {
+        AskRaise(true);
+        return true;
+    }
+    if (!CoopHvMalice::IsCommand(text)) return false;
+    const proto::HvSettings hv = CoopHvMode::InForce();
+    const bool villain = CoopHvSideGame::MySide() == proto::HvSide::villain;
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    if (s.lines.size() < 8) s.lines.push_back(s.malice.Line(hv, villain));
+    return true;
+}
+
 void Frame(coop::host::Session* session) {
-    std::deque<std::variant<proto::PossessAsk, proto::PossessState>> out;
+    std::deque<std::variant<proto::PossessAsk, proto::PossessState, proto::RaiseAsk>> out;
     {
         Shared& s = TheShared();
         std::lock_guard lock(s.mutex);
@@ -699,6 +917,12 @@ std::vector<std::string> TakeLines() {
 
 std::uint64_t HeldActor() noexcept {
     return HeldStore().load(std::memory_order_relaxed);
+}
+
+bool HiddenHere(std::uint64_t actor) {
+    Shared& s = TheShared();
+    std::lock_guard lock(s.mutex);
+    return std::find(s.hidden.begin(), s.hidden.end(), actor) != s.hidden.end();
 }
 
 void NoteFormHit(std::uint8_t player) noexcept {

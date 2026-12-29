@@ -6,12 +6,19 @@
 
 #include <string>
 
+#include "coop/net/how_to_update.hpp"
+
 namespace CoopVersionNames {
 
 // The last release of each past protocol (coop::protocol::kProtocolVersion at each tag), nullptr for one never
 // released. A protocol bump adds the release that had the protocol before it (tests/hookshot/lan_test.cpp checks it).
 inline const char* ReleaseOf(int protocol) {
     switch (protocol) {
+    case 32: return "0.15.2";   // (32: test builds before 0.15.2, which ships 33: design-sync-all-0152, the event times)
+    case 31: return "0.15.2";   // (31: test builds before 0.15.2, which ships 32: design-boss-copies-0152 P5, a boss's bones)
+    case 30: return "0.15.2";   // (30: test builds before 0.15.2, which ships 31: design-enhanced-enemies-squadala-side-0153, the enemy files)
+    case 29: return "0.15.2";   // (29: test builds before 0.15.2 too; 30: design-hv-open-options-0152 M1)
+    case 28: return "0.15.1";   // (29: design-boss-rally-0151 P-D, start_in_ms)
     case 27: return "0.15.0";   // (0.15.1 ships 28: design-boss-copy-smooth-0151 P1)
     case 26: return "0.14.3";   // (0.15.0 ships 27: design-reset-fence-seq-0144)
     case 25: return "0.14.2";   // (0.14.2: the randomizer hotfix off 0.14.1, still 25; 0.14.3 ships 26)
@@ -48,7 +55,8 @@ inline std::string Cell(int protocol, int mine) {
 
 // Why it cannot be joined, and what to do (the row's help; "Not now." goes before it when it is pressed).
 inline std::string Why(int protocol, int mine) {
-    if (protocol > mine) return "This game runs a newer version of co-op. Update yours (Update.bat) to join it.";
+    if (protocol > mine) return "This game runs a newer version of co-op. Update yours to join it: " +
+                                std::string(coop::net::how_to_update()) + ".";
     const char* r = ReleaseOf(protocol);
     return r != nullptr ? std::string("This game runs co-op ") + r +
                               ", an older version. Its host needs to update before you can join."

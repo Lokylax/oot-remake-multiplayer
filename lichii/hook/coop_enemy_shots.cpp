@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "coop_enemy_shots.h"
 
+#include "coop_enemy_base.h"
+#include "coop_enemy_set.h"
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
+#include <string>
+
+#include "coop/protocol/spawn_guard.hpp"
 
 namespace CoopEnemyShots {
 
@@ -55,11 +62,12 @@ constexpr std::array<Shot, 5> kBossShots{{
 // Split shots (docs/boss-multiplayer.md): every game keeps the shot its own copy of the boss fires and the owner's
 // is not sent, so the attack is real in every game and hits every player as it would alone. Phantom Ganon's leap
 // out of a painting (stage 1): his thunder bolt to the room's middle and the four shockwaves it sends out in a
-// cross. As copies flown on the owner's path the shockwaves hurt nobody but the owner's Link. Stage 2: his
-// rally ball (Ganondorf's the same): each player rallies their own; the owner's Ganon sends it back as alone, a
-// copy cannot (its AI runs in the owner's game), so a ball sent back into a copy stuns him there, and the stun
-// hands him to that player (the stun hand-over) for the sword: the first ball back stuns him for the group.
-// Each game sees only its own: none is sent.
+// cross. As copies flown on the owner's path the shockwaves hurt nobody but the owner's Link. Never his stage-2
+// rally ball nor Ganondorf's (IsRallyBall; design-boss-rally-0151 P-A): the prefixes below match them, but
+// IsSplitShot leaves them out. They are shooter balls (IsShooterBall): every game's copy boss makes the OWNER's shot
+// with its own Shooter (coop_boss_shooter_table.h: the owner's prepare/shoot/sleep, and P-A's reflect, in order), so
+// each screen flies one native ball from the owner's call; the spawn sync neither sends nor deletes them. Before,
+// a return in a copy's game ran that copy's own answer (NoteOwnRally), which the owner never saw.
 // The rest of the bosses the same way (every-stage two-game runs, 2026-11-21: each of these was one shot, sent from
 // the owner's game): Twinrova's beams, the floor they leave and the guard breakers (each player soaks their own in
 // the Mirror Shield; one sent back into her stuns her there, and the stun hand-over gives her to that player),
@@ -75,7 +83,7 @@ constexpr std::array<std::string_view, 13> kSplit{{"PhantomGanon_Bullet_Thunder"
                                                     "Enemy_MoblinClub_ShockWave", "Dodongo_Bullet_",
                                                     "FlareDancer_Bullet_", "PoeHyrule_Bullet_"}};
 
-const Shot* Find(std::string_view name) {
+const Shot* Fixed(std::string_view name) {
     if (name.ends_with("_MirrorShieldReflect")) {
         return nullptr;  // sent back by Link's shield: his, not the boss's
     }
@@ -90,6 +98,40 @@ const Shot* Find(std::string_view name) {
         }
     }
     return nullptr;
+}
+
+bool IsFixedBeam(std::string_view name) {
+    for (const std::string_view beam : {std::string_view{"BeamosBeam"}, std::string_view{"Enemy_DungeonBoss_Barinade_Beam"},
+                                        std::string_view{"DungeonBossVolvagia_FireBreath"},
+                                        std::string_view{"Bubble_Green_Bullet_Aura"}}) {
+        if (name == beam) return true;
+    }
+    return false;
+}
+
+bool IsFixedRally(std::string_view name) {
+    return (name.ends_with("_Bullet_LightBall") || name.ends_with("_Bullet_ChargeLightBall")) && Fixed(name) != nullptr;
+}
+
+// design-enhanced-enemies-squadala-side-0153 4.4: the row of a projectile a randomizer build cloned (coop_enemy_set.h),
+// null for any other. A clone is named after its donor (Octorok_Bullet_Enemy_Moblin_Club), so its own row comes before
+// the prefixes above, which would give it the donor's maker; a name the tables hold whole stays theirs.
+const CoopEnemySet::Shot* Cloned(std::string_view name) {
+    const CoopEnemySet::Shot* row = CoopEnemySet::ShotOf(name);
+    if (row == nullptr || name.ends_with("_MirrorShieldReflect") || IsFixedBeam(name) || IsFixedRally(name)) {
+        return nullptr;
+    }
+    const auto whole = [name](const Shot& s) { return name == s.prefix; };
+    if (std::any_of(kShots.begin(), kShots.end(), whole) || std::any_of(kBossShots.begin(), kBossShots.end(), whole)) {
+        return nullptr;
+    }
+    return row;
+}
+
+// A clone's maker is one exact enemy: that one, or a custom copy of it (made from its files, it fires the same shot).
+bool MakesClone(std::string_view shooter, std::string_view maker) {
+    return shooter == maker ||
+           (CoopEnemyBase::Known(shooter) && CoopEnemyBase::Of(shooter) == CoopEnemyBase::Of(maker));
 }
 
 bool EnvOff(const char* name) {
@@ -127,25 +169,28 @@ std::chrono::steady_clock::time_point g_rock_noted{};
 } // namespace
 
 bool IsEnemyShot(std::string_view name) {
-    return Find(name) != nullptr;
+    if (const auto* clone = Cloned(name)) {
+        return clone->word != CoopEnemySet::Word::beam;
+    }
+    return Fixed(name) != nullptr;
 }
 
 bool IsLastingBeam(std::string_view name) {
-    for (const std::string_view beam : {std::string_view{"BeamosBeam"}, std::string_view{"Enemy_DungeonBoss_Barinade_Beam"},
-                                        std::string_view{"DungeonBossVolvagia_FireBreath"},
-                                        std::string_view{"Bubble_Green_Bullet_Aura"}}) {
-        if (name == beam) return true;
-    }
-    return false;
+    const auto* clone = Cloned(name);
+    return clone != nullptr ? clone->word == CoopEnemySet::Word::beam : IsFixedBeam(name);
 }
 
 bool IsRallyBall(std::string_view name) {
-    return IsEnemyShot(name) && (name.ends_with("_Bullet_LightBall") || name.ends_with("_Bullet_ChargeLightBall"));
+    return IsFixedRally(name);
 }
 
 std::vector<std::string_view> MakersOf(std::string_view shot) {
     std::vector<std::string_view> out;
-    if (const Shot* s = Find(shot)) {
+    if (const auto* clone = Cloned(shot)) {
+        if (clone->word != CoopEnemySet::Word::beam) out.assign(clone->makers.begin(), clone->makers.end());
+        return out;
+    }
+    if (const Shot* s = Fixed(shot)) {
         for (const std::string_view m : s->makers) {
             if (!m.empty()) {
                 out.push_back(m);
@@ -156,7 +201,8 @@ std::vector<std::string_view> MakersOf(std::string_view shot) {
 }
 
 float MakerRange(std::string_view shot) {
-    for (const std::string_view m : MakersOf(shot)) {
+    for (const std::string_view maker : MakersOf(shot)) {
+        const std::string_view m = CoopEnemyBase::Of(maker);  // (a cloned shot's may be a custom enemy)
         if (m.starts_with("Enemy_DungeonBoss_") || m.starts_with("Enemy_MiddleBoss_")) {
             return 30.0f;
         }
@@ -165,8 +211,14 @@ float MakerRange(std::string_view shot) {
 }
 
 bool IsSplitShot(std::string_view name) {
+    if (const auto* clone = Cloned(name)) {
+        return clone->word == CoopEnemySet::Word::each;
+    }
     if (!SplitOn() || !IsEnemyShot(name)) {
         return false;
+    }
+    if (RallyOn() && IsRallyBall(name)) {
+        return false;  // design-boss-rally-0151 P-A: one shared ball
     }
     for (const std::string_view s : kSplit) {
         if (name.starts_with(s)) {
@@ -178,18 +230,20 @@ bool IsSplitShot(std::string_view name) {
 
 Verdict Decide(std::string_view shot, const Vec3& at, std::span<const Shooter> shooters) {
     const auto makers = MakersOf(shot);
-    if (makers.empty() || IsSplitShot(shot)) {
+    if (makers.empty() || IsSplitShot(shot) || IsShooterBall(shot)) {
         return Verdict::keep;
     }
+    const bool clone = Cloned(shot) != nullptr;
     const float range = MakerRange(shot);
     const Shooter* best = nullptr;
     float best_distance = range;
     for (const Shooter& s : shooters) {
+        const std::string_view name = CoopEnemyBase::Of(s.name);  // (a custom enemy shoots its base's shots)
         bool maker = false;
         for (const std::string_view m : makers) {
-            maker = maker || s.name.starts_with(m);
+            maker = maker || (clone ? MakesClone(s.name, m) : name.starts_with(m));
         }
-        if (!maker || IsEnemyShot(s.name)) {
+        if (!maker || IsEnemyShot(name)) {
             continue;
         }
         const float d = Distance(s.position, at);
@@ -244,7 +298,7 @@ bool StopAtCreate(std::string_view shot, const Vec3& at, std::uint64_t shooter) 
         g_stopped.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    if (!IsEnemyShot(shot) || IsSplitShot(shot) || !On() || !HideOn() || !StopOn()) {
+    if (!IsEnemyShot(shot) || IsSplitShot(shot) || IsShooterBall(shot) || !On() || !HideOn() || !StopOn()) {
         return false;
     }
     // (waits: a busy list once let a copy's own shot be made beside the owner's; its holders only copy the list)
@@ -303,13 +357,42 @@ bool SplitOn() {
     return on;
 }
 
+bool IsShooterBall(std::string_view name) {
+    return (RallyOn() && IsRallyBall(name)) || IsGuardBall(name);
+}
+
+namespace {
+constexpr std::array<std::string_view, 2> kGuardBalls{"Octorok_Bullet", "ScrubDeku_DekuNut"};
+
+bool GuardShotsOn() {
+    static const bool on = !EnvOff("LICHII_COOP_GUARD_SHOTS");
+    return on;
+}
+}  // namespace
+
+bool IsGuardBall(std::string_view name) {
+    return GuardShotsOn() && std::find(kGuardBalls.begin(), kGuardBalls.end(), name) != kGuardBalls.end();
+}
+
+bool FiresGuardBall(std::string_view enemy) {
+    const std::string_view base = CoopEnemyBase::Of(enemy);
+    return GuardShotsOn() && !base.starts_with("Enemy_Scrub_ForestStage") &&
+           (base.starts_with("Enemy_Octorok") || base.starts_with("Enemy_Scrub_"));
+}
+
+bool RallyOn() {
+    static const bool on = !EnvOff("LICHII_COOP_BOSS_RALLY");
+    return on;
+}
+
 bool IsTrailRock(std::string_view name) {
     // The spawners' rocks (owner and player logs 12-14/12-15: `rock made: Obj_RollingRock_A_02` and _A_03).
-    return name == "Obj_RollingRock_A_02" || name == "Obj_RollingRock_A_03";
+    // One list with the server's guard (fix-dmt-rocks-spawn-guard-0152: they were refused there, so no guest saw one).
+    return coop::protocol::spawn_guard::IsTrailRock(name);
 }
 
 bool IsRockScene(std::string_view scene) {
-    return scene == "DeathMountainTrail_Adult" || scene == "DeathMountainTrail_Child";
+    return coop::protocol::spawn_guard::IsTrailRockScene(scene);
 }
 
 void NoteRockOwner(std::uint8_t self, std::uint8_t owner, std::uint64_t now_us) {

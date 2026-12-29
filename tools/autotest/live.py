@@ -44,6 +44,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hookshot  # noqa: E402  (the same folder)
 import kit_tools  # noqa: E402
+import kit_needs  # noqa: E402
 import lanes  # noqa: E402  (the same folder; it brings tools/hookshot/hs.py)
 import session_activity  # noqa: E402  (a client of a game's bridge keeps the idle watchdog off)
 
@@ -242,12 +243,16 @@ def runner_argv(a, games, port, pipe, d):
     for x in TAGS:
         if x in games:
             argv += ["--game-%s" % x.lower(), games[x]]
+    if list(games) == ["B"]:
+        argv += ["--only", "B"]   # (hookshot.py run takes game B alone only when told so)
     if a.server:
         argv += ["--server", a.server]
     if getattr(a, "host_in_game", False):
         argv.append("--host-in-game")   # (hookshot.py run refuses it with --server, and without --script-b)
         if getattr(a, "b_joins_in_game", False):
             argv.append("--b-joins-in-game")   # (B co-op off at its start: it joins from its own page, live.py join)
+    if getattr(a, "allow_unlinked", False):
+        argv.append("--allow-unlinked")
     argv += ["--port", str(port), "--out", d, "--name", "live", "--pipe", pipe, "--keep-open", "--every", "0",
              "--password", SERVER_PASSWORD, "--scenario-timeout", str(a.boot_timeout)]
     if a.no_restore:
@@ -442,6 +447,12 @@ def bridge(s, x, timeout=15):
     return hookshot.Bridge.connect(s["games"][x]["pipe"], timeout=timeout)
 
 
+def attached_lacks(x, what, option):
+    """The error for a file an attached session was not given."""
+    return SystemExit("this session was attached without game %s's %s: attach again, in a new folder, with --%s-%s FILE"
+                      % (x, what, option, x.lower()))
+
+
 def new_lines(d, s, x, match=None):
     """The game's co-op log lines since the last look (noise left out), at most MAX_LINES (the newest).
     With `match` (a text), only the lines holding it, the OLDEST MAX_LINES of them; the cursor given moves past the lines
@@ -449,6 +460,8 @@ def new_lines(d, s, x, match=None):
     no match is lost). The caller keeps this cursor apart from the plain one: the lines a match left out are still there
     for a plain look."""
     path = s["games"][x]["log"]
+    if not path:
+        return []   # (live.py attach without a log)
     if match:
         return _new_matching(path, s, x, match)
     try:
@@ -497,6 +510,10 @@ def snapshot(b):
     for k in ("pos", "facing", "camera", "life", "max_life", "rupees", "age", "event", "loading", "prompt"):
         if k in g:
             out[k] = g[k]
+    # what is up over the game: a shot never shows a mod's window (co-op's pages on Longshot v4), these say it is there
+    over = r.get("overlays") or {}
+    if over.get("ui_focus") or over.get("menu_open"):
+        out["overlays"] = {k: over.get(k) for k in ("menu_open", "ui_focus", "focus")}
     return out
 
 
@@ -542,6 +559,21 @@ def state(a):
     return kit_tools.StateHistory(os.path.join(d, "state-history.json")).reply(out, getattr(a, "since", None))
 
 
+def older_module(s, x, script):
+    """Why game x cannot run this script: a line its module is too old to know (kit_needs); None when it can, or when
+    no line needs a newer one."""
+    needs, port = kit_needs.script_needs(script), s["games"][x].get("playtest_port")
+    if not needs or not port:
+        return None
+    c = playtest_client.Client(port, timeout=5.0, hold=False)
+    try:
+        kit_needs.refuse_older(c, needs, "this script")
+    except ValueError as e:
+        return str(e)
+    finally:
+        c.close()
+
+
 def do(a):
     d = os.path.abspath(a.session)
     s = open_session(d)
@@ -553,6 +585,11 @@ def do(a):
         return {"error": "ScriptError: %s" % e}
     if x not in session_tags(s):
         return {"error": "game %s is not in this session (it has %s)" % (x, " and ".join(session_tags(s)))}
+    if not s["games"][x]["commands"] and any(st.kind in hookshot.MODULE_ONLY for st in steps):
+        raise attached_lacks(x, "commands file", "commands")
+    why = older_module(s, x, a.script)
+    if why:
+        return {"error": why}
     b = bridge(s, x)
     err = None
     try:
@@ -569,6 +606,38 @@ def do(a):
         out["error"] = err
     save(d, s)
     return out
+
+
+def attach(a, connect=None):
+    """session.json for games live.py did not start, so the session tools reach them. It starts, stops and watches
+    nothing: no watchdog, no server, no relaunch."""
+    d = os.path.abspath(a.session)
+    if os.path.exists(session_file(d)):
+        raise SystemExit("%s already holds a session: give a new folder" % d)
+    games = {}
+    for x in TAGS:
+        k = x.lower()
+        pipe = getattr(a, "pipe_" + k)
+        files = {n: getattr(a, "%s_%s" % (n, k)) for n in ("commands", "log")}
+        if not pipe:
+            if any(files.values()) or getattr(a, "port_" + k):
+                raise SystemExit("game %s: --port-%s, --log-%s and --commands-%s need its --pipe-%s" % (x, k, k, k, k))
+            continue
+        if files["log"] and not os.path.isfile(files["log"]):
+            raise SystemExit("--log-%s: no such file" % k)
+        if files["commands"] and not os.path.isdir(os.path.dirname(os.path.abspath(files["commands"]))):
+            raise SystemExit("--commands-%s: its folder is not there" % k)
+        try:
+            (connect or hookshot.Bridge.connect)(pipe, timeout=5.0).close()
+        except OSError as e:
+            raise SystemExit("--pipe-%s: no game answers there (%s)" % (k, e))
+        games[x] = dict({n: os.path.abspath(f) if f else None for n, f in files.items()}, pipe=pipe,
+                        playtest_port=getattr(a, "port_" + k))
+    if not games:
+        raise SystemExit("give --pipe-a and/or --pipe-b (the game's HOS_CONTROL name)")
+    os.makedirs(d, exist_ok=True)
+    write_json(session_file(d), {"games": games, "offsets": {}, "started": time.time(), "attached": True})
+    return {"attached": games}
 
 
 def take_shot(s, x, path):
@@ -596,6 +665,9 @@ def checkpoint(a):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", a.tag):
         raise SystemExit("a tag is letters, digits, - and _")
     s = open_session(d)
+    for x in session_tags(s):
+        if not s["games"][x]["commands"]:
+            raise attached_lacks(x, "commands file", "commands")
     cps = os.path.join(d, "checkpoints")
     os.makedirs(cps, exist_ok=True)
     out = {"tag": a.tag}
@@ -638,6 +710,7 @@ def checkpoint(a):
 # --- the watchdog ------------------------------------------------------------------------------------------------
 
 QUIT_CONNECT_S = 2.0   # a live game's pipe exists already (Longshot 4.1: control on; 4.2: from the builder's start)
+ATTACHED = "this session was attached (live.py attach): "   # its games are another run's
 STILL_BOOTING = "the session is still booting (live.py start has not answered): wait for it"
 
 
@@ -709,11 +782,43 @@ def plan(d, what, why):
     return s
 
 
+def quit_attached(d, a, quit, wait, clock, sleep, gone=None):
+    """An attached session has no process id: the game is asked to quit over its control pipe, and is closed once
+    nothing answers there. It cannot be killed or started again from here."""
+    if a.kill:
+        return {"error": ATTACHED + "it has no process to kill (quit_game without `kill` asks the game to close)"}
+    s = load(d)
+    if a.player not in s["games"]:
+        return {"error": "game %s is not in this session" % a.player}
+    try:
+        quit(s, a.player)
+    except Exception as e:
+        return {"error": "quit not reached (%s): close the game where it was started" % e}
+    gone = gone or pipe_gone
+    end = clock() + wait
+    while not gone(s, a.player):
+        if clock() >= end:
+            return {"error": "quit asked, but the game still answers after %d s: close it where it was started" % wait}
+        sleep(0.5)
+    plan(d, a.player, "quit")
+    return {"player": a.player, "how": "asked to quit, and it closed (attached session: start it again where it was started, not with `relaunch`)"}
+
+
+def pipe_gone(s, x):
+    try:
+        bridge(s, x, timeout=1.0).close()
+        return False
+    except OSError:
+        return True
+
+
 def quit_one(a, alive=None, quit=None, killer=None, wait=QUIT_WAIT, clock=time.monotonic, sleep=time.sleep):
     """Closes one game in the middle of a session (asked to quit, or `--kill`ed as a crash would end it)."""
     alive = alive or lanes.hs.pid_alive
     quit, killer = quit or quit_game, killer or kill
     d = os.path.abspath(a.session)
+    if open_session(d).get("attached"):
+        return quit_attached(d, a, quit, wait, clock, sleep)
     if open_session(d).get("booted") is False:   # (a quit now fails start's boot script and closes the session)
         return {"error": STILL_BOOTING}
     if a.player not in session_tags(load(d)):
@@ -770,7 +875,8 @@ def server_cmd(a, alive=None, killer=None, popen=None, sleep=time.sleep, holder=
     s = open_session(d)
     r = s.get("runner")
     if not r:
-        raise SystemExit("this session was started by an older live.py: no server settings kept")
+        raise SystemExit("this session was started by an older live.py: no server settings kept" if not s.get("attached") else
+                         ATTACHED + "it has no server of its own")
     pid = game_pids(d)[1]
     if a.action == "stop":
         plan(d, "server", "stopped")
@@ -857,7 +963,8 @@ def client_cmd(a, alive=None, killer=None, popen=None, sleep=time.sleep):
     s = open_session(d)
     r = s.get("runner")
     if not r:
-        raise SystemExit("this session was started by an older live.py: no server settings kept")
+        raise SystemExit("this session was started by an older live.py: no server settings kept" if not s.get("attached") else
+                         ATTACHED + "it has no server of its own")
     name = a.name
     if not CLIENT_NAME.match(name):
         return {"error": "client name %r: 1 to 12 letters, digits, - or _" % name}
@@ -1139,6 +1246,17 @@ def rotate_log(log, held_s=ROTATE_HELD_S, replace=os.replace, sleep=time.sleep, 
             sleep(0.5)
 
 
+def forget_marks(d, x):
+    """Game x's log starts again: every mark kept (kit_session.py) is before it now."""
+    path = os.path.join(d, "marks.json")
+    with hookshot.json_lock(d):
+        marks = read_json(path, {}) or {}
+        for m in marks.values():
+            m.pop(x, None)
+        if marks:
+            write_json(path, marks)
+
+
 def relaunch(a, alive=None, runner=None, rotate=rotate_log, closer=None):
     """Starts a game that `quit` closed (or that crashed) again, joining the session's server."""
     alive = alive or lanes.hs.pid_alive
@@ -1148,7 +1266,8 @@ def relaunch(a, alive=None, runner=None, rotate=rotate_log, closer=None):
         return {"error": STILL_BOOTING}
     r = s.get("runner")
     if not r:
-        raise SystemExit("this session was started by an older live.py: no runner settings kept")
+        raise SystemExit(ATTACHED + "start the game again where it was started" if s.get("attached") else
+                         "this session was started by an older live.py: no runner settings kept")
     x = a.player
     if x not in session_tags(s):
         return {"error": "game %s is not in this session (it has %s)" % (x, " and ".join(session_tags(s)))}
@@ -1185,6 +1304,7 @@ def relaunch(a, alive=None, runner=None, rotate=rotate_log, closer=None):
     held = rotate(log)   # the runner writes game-out-X.txt from the start: the old one is kept beside it
     if held:   # (x stays planned down, as after a failed runner: the watchdog must not read its dead pid as 'game x ended'
         return {"error": held, "player": x, "boot": "FAILED: the game stays down"}   # and close the other game)
+    forget_marks(d, x)
     import contextlib
     with contextlib.redirect_stdout(sys.stderr):      # (the runner's boot lines: stdout is the ONE JSON answer, as start)
         code = (runner or hookshot.main)(relaunch_argv(r, d, x, a.boot, a.no_load, a.restore,
@@ -1276,6 +1396,8 @@ def wait_log(session, x, pattern, mn=1, mx=None, timeout=60.0, clock=time.monoto
     d = os.path.abspath(session)
     s = open_session(d)
     rx = re.compile(pattern)
+    if not s["games"][x]["log"]:
+        raise attached_lacks(x, "log file", "log")
     end = clock() + float(timeout)
     while True:
         hits = [ln for ln in hookshot.read_text(s["games"][x]["log"]).splitlines() if rx.search(ln)]
@@ -1618,6 +1740,9 @@ def main(argv=None):
     st.add_argument("--boot-timeout", type=int, default=900)
     st.add_argument("--allow-pack-diff", action="store_true",
                     help="start even when the two homes' puppet packs differ (default: SETUP-FAIL, kit_pack.py)")
+    st.add_argument("--allow-unlinked", action="store_true",
+                    help="start even when the two games are not in one session after the boot (a guest kept out on "
+                         "purpose; default: SETUP-FAIL, hookshot.py wait_linked)")
     st.add_argument("--display", help="the monitor the game windows go to, by device name (default $%s, else %s): "
                                       "tools/autotest/placement.py" % (hookshot.placement.ENV,
                                                                        hookshot.placement.DEFAULT_DISPLAY))
@@ -1684,6 +1809,13 @@ def main(argv=None):
                                help="the state_id of an earlier look: only what changed since it (default: all)")
         elif name == "checkpoint":
             q.add_argument("tag")
+    at = sub.add_parser("attach", help="a session folder for games started another way, so the session tools reach them")
+    at.add_argument("--session", required=True)
+    for x in ("a", "b"):
+        at.add_argument("--pipe-" + x, help="game %s's HOS_CONTROL name" % x.upper())
+        at.add_argument("--port-" + x, type=int, help="its LICHII_COOP_PLAYTEST_PORT")
+        at.add_argument("--log-" + x, help="its log file (lines, wait log)")
+        at.add_argument("--commands-" + x, help="its LICHII_COOP_TEST_COMMANDS file (act, both)")
     rp = sub.add_parser("replay", help="run the calls of a call log again (docs/playtest.md, \"Kit helpers\")")
     rp.add_argument("files", nargs="*", metavar="FILE", help="call logs (default: calls.jsonl of --session)")
     rp.add_argument("--session", help="the session the games are in (needed for oot-playtest and live calls)")
@@ -1707,7 +1839,7 @@ def main(argv=None):
     try:
         out = {"start": start, "do": do, "state": state, "shot": shot, "checkpoint": checkpoint, "stop": stop,
                "watchdog": watchdog, "quit": quit_one, "server": server_cmd, "client": client_cmd,
-               "relaunch": relaunch, "join": join, "actors": actors}[a.cmd](a)
+               "relaunch": relaunch, "join": join, "actors": actors, "attach": attach}[a.cmd](a)
     except (Exception, SystemExit) as e:
         log_call(a, False, "%s: %s" % (e.__class__.__name__, e), began)
         raise

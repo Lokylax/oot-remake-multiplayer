@@ -29,7 +29,7 @@
 #   Uninstall Squadala.bat  Squadala's Longshot 4 install off this PC (scripts\uninstall.ps1; asks to keep the saves)
 #   Choose Game File.bat    another game file (.nup) for the game: Start Squadala.bat -ChooseGame (a list of the .nup files found, or one dragged in)
 #   server\                 coop_server.exe and the Visual C++ runtime
-#   hookshot\               hookshot_coop.dll (the co-op module), the runtime, TOOLS.txt (the pack tool's Python), OOTRR.txt, CHARACTER-SELECT.txt;
+#   hookshot\               hookshot_coop.dll (the co-op module), the runtime, TOOLS.txt (the pack tool's Python), OOTRR.txt, enemies-extra\, CHARACTER-SELECT.txt;
 #                           squadala-steam-link.exe + steam_appid.txt (the Steam link, MIT); steam_api64.dll (Valve's, release kits: -SteamSdk)
 #   scripts\                everything else the launcher runs; collect-logs.cmd for bug reports
 #   tools\puppet_pack\      builds the other players' Link from the player's own game
@@ -58,7 +58,7 @@
 # -DeltaFrom    the previous release's Squadala-<prev>-windows.zip: also Squadala-<tag>-windows-from-<prev>.zip and its
 #               .sha256, the changed-files update (make_update_delta.ps1; design-build-seconds-0144 3.11, row bs-13).
 #               Not uploading them is the undo: every updater then takes the whole zip
-# -Longshot4Program  Squadala's Longshot 4 program (v4.2.0 + hookshot/patches-v4; design-longshot4-install I1): into
+# -Longshot4Program  Squadala's Longshot 4 program (v4.3.1 + hookshot/patches-v4; design-longshot4-install I1): into
 #               longshot4\Longshot.exe with longshot4\squadala-program.json (made_for = hookshot/PIN-v4's tag, bases = its
 #               builder's SHA-256); Start Squadala.bat then installs onto the player's Longshot (scripts\longshot-install.ps1)
 # -Builders     squadala-builders.json from CI's squadala-builder workflow for this release (design-longshot4-install I2):
@@ -138,8 +138,8 @@ $KitTools = @('README.txt', 'Revert.bat', 'NVIDIA DLSS.bat', 'AMD FSR 4.bat', 'I
 $KitHomeTop = @('start-server.cmd', 'make-puppet-pack.cmd', 'coop-options.ini')
 $KitHomeName = 'Squadala files'
 $KitScripts = @('start.ps1', 'start-checks.ps1', 'play.ps1', 'coop-ini.ps1', 'kit-paths.ps1', 'hosting.ps1', 'relay-join.ps1',
-    'invite.ps1', 'discord_status.py', 'update.ps1', 'start-server.ps1', 'collect-logs.ps1', 'collect-logs.cmd', 'problem-report.ps1', 'problem-report.cmd', 'problem-send.ps1', 'problem-send-url.txt',
-    'log-mask.ps1', 'windows-checks.ps1', 'console-mode.ps1', 'local-coop.ps1', 'local-coop-start.ps1', 'local-setup.ps1', 'local-pads.ps1', 'character-select.ps1', 'kit-v4-home.ps1',
+    'invite.ps1', 'discord_status.py', 'update.ps1', 'start-server.ps1', 'collect-logs.ps1', 'collect-logs.cmd', 'problem-report.ps1', 'problem-report.cmd', 'problem-send.ps1', 'player-report.ps1', 'player-report.cmd', 'problem-send-url.txt',
+    'log-mask.ps1', 'windows-checks.ps1', 'console-mode.ps1', 'local-coop.ps1', 'local-coop-start.ps1', 'local-setup.ps1', 'local-page.ps1', 'local-pads.ps1', 'character-select.ps1', 'kit-v4-home.ps1',
     'longshot-find.ps1', 'longshot-install.ps1', 'uninstall.ps1', 'puppet-pack.ps1', 'kit-layout.ps1', 'check-hosting.ps1', 'upscalers-v4.ps1', 'upscaler.ps1')
 $KitDocs = @(@('setup.md', 'SETUP.md'), @('known-issues.md', 'KNOWN-ISSUES.md'))
 # Never in this kit (emulator kits only); make_kit_hookshot refuses a kit that has one.
@@ -286,6 +286,15 @@ if (Test-KitVersionStamp $Release) {
 }
 Copy-Text (Join-Path $src 'hookshot\TOOLS.txt') (Join-Path $hsKit 'TOOLS.txt')   # (the pack tool's Python: puppet-pack.ps1)
 Copy-Text (Join-Path $src 'hookshot\OOTRR.txt') (Join-Path $hsKit 'OOTRR.txt')   # (the randomizer the build fetches)
+# (the extra enemy files, enemies/extra: longshot-install.ps1 gives them to the randomizer when OOTRR.txt says extra_behaviors=1)
+$extraSrc = (Resolve-Path -LiteralPath (Join-Path $repo 'enemies\extra')).Path.TrimEnd('\')
+$extraKit = Join-Path $hsKit 'enemies-extra'
+if (Test-Path -LiteralPath $extraKit) { Remove-Item -LiteralPath $extraKit -Recurse -Force }
+foreach ($f in @(Get-ChildItem -LiteralPath $extraSrc -Recurse -File)) {
+    $to = Join-Path $extraKit $f.FullName.Substring($extraSrc.Length + 1)
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+    Copy-Text $f.FullName $to
+}
 Copy-Text (Join-Path $src 'hookshot\CHARACTER-SELECT.txt') (Join-Path $hsKit 'CHARACTER-SELECT.txt')   # (Snail's mod the start fetches, asked first)
 # (build-legacy-glitches-0144: the mods the kit carries whole, byte for byte: hookshot\mods\<folder>, Legacy Glitches by
 # Layz; longshot-install.ps1 Install-SquadalaBundledMods puts each into the profile, off)
@@ -462,9 +471,10 @@ if (-not $NoZip) {
     $sum = Join-Path $OutRoot "$name-windows.sha256"
     [System.IO.File]::WriteAllText($sum, "$hash  $name-windows.zip`n", [System.Text.Encoding]::ASCII)
     if (Test-Path -LiteralPath "$zip.sha256") { Remove-Item -LiteralPath "$zip.sha256" -Force }   # (an earlier make's old name: never uploaded)
+    Write-KitProgramSums $top (Join-Path $OutRoot "$name-windows-programs.sha256")   # (our own programs, one by one: kit_pack.ps1)
     Copy-Item -LiteralPath (Join-Path $top 'Tools\Update.bat') -Destination (Join-Path $OutRoot 'Update.bat') -Force
     Write-Host ('Zip: {0} ({1:N1} MB), SHA-256 {2}' -f $zip, ((Get-Item $zip).Length / 1MB), $hash)
-    Write-Host "Release assets: $name-windows.zip, $name-windows.sha256 and Update.bat, all in $OutRoot"
+    Write-Host "Release assets: $name-windows.zip, $name-windows.sha256, $name-windows-programs.sha256 and Update.bat, all in $OutRoot"
     Mark-KitStep 'zip'
     if ($DeltaFrom) {
         if ((Split-Path -Leaf $DeltaFrom) -notmatch '^Squadala-(v\d[0-9A-Za-z.-]*)-windows\.zip$') { throw "-DeltaFrom: not a Squadala-<tag>-windows.zip: $DeltaFrom" }

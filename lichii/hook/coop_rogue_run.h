@@ -11,7 +11,8 @@
 // any state but idle/leaving; Cancel (a trip that failed before the mount) -> idle at once.
 //
 // Wire (design 3, no new message: MOD_DATA mod "coop"): the host's "trial_run", 39 bytes, little-endian; every
-// player's "trial_me", 8 bytes. A length-0 trial_run is the cleared value = idle.
+// player's "trial_me", 9 bytes (version 2; 0.15.1 and before: version 1, 8 bytes). A length-0 trial_run is the cleared
+// value = idle. The run's features send their own values under mod "coop.trial" (coop_rogue_wire.h).
 #pragma once
 
 #include <array>
@@ -38,8 +39,13 @@ inline constexpr std::uint32_t kCountdownMs = 5000;
 inline constexpr std::uint32_t kOverMs = 3000;
 inline constexpr std::uint32_t kNoHostMs = 10000;      // P1d: a guest with no host trial_run this long: its run ends
 inline constexpr std::uint32_t kSendEveryMs = 1000;    // trial_run again every 1 s in waves
+// A mirror's clock (waves) runs on from the host's last value: at most this far, a host that stalls holds the run.
+inline constexpr std::uint32_t kMirrorAheadMs = 3000;
+// A value this little behind the mirror's clock only came late: the clock goes on and does not step back.
+inline constexpr std::uint32_t kMirrorLateMs = 500;
 inline constexpr std::uint32_t kSendGapMs = 250;       // MOD_DATA: one send per 250 ms (docs/protocol.md)
 inline constexpr std::uint32_t kOtherHostMs = 3000;    // an owner the session names a guest: its run ends after this
+inline constexpr std::uint32_t kOrphanResultMs = 20000;   // a guest whose owner is gone: its result shows this long
 
 // The arenas by id (trial_run's u8): design 2's fallback order, then design-rogue-field-arena F1's play circle
 // (coop_rogue_arena.h kRows: the same names in the same order).
@@ -51,6 +57,7 @@ std::string_view ArenaName(std::uint8_t id);   // (an unknown id: the first aren
 inline constexpr std::uint8_t kFlagSoloPause = 1;   // trial_run flags bit0: the game's own pause stops the run (solo)
 inline constexpr std::uint8_t kFlagBosses = 2;      // bit1 (design-rogue-bosses B1): the host's run has boss waves
 inline constexpr std::uint8_t kFlagArenaBoss = 4;   // bit2 (B3): its boss waves bring the arena's own dungeon boss
+inline constexpr std::uint8_t kFlagWeekly = 8;     // bit3: This week's Trial (coop_rogue_week.h); shrines are on in it
 
 struct RunInfo {
     RunState state = RunState::idle;
@@ -66,13 +73,19 @@ struct RunInfo {
     std::uint32_t elapsed_ms = 0;    // the run's clock: runs in waves only (ms of the owner's game time: class Run)
     std::uint16_t state_left_ms = 0; // gather/countdown/over: ms left in the state (the wire's u16: the gather's
                                      // first 24.5 s of 90 read 65535)
-    std::uint8_t party_size = 0;     // players when the countdown began
+    std::uint8_t party_size = 0;     // players in the arena: at the countdown, then at each wave start (SetParty)
     bool operator==(const RunInfo&) const = default;
 };
 
 inline constexpr std::size_t kRunWireSize = 39;
-inline constexpr std::size_t kMeWireSize = 8;
-inline constexpr std::uint8_t kWireVersion = 1;
+inline constexpr std::uint8_t kWireVersion = 1;     // trial_run's
+inline constexpr std::size_t kMeWireSize = 9;
+inline constexpr std::size_t kMeWireSizeV1 = 8;
+inline constexpr std::uint8_t kMeVersion = 2;       // trial_me's (2, design-trial-six-merge-0153: + the kit)
+// Start stays grey while a player's trial_me is older than this ("needs the update"): from 2 a game knows the things a
+// run puts in the arena (shrines, chests, pots); an older one would show a chest with no rules. 1: only a game with no
+// trial_me at all is refused, as in 0.15.1 (KnowsProps still keeps the props out of its run).
+inline constexpr std::uint8_t kStartMeVersion = 2;
 
 // idle -> empty (the cleared value).
 std::vector<std::uint8_t> PackRun(const RunInfo& r);
@@ -105,6 +118,8 @@ struct MeInfo {
     // run's id while the host's run is on; 0 otherwise. Bytes 6-7, the old spare: older games write 0 and never read
     // them, so to them this game is an idle player as before (no new phase: their UnpackMe would refuse it).
     std::uint16_t out_run = 0;
+    std::uint8_t kit = 0;                 // (version 2) the kit's id: 0 Starter, 1-5 the hero kits, the rest free
+    std::uint8_t version = kMeVersion;    // as read (never packed: ours is kMeVersion)
     bool operator==(const MeInfo&) const = default;
 };
 // A run id's out_run tag (never 0).
@@ -116,6 +131,14 @@ inline std::uint16_t OutRunOf(const std::optional<RunInfo>& host, std::uint32_t 
 }
 // The host: whether a player's trial_me says it is out of our run 'run_id' (the gather does not wait for it).
 inline bool OutOf(const MeInfo& m, std::uint32_t run_id) { return m.out_run != 0 && m.out_run == OutTag(run_id); }
+// Start: a player's game can take part (its trial_me; nothing: a game without the mode).
+inline bool MayStart(const std::optional<MeInfo>& m) { return m && m->version >= kStartMeVersion; }
+// A player who is in the run or on his way in. (On his way counts: a game says travelling while it already stands in the
+// arena waiting for the next wave, ArriveAt.)
+inline bool OnTheRun(const MeInfo& m) { return m.phase == Phase::travelling || m.phase == Phase::in_arena; }
+// Whether the props of a run may stand with this player in the session: his game knows them (version 2), or he is not in
+// the run (an older game comes in by its own Join run).
+inline bool KnowsProps(const MeInfo& m) { return m.version >= 2 || !OnTheRun(m); }
 
 // ---- design-trial-guest-page-0145 P2: a guest's own way out (Leave run) is the disconnect path (Run::Drop) asked by a
 // menu row; one gate for it and the owner's End run. ----
@@ -140,6 +163,29 @@ bool BackInRun(bool said_left, const MeInfo& now);
 // A guest's Rejoin run: the host's run is the one we left (done_run_id) and still takes players (gather, countdown or
 // waves: the existing mid-run join); over / result / leaving: wait for the host's next one.
 bool RejoinOpen(const std::optional<RunInfo>& host, std::uint32_t done_run_id);
+
+// ---- design-trial-midrun-players-0152 P2: a player who comes to a run already on chooses it (Join run). ----
+// A guest with no run of its own hears the host's run in `state`: too late to be taken along unasked (it is out of that
+// run, the done-run state, until Join run). asked: it was there for the run's gather, or asked for it (Join / Rejoin run).
+bool LateJoin(bool was_idle, RunState state, bool asked);
+// A guest whose trip reached the arena in wave `arrived_wave`: it is in the arena (trial_me in_arena: counted, standing,
+// its picks) from the next wave's start; in a gather or countdown at once. Until then it says travelling.
+bool ArriveAt(std::uint16_t arrived_wave, std::uint16_t wave, RunState state);
+// A player not seen in the arena before in this run says in_arena now.
+bool JoinedRun(bool seen_in, const MeInfo& now);
+// The banner that a run is on, for a player out of it who was never in it: once, then at each of the next two waves.
+inline constexpr int kLateLines = 3;
+bool LateLineDue(int said, std::uint16_t said_wave, const RunInfo& host);
+// What each game still in the run says of another player, from his trial_me (one PlayerSeen a player and run).
+struct PlayerSeen {
+    bool part = false;   // he was there for the gather, or seen in the arena: his leaving is news
+    bool in = false;     // seen in the arena
+    bool left = false;   // "left the run" said
+};
+enum class RunNews : std::uint8_t { none, left, back, joined };
+// first: our first look at this run (whoever is in the arena then was there before us: nothing to say).
+RunNews NewsOf(PlayerSeen& p, const MeInfo& now, std::uint32_t run_id, RunState state, bool first);
+
 std::vector<std::uint8_t> PackMe(const MeInfo& m);
 std::optional<MeInfo> UnpackMe(std::span<const std::uint8_t> b);
 
@@ -189,11 +235,18 @@ public:
     // experience goes to design-rogue-levelup's pool (CoopRogueModule's AddXpLocked, once per kill), not here, so
     // nothing is added twice. Waves only; it goes out with the next 1 s send.
     bool AddKill(std::uint32_t xp);
-    // The party's XP (design-rogue-levelup 4.0; P1): a kill's `points` (its kind's wave cost), waves only. `party_now`:
-    // the players in the run now, taken for each level that begins here. The levels gained (sent at once).
-    int AddXp(std::uint32_t points, int party_now);
+    // design-trial-midrun-players-0152 P1: the arena's head count at a wave start (the module's wave edge, before that
+    // wave's plan): party_size, which the director's budget and bosses, the next level's need and the records read.
+    // Owner and waves only; clamped 1..255. True when it changed (it goes out with the next 1 s send).
+    bool SetParty(int in_arena);
+    // The party's XP (design-rogue-levelup 4.0; P1): a kill's `points` (its kind's wave cost), waves only. Each level
+    // that begins here takes party_size (the arena's head count, SetParty); the level under way keeps the count it
+    // began with. The levels gained (sent at once).
+    int AddXp(std::uint32_t points);
     // result -> gather with a new run id and seed (each game rewrites its run file).
-    bool Again(std::uint64_t now, std::uint32_t run_id, std::uint64_t seed);
+    // `arena` given: instead of the run's own (This week's Trial after a Monday).
+    bool Again(std::uint64_t now, std::uint32_t run_id, std::uint64_t seed,
+               std::optional<std::uint8_t> arena = std::nullopt);
     // result -> leaving.
     bool Back(std::uint64_t now);
     // gather/countdown/waves/over/result -> leaving.
@@ -220,6 +273,13 @@ public:
     bool HostCancelled(bool cleared) const;
     // A guest's own end (the host gone, our connection gone, a quit by hand): leaving, ours from here.
     void Drop(std::uint64_t now);
+    // design-trial-midrun-players-0152 P3: a mirror whose owner is gone (no new host, or our link gone) in countdown,
+    // waves or over: its own result, nothing sent; in the result already: that result, on our own time from here. False
+    // in any other state (nothing to show: Drop), for an owner, and once orphaned. From here nothing of the session
+    // moves it (HostLost, HostCancelled, TakeOver: false); Drop takes it home. 'wall': the time OrphanDone counts by.
+    bool Orphan(std::uint64_t now, std::uint64_t wall);
+    bool Orphaned() const { return orphaned_; }
+    bool OrphanDone(std::uint64_t wall) const;   // the result has shown for kOrphanResultMs
 
     // ---- trial_run's send rule (owner): on a state/wave change (one send per 250 ms), else every 1 s in waves;
     // the idle value (cleared) once after a run. Wall times (the wire's pace, not the run's). ----
@@ -238,7 +298,14 @@ private:
     bool dirty_ = false;
     bool ever_sent_ = false;
     std::uint64_t sent_at_ = 0;
+    std::uint32_t heard_elapsed_ = 0;   // a mirror: elapsed_ms as the host sent it last (info_'s may be ours, run on)
     std::uint64_t heard_at_ = 0;   // a mirror: the last host value (Mirror's wall stamp)
+    bool orphaned_ = false;        // a mirror whose owner is gone, at its own result (Orphan)
+    std::uint64_t orphan_at_ = 0;  // (its wall)
+    // The players the level under way began with (its need's party; party_size may have moved since, SetParty).
+    // 0: not known here (a mirror taken over): found again from xp_need (LevelParty).
+    int level_party_ = 0;
+    int LevelParty() const;
 };
 
 // Why a run cannot start now ("" = it can): design 4.4's refusals, in this order.
@@ -290,6 +357,10 @@ bool TakeWaveStart();
 // The run's result (the module, while state = result or leaving): every Link up again.
 void SetReviveAll(bool on);
 bool ReviveAll();
+// fix-trial-bleed-out-in-pick-0153: the party's pause holds the world (a player of the run has a pick open; the level
+// glue, with CoopPauseWorld::g_party_hold): the down clocks stand still, as the run's own clock does.
+void SetPartyHeld(bool on);
+bool PartyHeld();
 // rca-trial-guest-again-0144 F1: the run's safe window: its result, its way home, and our own trip to the title out of
 // a run (the start's, Again's, Back's). In it every Link is up (ReviveAll) and our Link is shielded (coop_dbno_game.cpp:
 // the event shield's own path) with no PvP hit. No run: false whatever the step (solo story play untouched).

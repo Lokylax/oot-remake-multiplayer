@@ -14,6 +14,7 @@
 
 #include "coop_colors.h"
 #include "coop_status.h"
+#include "coop_stun_start.h"
 
 namespace {
 
@@ -622,16 +623,25 @@ TEST_CASE("status P2: the boards: an unknown player is stale, ours goes stale wh
     CHECK(ours.Get()->kind == sk::frozen);
 }
 
+// The boards' clock, stepped by the test.
+struct BoardClock {
+    BoardClock() { CoopStatus::BoardClockForTest() = 1'000'000; }
+    ~BoardClock() { CoopStatus::BoardClockForTest() = 0; }
+    void Pass(std::uint64_t ms) { CoopStatus::BoardClockForTest() += ms; }
+};
+
 // design-enemy-status-looks P3: a form's status hit on us starts the game's own condition on our body one frame on,
 // only where the hit or the verb started none (no stacking).
 TEST_CASE("status P3: a self start waits a frame, is asked once, skipped when already on, said when it cannot") {
     RwMemory m;
     RwBody(m);
+    BoardClock clock;   // (on the real clock a loaded PC passed kDropMs between an Ask and its Run)
     CoopStatus::SelfStarts starts;
     starts.Ask(CoopStatus::Kind::frozen, "P2's ice hit");
+    clock.Pass(1);
     CHECK(starts.Run(m, kActor).empty());  // not a frame on yet
     CHECK(starts.Pending() == 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(CoopStatus::SelfStarts::kWaitMs + 20));
+    clock.Pass(CoopStatus::SelfStarts::kWaitMs);
     auto lines = starts.Run(m, kActor);
     REQUIRE(lines.size() == 1);
     CHECK(lines[0].find("asked") != std::string::npos);
@@ -642,7 +652,7 @@ TEST_CASE("status P3: a self start waits a frame, is asked once, skipped when al
     Clear(m, CoopStatus::kStartRequest);
     Set(m, 0x2);
     starts.Ask(CoopStatus::Kind::frozen, "again");
-    std::this_thread::sleep_for(std::chrono::milliseconds(CoopStatus::SelfStarts::kWaitMs + 20));
+    clock.Pass(CoopStatus::SelfStarts::kWaitMs);
     lines = starts.Run(m, kActor);
     REQUIRE(lines.size() == 1);
     CHECK(lines[0].find("skipped") != std::string::npos);
@@ -650,11 +660,32 @@ TEST_CASE("status P3: a self start waits a frame, is asked once, skipped when al
     // A kind with no game type (light_shock: never mapped), and no body: said, nothing written.
     starts.Ask(CoopStatus::Kind::light_shock, "spark");
     starts.Ask(CoopStatus::Kind::frozen, "no body");
-    std::this_thread::sleep_for(std::chrono::milliseconds(CoopStatus::SelfStarts::kWaitMs + 20));
+    clock.Pass(CoopStatus::SelfStarts::kWaitMs);
     lines = starts.Run(m, 0);
     REQUIRE(lines.size() == 2);
     CHECK(lines[0].find("no game type yet") != std::string::npos);
     CHECK(lines[1].find("no Condition component") != std::string::npos);
+    CHECK(Word32(m, kCond + CoopStatus::kStartRequest) == 0);
+}
+
+TEST_CASE("fix-boss-guest-stun-0152: a stun's condition is asked once of the game, not while on, not on a gone actor") {
+    RwMemory m;
+    RwBody(m);
+    const auto alive = [](std::uint64_t) { return true; };
+    CoopStunStart::Starts starts;
+    starts.Ask(kActor, CoopStunStart::kBoomerang, "P2", 1000);
+    starts.Ask(kActor, CoopStunStart::kBoomerang, "P3", 1010);  // two players' at once: one start
+    CHECK(starts.Run(m, 1020, alive).empty());
+    CHECK(starts.Run(m, 1060, alive).size() == 1);
+    CHECK(Word32(m, kCond + CoopStatus::kStartRequest) == 1u << 7);
+    Clear(m, CoopStatus::kStartRequest);
+    Set(m, 1u << 7);  // on now
+    starts.Ask(kActor, CoopStunStart::kBoomerang, "P3", 1100);
+    const auto lines = starts.Run(m, 1200, alive);
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].find("on already") != std::string::npos);
+    starts.Ask(kActor, CoopStunStart::kHookshot, "P3", 1300);
+    CHECK(starts.Run(m, 1400, [](std::uint64_t) { return false; }).empty());
     CHECK(Word32(m, kCond + CoopStatus::kStartRequest) == 0);
 }
 

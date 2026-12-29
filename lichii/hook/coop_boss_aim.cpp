@@ -3,18 +3,25 @@
 #include "coop_boss_aim.h"
 
 #include "coop_core_switches.h"
+#include "coop_enemy_base.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 namespace CoopBossAim {
 namespace proto = coop::protocol;
 
-bool Steered(std::string_view actor, bool all) {
+bool SistersFight(std::string_view actor) {
+    return std::find(std::begin(kSisters), std::end(kSisters), actor) != std::end(kSisters);
+}
+
+bool Steered(std::string_view actor, bool all, bool sisters) {
     // docs/boss-multiplayer.md "Boss target steer", N4 per boss: only the clean rows (phase 1b: kSteeredAllBosses
-    // too; the failed ones are kNotSteered).
+    // too; the failed ones are kNotSteered). A custom enemy: its base's row.
+    actor = CoopEnemyBase::Of(actor);
     for (const std::string_view steered : kSteeredBosses) {
         if (actor == steered) return true;
     }
@@ -22,18 +29,21 @@ bool Steered(std::string_view actor, bool all) {
     for (const std::string_view steered : kSteeredAllBosses) {
         if (actor == steered) return true;
     }
-    return false;
+    return sisters && SistersFight(actor);
 }
 
 bool Steered(std::string_view actor) {
     static const bool all = CoopCoreSwitches::BossSteerAll();  // read once, as every switch
-    return Steered(actor, all);
+    static const bool sisters = CoopCoreSwitches::BossSistersAim();
+    return Steered(actor, all, sisters);
 }
 
 std::optional<std::string_view> NotSteeredWhy(std::string_view actor) {
+    actor = CoopEnemyBase::Of(actor);
     for (const NotSteered& n : kNotSteered) {
         if (actor == n.actor) return n.why;
     }
+    if (SistersFight(actor) && !Steered(actor)) return "switched off: LICHII_COOP_BOSS_SISTERS_AIM or _STEER_ALL";
     return std::nullopt;
 }
 
@@ -41,7 +51,8 @@ Keeper::Said Keeper::See(std::uint64_t boss, std::uint64_t now_us, const Seen& s
     Said said;
     auto [it, fresh] = state_.try_emplace(boss);
     State& s = it->second;
-    const bool moved = seen.at && (!s.moved_from || Distance(*seen.at, *s.moved_from) >= kMovedM);
+    // fix-phantom-return-stall-0152: a boss whose wait is a flight does not act by moving (Seen::flies).
+    const bool moved = !seen.flies && seen.at && (!s.moved_from || Distance(*seen.at, *s.moved_from) >= kMovedM);
     if (seen.aimed != s.aimed) {
         s.aimed = seen.aimed;
         s.aimed_at = now_us;
@@ -51,18 +62,31 @@ Keeper::Said Keeper::See(std::uint64_t boss, std::uint64_t now_us, const Seen& s
         now_us - s.aimed_at >= kAimSettledUs) {
         s.acted_at_idle = true;
     }
+    if (fresh || seen.sign != s.sign || seen.hit || (seen.flies && seen.quiet)) {
+        s.fly_pushed = false;  // fix-phantom-return-fall-r2-0152: it acted: the next flight has its whole wait
+    }
     if (fresh || seen.sign != s.sign || seen.hit || moved) {
         s.sign = seen.sign;
         s.active_at = now_us;
         if (seen.at) s.moved_from = seen.at;
+    }
+    if (seen.flies && seen.quiet) {
+        s.active_at = now_us;  // an event or its stun is no flight: no target is put back in one
     }
     if (seen.actor_target) {
         s.held = true;
         s.lost_at = 0;
         s.lost_said = false;
         s.refill_at = 0;
-        if (now_us - s.active_at >= kIdleUs) {
+        const std::uint64_t idle_us = !seen.flies ? kIdleUs
+                                      : s.fly_pushed ? kIdleFlyAgainUs
+                                      : seen.aimed && *seen.aimed != 0 ? kIdleFlyCopyUs
+                                      : kIdleFlyUs;
+        if (now_us - s.active_at >= idle_us) {
             said.idle = true;
+            said.idle_us = idle_us;
+            s.fly_pushed = seen.flies;
+            said.refill = seen.flies;  // its target put back whole, by the game's own SetTargetInfo (Refiller)
             said.avoided = seen.aimed;
             s.avoid = seen.aimed;
             // G1: the same copy twice with no act at it: the game's attack permission is likely not its (N2).
@@ -126,11 +150,32 @@ TargetGate::Verdict TargetGate::Judge(std::uint64_t boss, std::uint64_t now_us, 
         if (f.current != 0 && f.current != s.put) {
             ++game_choices_;
             s.put = 0;
-            s.changed_at = now_us;
+            if (!f.held) s.changed_at = now_us;
+            if (s.ours != 0 && f.current != s.ours) s.overwritten = true;  // T1b: over our pick
         }
+        if (f.current == s.ours) s.overwritten = false;  // ours again (the game chose it back)
     }
     s.seen = f.current;
+    if (f.own_target) return Verdict::none;  // fix-morpha-stuck-0153
     if (f.want == 0 || (f.want == f.current && !f.force)) return Verdict::none;
+    // bongo-poison-idle: at once, but not again while our own Set of it may still be on its way to slot 0.
+    if (f.drop && (f.want != s.put || now_us - s.changed_at >= kReassertUs)) return Verdict::set;
+    if (f.held) {
+        if (f.other) return Verdict::none;
+        if (f.close && f.want != s.ours) return Verdict::set;
+        if (f.attacking == true) return Verdict::held_attack;
+        if (f.want == s.ours) {  // not in the slot: chosen over after the AI emptied it, or our Set is on its way
+            return s.overwritten || now_us - s.changed_at >= kReassertUs ? Verdict::reassert : Verdict::held_dwell;
+        }
+        return s.changed_at != 0 && now_us - s.changed_at < kGateDwellUs ? Verdict::held_dwell : Verdict::set;
+    }
+    if (f.want == s.ours && s.overwritten) {
+        // T1b (b): our pick again over the game's write, between attacks, once per kReassertUs.
+        if (f.attacking == true) return Verdict::held_attack;
+        if (s.reassert_at != 0 && now_us - s.reassert_at < kReassertUs) return Verdict::held_dwell;
+        return Verdict::reassert;
+    }
+    if (f.close && f.want != s.ours) return Verdict::set;  // T1b (a): a new close pick at once
     if (f.attacking == true) return Verdict::held_attack;
     if (s.changed_at != 0 && now_us - s.changed_at < kGateDwellUs) return Verdict::held_dwell;
     return Verdict::set;
@@ -138,8 +183,19 @@ TargetGate::Verdict TargetGate::Judge(std::uint64_t boss, std::uint64_t now_us, 
 
 void TargetGate::Did(std::uint64_t boss, std::uint64_t actor, std::uint64_t now_us) {
     State& s = state_[boss];
+    if (actor == s.ours && s.overwritten) {
+        ++s.reasserts;
+        s.reassert_at = now_us;
+    }
+    s.overwritten = false;
+    s.ours = actor;
     s.put = actor;
     s.changed_at = now_us;
+}
+
+std::uint32_t TargetGate::Reasserts(std::uint64_t boss) const {
+    const auto it = state_.find(boss);
+    return it == state_.end() ? 0 : it->second.reasserts;
 }
 
 void TargetGate::Keep(std::span<const std::uint64_t> bosses) {
@@ -152,6 +208,7 @@ std::string_view VerdictName(TargetGate::Verdict v) {
         case TargetGate::Verdict::set: return "set";
         case TargetGate::Verdict::held_attack: return "held: it attacks";
         case TargetGate::Verdict::held_dwell: return "held: slot 0 changed lately";
+        case TargetGate::Verdict::reassert: return "reassert: the game wrote over our pick";
     }
     return "?";
 }
@@ -162,7 +219,7 @@ std::optional<std::uint8_t> RefillWho(bool our_link_up, const std::optional<Pick
     return std::nullopt;
 }
 
-std::array<std::uint8_t, kScratchSize> ScratchImage(std::uint32_t actor_id) {
+std::array<std::uint8_t, kScratchSize> ScratchImage(std::uint32_t actor_id, bool unseen) {
     std::array<std::uint8_t, kScratchSize> s{};
     const auto put32 = [&s](std::size_t at, std::uint32_t v) { std::memcpy(&s[at], &v, 4); };
     const float one = 1.0f;
@@ -171,22 +228,130 @@ std::array<std::uint8_t, kScratchSize> ScratchImage(std::uint32_t actor_id) {
     put32(0x00, actor_id);
     put32(0x18, 0xffffffffu);  // the link's generation: unbound (ActorLink::Set binds it)
     for (const std::size_t at : {0xa4u, 0xb4u, 0xc4u}) put32(at, one_bits);
-    for (const std::size_t at : {0xd0u, 0xd4u, 0xd8u}) put32(at, 0xffffffffu);
+    for (const std::size_t at : {0xd0u, 0xd4u}) put32(at, 0xffffffffu);
+    put32(0xd8, actor_id);  // the id the game compares an actor with (main+0x30612e0), copied as is from here
     s[0xdd] = 2;
     s[0xde] = 1;
     s[0xdf] = 3;   // affiliation: Player
     s[0x12a] = 2;  // kind: an actor target
+    // The set's own options, after the slot (kScratchOptions): keep the flags 0, follow the actor 1, unseen, sense 0.
+    s[kScratchOptions + 1] = 1;
+    s[kScratchOptions + 2] = unseen ? 1 : 0;
     return s;
 }
 
-void Refiller::Ask(std::uint64_t boss, std::uint64_t slot, std::uint64_t actor, std::uint64_t now_us) {
-    if (slot == 0 || actor == 0) return;
-    if (ask_ && ask_->linked) return;  // its Set is done: its SetTargetInfo goes first
-    ask_ = AskOf{boss, slot, actor, now_us, false};
+Refiller::Follow Refiller::FollowOf(std::uint64_t slot, const Read& read) {
+    std::uint64_t at = slot - kSlotsBeforeFirst;
+    for (const std::uint64_t next : {kOwnerActor, kActorComponents, kComponentPerception}) {
+        std::uint64_t to = 0;
+        if (!read(at + next, &to, sizeof to) || to == 0) return Follow::unseen;
+        at = to;
+    }
+    std::array<std::uint64_t, 2> senses{};  // 0: the system sense, 1: sight
+    if (!read(at + kPerceptionSenses, senses.data(), sizeof senses)) return Follow::unseen;
+    return senses[1] != 0 ? Follow::sight : senses[0] != 0 ? Follow::system : Follow::unseen;
 }
 
-std::optional<RefillCall> Refiller::Next(std::uint64_t main, std::uint64_t now_us, const Read& read,
-                                         const Write& write, std::string* said) {
+bool TakenWatch::See(std::uint64_t enemy, std::uint64_t now_us, Slot slot, bool link_near, bool taken, bool may_ask) {
+    const bool unfit = slot == Slot::unfit;
+    if (!taken && !unfit) {
+        const auto known = state_.find(enemy);
+        if (known == state_.end() || !known->second.body) return false;  // (its own AI's)
+    }
+    State& s = state_[enemy];
+    if (unfit) {
+        s.body = true;
+        s.settled = false;
+    }
+    if (s.settled) return false;
+    if (slot == Slot::good) {
+        if (s.good_at == 0) s.good_at = now_us;
+        s.lost_at = s.refill_at = 0;
+        s.refills = 0;
+        s.settled = now_us - s.good_at >= kTakenSettledUs;
+        if (s.settled) s.body = false;
+        return false;
+    }
+    s.good_at = 0;
+    if (!link_near) {
+        s.lost_at = 0;  // (counted while our Link is there to go at)
+        return false;
+    }
+    if (s.lost_at == 0) s.lost_at = now_us;
+    if (!may_ask || now_us - s.lost_at < kLostUs || (!unfit && s.refills >= kTakenRefills) ||
+        (s.refill_at != 0 && now_us - s.refill_at < kRefillUs)) {
+        return false;
+    }
+    s.refill_at = now_us;
+    if (!unfit) ++s.refills;
+    return true;
+}
+
+void TakenWatch::Keep(std::span<const std::uint64_t> enemies) {
+    std::erase_if(state_, [&](const auto& e) {
+        return std::find(enemies.begin(), enemies.end(), e.first) == enemies.end();
+    });
+}
+
+void WokenBy::Hit(std::uint64_t enemy, std::uint8_t player, std::uint64_t now_us) {
+    std::lock_guard lock(mutex_);
+    const auto s = state_.find(enemy);
+    if (player == 0 || player >= 32 || s == state_.end() || !s->second.empty || s->second.hitter != 0) return;
+    s->second.hitter = player;
+    s->second.at = now_us;
+}
+
+std::optional<std::uint8_t> WokenBy::See(std::uint64_t enemy, std::uint64_t now_us, bool empty, std::uint8_t names,
+                                         const std::function<bool(std::uint8_t player)>& may_ask) {
+    std::lock_guard lock(mutex_);
+    State& s = state_[enemy];
+    s.empty = empty;
+    if (s.hitter == 0) return std::nullopt;
+    if ((!empty && names == s.hitter) || now_us - s.at >= kForgetUs) {
+        s.hitter = 0;
+        return std::nullopt;
+    }
+    if ((empty && now_us - s.at < kWaitUs) || !may_ask(s.hitter)) return std::nullopt;
+    return std::exchange(s.hitter, std::uint8_t{0});
+}
+
+std::uint32_t WokenBy::Hitters() const {
+    std::lock_guard lock(mutex_);
+    std::uint32_t bits = 0;
+    for (const auto& [enemy, s] : state_) {
+        if (s.hitter != 0) bits |= std::uint32_t{1} << s.hitter;
+    }
+    return bits;
+}
+
+void WokenBy::Keep(std::span<const std::uint64_t> enemies) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(state_, [&](const auto& e) {
+        return std::find(enemies.begin(), enemies.end(), e.first) == enemies.end();
+    });
+}
+
+void WokenBy::Forget() {
+    std::lock_guard lock(mutex_);
+    state_.clear();
+}
+
+WokenBy& TheWokenBy() {
+    static WokenBy woken;
+    return woken;
+}
+
+bool Refiller::Ask(std::uint64_t boss, std::uint64_t slot, std::uint8_t player, std::uint64_t actor,
+                   std::uint64_t now_us) {
+    if (slot == 0 || actor == 0) return false;
+    if (ask_ && ask_->linked) return false;  // its Set is done: its target set goes first
+    if (pending_ == Step::link || pending_ == Step::set) return false;  // that call's Done must not count for a new ask
+    ask_ = AskOf{boss, slot, actor, now_us, player, false};
+    return true;
+}
+
+std::optional<RefillCall> Refiller::Next(std::uint64_t main, std::uint64_t now_us, const Resolve& resolve,
+                                         const Read& read, const Write& write, std::string* said) {
     if (pending_ != Step::none) {
         if (now_us - pending_at_ < kStepUs) return std::nullopt;
         pending_ = Step::none;  // its call never came back: the step is asked again
@@ -194,6 +359,15 @@ std::optional<RefillCall> Refiller::Next(std::uint64_t main, std::uint64_t now_u
     if (!ask_ || main == 0) return std::nullopt;
     if (now_us - ask_->at >= kRefillUs) {
         ask_.reset();  // the keeper asks again while the loss lasts
+        return std::nullopt;
+    }
+    // fix-crash-gohma-fight-update-0152: the ask's addresses against this frame's.
+    if (const Now now = resolve(ask_->boss, ask_->player); now.slot != ask_->slot || now.actor != ask_->actor) {
+        if (said) {
+            *said = std::string(now.slot != ask_->slot ? "the boss" : "the player") + " it was asked for is gone at step " +
+                    (block_ == 0 ? "malloc" : ask_->linked ? "set" : "link") + ": dropped";
+        }
+        ask_.reset();
         return std::nullopt;
     }
     RefillCall c;
@@ -207,7 +381,9 @@ std::optional<RefillCall> Refiller::Next(std::uint64_t main, std::uint64_t now_u
             ask_.reset();
             return std::nullopt;
         }
-        const auto image = ScratchImage(id);
+        follow_ = copies_ ? Follow::sight : FollowOf(ask_->slot, read);
+        if (follow_ == Follow::unseen && said) *said = "the enemy has no sense: it follows the player unseen";
+        const auto image = ScratchImage(id, follow_ == Follow::unseen);
         if (!write(block_, image.data(), image.size())) {
             ask_.reset();
             return std::nullopt;
@@ -223,9 +399,18 @@ std::optional<RefillCall> Refiller::Next(std::uint64_t main, std::uint64_t now_u
             ask_.reset();
             return std::nullopt;
         }
-        c.function = main + kSetFromTargetInfo;
-        c.x = {ask_->slot, block_, 0};
+        // fix-phantom-target-set-r7-0152: the game's set of an actor target, from our block's link (never the slot's own).
+        if (copies_) {
+            c.function = main + kSetFromTargetInfo;
+            c.x = {ask_->slot, block_, 0};
+        } else {
+            c.function = main + kSetTargetActor;
+            // With sight: the game's own options. Without: ours, or the place is never renewed (kPerceptionSenses).
+            c.x = {ask_->slot, block_ + kSlotLink,
+                   follow_ == Follow::sight ? main + kSetTargetOptions : block_ + kScratchOptions};
+        }
         pending_ = Step::set;
+        if (said) *said = "link bound, now put in slot 0";  // once per ask: the last word before a crash there
     }
     pending_at_ = now_us;
     return c;
@@ -258,68 +443,407 @@ std::string_view WhyName(Why why) {
     switch (why) {
         case Why::hitter: return "last hitter";
         case Why::stunned: return "stunned: nearest";
+        case Why::volley: return "random, for its ball";
+        case Why::points: return "stands up to it";
         case Why::nearest: break;
     }
     return "nearest";
 }
 
 std::optional<Pick> Policy::Choose(std::uint64_t boss, const proto::Vec3& boss_at, std::span<const Candidate> candidates,
-                                   const Mood& mood, bool hold) {
-    const Candidate* nearest = nullptr;
-    float nearest_m = 0.0f;
-    const Candidate* kept = nullptr;
-    float kept_m = 0.0f;
-    const Candidate* hitter = nullptr;
-    float hitter_m = 0.0f;
-    const auto now = current_.find(boss);
+                                   const Mood& mood, bool hold, float margin) {
+    struct Seen {
+        const Candidate* who = nullptr;
+        float m = 0.0f;
+        void Nearer(const Candidate& c, float metres) {
+            if (who == nullptr || metres < m) *this = {&c, metres};
+        }
+    };
+    Seen nearest, kept, hitter, volley;
+    Seen near, came;  // the nearest within kCloseM; the nearest of those who came that near this frame
+    State& s = state_[boss];
+    std::uint32_t close = 0;
+    // The final volley: a player it does not wait for (Mood::not_close) is never close, so its ball goes at `volley`.
+    const bool volley_here = !mood.stunned && mood.volley &&
+                             std::any_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                                 return c.ok && c.player == *mood.volley && Distance(c.at, boss_at) <= kAreaM;
+                             });
+    const std::uint32_t not_close = volley_here ? mood.not_close : 0;
     for (const Candidate& c : candidates) {
-        if (!c.ok) continue;
+        if (!c.ok || c.player >= 32) continue;
         const float m = Distance(c.at, boss_at);
         if (!std::isfinite(m) || m > kAreaM) continue;
-        if (nearest == nullptr || m < nearest_m) {
-            nearest = &c;
-            nearest_m = m;
+        const std::uint32_t bit = 1u << c.player;
+        const bool was_close = (s.close & bit) != 0;
+        const bool may_close = (not_close & bit) == 0;
+        if (may_close && m <= kCloseM) {
+            near.Nearer(c, m);
+            if (!was_close) came.Nearer(c, m);
         }
-        if (now != current_.end() && now->second == c.player) {
-            kept = &c;
-            kept_m = m;
-        }
-        if (mood.hitter && *mood.hitter == c.player) {
-            hitter = &c;
-            hitter_m = m;
-        }
+        if (may_close && (m <= kCloseM || (was_close && m <= kCloseM + kHysteresisM))) close |= bit;
+        nearest.Nearer(c, m);
+        if (s.player == c.player) kept = {&c, m};
+        if (!mood.stunned && mood.volley == c.player) volley = {&c, m};
+        if (!mood.stunned && mood.hitter == c.player) hitter = {&c, m};
     }
-    if (nearest == nullptr) {
-        current_.erase(boss);
+    if (nearest.who == nullptr) {
+        state_.erase(boss);
         return std::nullopt;
     }
+    if (volley.who != nullptr) hitter = {};  // a volley's pick comes before the hitter
+    const auto is_close = [close](const Seen& p) { return p.who != nullptr && (close >> p.who->player & 1u) != 0; };
+    const bool kept_came = is_close(kept) && (s.close >> kept.who->player & 1u) == 0;
+    s.close = close;
+    // A new hit leads until a player comes close after it; the same hit seen again changes nothing.
+    if (!mood.hitter) {
+        s.hit.reset();
+        s.hit_leads = false;
+    } else if (const std::pair hit(*mood.hitter, mood.hit_at); s.hit != hit) {
+        s.hit = hit;
+        // A hit that waited for its turn (Board::HitBy) while somebody came close is older than that.
+        s.hit_leads = s.came_after == 0 || mood.hit_at > s.came_after;
+    }
+    if (kept_came) {  // the kept one (an attack holds it) came close after the hit
+        s.hit_leads = false;
+        s.came_after = mood.newest_at;
+    }
     const Why why = mood.stunned ? Why::stunned : Why::nearest;
-    if (hold && kept != nullptr) return Pick{kept->player, kept_m, false, why};  // C1: within an attack
-    if (!mood.stunned && hitter != nullptr) {
-        const bool changed = now == current_.end() || now->second != hitter->player;
-        current_[boss] = hitter->player;
-        return Pick{hitter->player, hitter_m, changed, Why::hitter};
+    // at_once: only the close rule's own pick (the gate lets it in at once); every other pick waits for the gate.
+    const auto take = [&s](const Seen& p, Why w, bool at_once = false) {
+        const bool changed = s.player != p.who->player;
+        s.player = p.who->player;
+        return Pick{p.who->player, p.m, changed, w, at_once};
+    };
+    if (mood.points && !mood.stunned && volley.who == nullptr) {  // fair-aggro
+        const auto points = [&mood](const Candidate& c) {
+            return c.player < mood.points->size() ? (*mood.points)[c.player] : 0.0f;
+        };
+        if (hold && kept.who != nullptr) return take(kept, Why::points);
+        Seen most;
+        for (const Candidate& c : candidates) {
+            if (!c.ok || c.player >= 32) continue;
+            const float m = Distance(c.at, boss_at);
+            if (!std::isfinite(m) || m > kAreaM) continue;
+            if (most.who == nullptr || points(c) > points(*most.who) ||
+                (points(c) == points(*most.who) && m < most.m)) {
+                most = {&c, m};
+            }
+        }
+        if (kept.who != nullptr && points(*most.who) < points(*kept.who) + kPointsMargin) {
+            return take(kept, Why::points);
+        }
+        return take(most, points(*most.who) > 0.0f ? Why::points : Why::nearest);
     }
-    if (kept != nullptr && kept_m <= nearest_m + kHysteresisM) {
-        return Pick{kept->player, kept_m, false, why};
+    // fix-boss-target-t1b-0151: a close player beats the attack hold, the hitter and the hysteresis. While a hit leads,
+    // only one who came close this frame: those who were there already lost the pick to that hit.
+    const Seen& closest = hitter.who != nullptr && s.hit_leads ? came : near;
+    if (closest.who != nullptr && !is_close(kept)) {
+        s.hit_leads = false;
+        if (closest.who == came.who) s.came_after = mood.newest_at;
+        return take(closest, why, true);
     }
-    const bool changed = now == current_.end() || now->second != nearest->player;
-    current_[boss] = nearest->player;
-    return Pick{nearest->player, nearest_m, changed, why};
+    if (hold && kept.who != nullptr) return take(kept, why);  // C1: within an attack
+    if (volley.who != nullptr && (!is_close(kept) || is_close(volley))) return take(volley, Why::volley);
+    if (hitter.who != nullptr && (!is_close(kept) || s.hit_leads)) return take(hitter, Why::hitter);
+    if (kept.who != nullptr && kept.m <= nearest.m + margin) return take(kept, why);
+    return take(nearest, why);
 }
 
-void Policy::Keep(std::span<const std::uint64_t> bosses) {
-    std::erase_if(current_, [bosses](const auto& e) {
+bool Scored(std::string_view actor) {
+    actor = CoopEnemyBase::Of(actor);
+    return actor == "Enemy_DungeonBoss_Ganon" || actor == "Enemy_DungeonBoss_Ganon_SecondHalfBattle";
+}
+
+bool Ahead(const std::optional<Facing>& facing, const proto::Vec3& from, const proto::Vec3& to, float half_deg) {
+    if (!facing) return false;
+    const float dx = to[0] - from[0], dz = to[2] - from[2];
+    const float len = std::sqrt(dx * dx + dz * dz) *
+                      std::sqrt((*facing)[0] * (*facing)[0] + (*facing)[1] * (*facing)[1]);
+    if (!std::isfinite(len) || len < 1e-4f) return false;
+    return ((*facing)[0] * dx + (*facing)[1] * dz) / len > std::cos(half_deg * 3.14159265f / 180.0f);
+}
+
+float Aggro::Earned::Now(std::uint64_t now_us) const {
+    if (now_us <= at) return points;
+    const std::uint64_t since = now_us - at;
+    if (since >= kPointsFadeUs) return 0.0f;
+    return points * (1.0f - static_cast<float>(since) / static_cast<float>(kPointsFadeUs));
+}
+
+Aggro::Points Aggro::See(std::uint64_t boss, std::uint64_t now_us, const proto::Vec3& boss_at,
+                         const std::optional<Facing>& boss_facing, std::span<const Player> players,
+                         const Mood& mood) {
+    State& s = state_[boss];
+    const bool new_hit = mood.hitter && mood.hit_at != s.hit_at;
+    for (const Player& p : players) {
+        if (p.player >= s.stand.size() || !Ahead(boss_facing, boss_at, p.at, kFrontHalfDeg)) continue;
+        if (new_hit && *mood.hitter == p.player) s.hit[p.player] = {kHitPoints, now_us};
+        if (!(Distance(p.at, boss_at) <= kFrontM)) continue;
+        const float earned = p.guarding && Ahead(p.facing, p.at, boss_at, kGuardFaceDeg) ? kBlockPoints : kFrontPoints;
+        if (earned >= s.stand[p.player].Now(now_us)) s.stand[p.player] = {earned, now_us};
+    }
+    if (new_hit) s.hit_at = mood.hit_at;
+    Points out{};
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = s.stand[i].Now(now_us) + s.hit[i].Now(now_us);
+    return out;
+}
+
+void Aggro::Keep(std::span<const std::uint64_t> bosses) {
+    std::erase_if(state_, [&](const auto& e) { return std::find(bosses.begin(), bosses.end(), e.first) == bosses.end(); });
+}
+
+PickTurns::Now PickTurns::See(std::uint64_t boss, std::uint64_t now_us, std::optional<bool> attacking, const Wait& wait) {
+    if (!attacking) {
+        state_.erase(boss);
+        return {};
+    }
+    auto [it, fresh] = state_.try_emplace(boss);
+    State& s = it->second;
+    if (fresh || (s.attacking && !*attacking)) {
+        s.open_at = now_us;
+        s.changed = false;
+    }
+    s.attacking = *attacking;
+    // A frame counts for a tenth of a second at most (the game stood still).
+    const std::uint64_t step = fresh ? 0 : std::min<std::uint64_t>(now_us - s.seen_at, 100'000);
+    s.seen_at = now_us;
+    const auto others = [&wait](std::uint8_t p) { return p < 32 ? wait.fit & ~(1u << p) : wait.fit; };
+    if (wait.own_attack || (wait.held && others(*wait.held) == 0)) {
+        s.waited = 0;
+    } else if (wait.waiting && wait.held) {
+        s.waited += step;
+    }
+    if (wait.own_attack || (wait.fit & ~s.out) == 0) s.out = 0;
+    if (s.waited >= kNoAttackUs) {
+        s.waited = 0;
+        const std::uint32_t bit = *wait.held < 32 ? 1u << *wait.held : 0;
+        s.out |= bit;
+        if ((wait.fit & ~s.out) == 0) s.out = bit;
+        s.changed = false;
+    }
+    if (wait.held && *wait.held < 32 && (s.out >> *wait.held & 1u) != 0) return {false, false, s.out};
+    const bool settled = s.attacking || now_us - s.open_at >= kTurnUs;
+    return {settled || s.changed, settled, s.out};
+}
+
+void PickTurns::Changed(std::uint64_t boss) {
+    if (const auto it = state_.find(boss); it != state_.end()) it->second.changed = true;
+}
+
+void PickTurns::Keep(std::span<const std::uint64_t> bosses) {
+    std::erase_if(state_, [bosses](const auto& e) {
         return std::find(bosses.begin(), bosses.end(), e.first) == bosses.end();
     });
 }
 
+void Policy::Keep(std::span<const std::uint64_t> bosses) {
+    std::erase_if(state_, [bosses](const auto& e) {
+        return std::find(bosses.begin(), bosses.end(), e.first) == bosses.end();
+    });
+}
+
+bool SharedHelper(std::string_view actor) {
+    return std::find(std::begin(kSharedHelpers), std::end(kSharedHelpers), actor) != std::end(kSharedHelpers);
+}
+
+namespace {
+std::mutex g_anew_mutex;
+std::vector<std::uint64_t> g_anew;
+// Any order, the same for the same helper and player.
+std::uint64_t Draw(std::uint64_t key, std::uint8_t player) {
+    std::uint64_t x = (key + player + 1) * 0x9e3779b97f4a7c15;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9;
+    return x ^ (x >> 31);
+}
+}  // namespace
+
+void SpareHelpless(std::span<Candidate> candidates, const proto::Vec3& at, std::uint32_t helpless) {
+    const auto out = [helpless](const Candidate& c) { return c.player < 32 && (helpless >> c.player & 1u) != 0; };
+    if (helpless == 0 || std::none_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+            return c.ok && !out(c) && Distance(c.at, at) <= kAreaM;
+        })) {
+        return;
+    }
+    for (Candidate& c : candidates) {
+        if (out(c)) c.ok = false;
+    }
+}
+
+std::atomic<std::uint32_t>& HeldPlayers() {
+    static std::atomic<std::uint32_t> held{0};
+    return held;
+}
+
+void AskAnew(std::uint64_t key) {
+    std::lock_guard lock(g_anew_mutex);
+    if (g_anew.size() < 64) g_anew.push_back(key);
+}
+
+std::vector<std::uint64_t> TakeAnew() {
+    std::lock_guard lock(g_anew_mutex);
+    return std::exchange(g_anew, {});
+}
+
+std::vector<std::optional<Pick>> HelperShare::Choose(std::span<const Helper> helpers) {
+    const auto metres = [](const Helper& h, std::uint8_t player) -> std::optional<float> {
+        for (const Candidate& c : h.candidates) {
+            if (c.player != player || !c.ok) continue;
+            const float d = Distance(h.at, c.at);
+            if (d <= kAreaM) return d;
+        }
+        return std::nullopt;
+    };
+    std::vector<std::optional<Pick>> picks(helpers.size());
+    std::map<std::uint8_t, int> load;
+    using Moved = Pick::Moved;
+    const auto give = [&](std::size_t i, std::uint8_t player, Why why, Moved moved) {
+        if (picks[i]) --load[picks[i]->player];
+        const auto was = last_.find(helpers[i].key);
+        picks[i] = Pick{player, metres(helpers[i], player).value_or(0.0f), was == last_.end() || was->second != player, why,
+                        why == Why::hitter};
+        if (picks[i]->changed) picks[i]->moved = was == last_.end() && moved != Moved::hit ? Moved::first : moved;
+        ++load[player];
+    };
+    for (std::size_t i = 0; i < helpers.size(); ++i) {
+        const Helper& h = helpers[i];
+        const auto was = last_.find(h.key);
+        if (h.hitter && !h.steady && metres(h, *h.hitter)) {
+            give(i, *h.hitter, Why::hitter, Moved::hit);
+        } else if (was != last_.end() && metres(h, was->second)) {
+            give(i, was->second, Why::nearest, Moved::none);
+        }
+    }
+    for (std::size_t i = 0; i < helpers.size(); ++i) {
+        if (picks[i]) continue;
+        std::optional<std::uint8_t> best;
+        float best_m = 0.0f;
+        for (const Candidate& c : helpers[i].candidates) {
+            const auto d = metres(helpers[i], c.player);
+            if (!d) continue;
+            const bool first = best && (helpers[i].steady ? Draw(helpers[i].key, c.player) < Draw(helpers[i].key, *best)
+                                                          : *d < best_m);
+            if (!best || load[c.player] < load[*best] || (load[c.player] == load[*best] && first)) {
+                best = c.player;
+                best_m = *d;
+            }
+        }
+        if (!best) continue;
+        const auto was = last_.find(helpers[i].key);
+        const bool here = was != last_.end() &&
+                          std::any_of(helpers[i].candidates.begin(), helpers[i].candidates.end(),
+                                      [&](const Candidate& c) { return c.ok && c.player == was->second; });
+        give(i, *best, Why::nearest, here ? Moved::far : Moved::out);
+    }
+    // One move: the widest difference, the helper nearest to its new player.
+    std::optional<std::size_t> from;
+    std::uint8_t to = 0;
+    int widest = 1;
+    float nearest = 0.0f;
+    for (std::size_t i = 0; i < helpers.size(); ++i) {
+        if (!picks[i] || picks[i]->why == Why::hitter || helpers[i].steady) continue;
+        for (const Candidate& c : helpers[i].candidates) {
+            const auto d = metres(helpers[i], c.player);
+            const int more = load[picks[i]->player] - load[c.player];
+            if (!d || more < 2 || more < widest || (more == widest && from && *d >= nearest)) continue;
+            from = i;
+            to = c.player;
+            widest = more;
+            nearest = *d;
+        }
+    }
+    if (from) give(*from, to, Why::nearest, Moved::even);
+    last_.clear();
+    const auto hit_before = std::exchange(hit_, {});
+    for (std::size_t i = 0; i < helpers.size(); ++i) {
+        if (!picks[i]) continue;
+        last_[helpers[i].key] = picks[i]->player;
+        if (picks[i]->why != Why::hitter) continue;
+        hit_[helpers[i].key] = picks[i]->player;
+        const auto was = hit_before.find(helpers[i].key);
+        picks[i]->hit_new = was == hit_before.end() || was->second != picks[i]->player;
+    }
+    return picks;
+}
+
+std::string_view MovedName(Pick::Moved moved) {
+    switch (moved) {
+        case Pick::Moved::none: return "the same";
+        case Pick::Moved::first: return "its first";
+        case Pick::Moved::hit: return "hit it";
+        case Pick::Moved::out: return "the player it had is out: event, loading, down, away or no body here";
+        case Pick::Moved::far: return "the player it had is too far";
+        case Pick::Moved::even: return "that player had fewer";
+    }
+    return "?";
+}
+
 bool LandOnly(std::string_view actor) { return actor == kMorpha; }
 
-std::optional<std::string_view> FollowsRoot(std::string_view actor) {
-    if (actor == kMorphaTentacle) return kMorpha;
+std::optional<std::string_view> FollowsRoot(std::string_view actor, std::span<const std::string_view> actors) {
+    if (actor == kBongoLeftHand || actor == kBongoRightHand) return kBongo;
+    const auto here = [actors](std::string_view name) {
+        return std::find(actors.begin(), actors.end(), name) != actors.end();
+    };
+    if (actor == kKoume && here(kKotake)) return kKotake;
+    if (actor == kSistersManager) return !here(kKotake) && here(kKoume) ? kKoume : kKotake;
     return std::nullopt;
 }
+
+std::vector<std::size_t> RootsFirst(std::span<const std::string_view> actors) {
+    std::vector<std::size_t> order;
+    order.reserve(actors.size());
+    for (const bool parts : {false, true}) {
+        for (std::size_t i = 0; i < actors.size(); ++i) {
+            if (FollowsRoot(actors[i], actors).has_value() == parts) order.push_back(i);
+        }
+    }
+    return order;
+}
+
+std::optional<bool> AttackNow(std::string_view actor, std::optional<bool> sequence, std::optional<bool> own) {
+    return own && SistersFight(actor) ? own : sequence;
+}
+
+std::optional<bool> SistersAttack(std::span<const std::pair<std::string_view, std::optional<bool>>> read) {
+    std::optional<bool> attack;
+    for (const auto& [actor, attacking] : read) {
+        if ((actor == kKotake || actor == kKoume) && attacking) attack = attack.value_or(false) || *attacking;
+    }
+    return attack;
+}
+
+std::uint8_t SistersShown(std::uint8_t pick, std::optional<std::uint8_t> held, bool held_fits, bool beam_stays) {
+    return held && (held_fits || beam_stays) ? *held : pick;
+}
+
+bool SistersKeep(std::optional<bool> attack, std::optional<std::uint8_t> held, bool held_fits) {
+    return attack == true && held && held_fits;
+}
+
+void FilterShieldUnknown(std::span<Candidate> candidates, std::uint32_t known) {
+    for (Candidate& c : candidates) {
+        if (c.player != 0 && (c.player >= 32 || (known >> c.player & 1u) == 0)) c.ok = false;
+    }
+}
+
+bool OnlySplitShots(std::string_view actor) { return SistersFight(actor); }
+
+bool KeepsOwnTarget(std::string_view actor) { return actor == kMorphaTentacle || HoldsTargetBody(actor); }
+
+bool HoldsTargetBody(std::string_view actor) { return CoopEnemyBase::Of(actor) == kMeg; }
+
+std::optional<std::string_view> PartOrderKey(std::string_view part) {
+    if (part == kBongoLeftHand) return "Enemy_DungeonBoss_BongoBongo_LeftHandState";
+    if (part == kBongoRightHand) return "Enemy_DungeonBoss_BongoBongo_RightHandState";
+    return std::nullopt;
+}
+
+bool HandKeepsOurLink(std::int32_t order, std::optional<bool> attacking, bool clap_any) {
+    if (attacking == false) return false;  // the order is over (nothing resets it)
+    return order == kHandClench || (order == kHandClap && !clap_any);
+}
+
+bool PartPickAtOnce(bool our_link, std::optional<bool> attacking) { return our_link || attacking == false; }
 
 bool KeepsOurLink(std::string_view actor, std::optional<std::int32_t> now_attack) {
     return (actor == kMorpha || actor == kMorphaTentacle) && now_attack == kMorphaSpin;
@@ -331,9 +855,50 @@ void FilterLand(std::span<Candidate> candidates, std::uint32_t in_water) {
     }
 }
 
+std::optional<Stage> StageOf(std::string_view actor) {
+    // The drum's middle (docs/dungeons-boss.md) and BongoBongoParam's DamageStageRadius.
+    if (actor == kBongo) return Stage{{-138.3f, -11.5f, 22.0f}, 12.0f, 1.0f};
+    return std::nullopt;
+}
+
+bool OnStage(const Stage& stage, const coop::protocol::Vec3& at) {
+    const float dx = at[0] - stage.centre[0], dz = at[2] - stage.centre[2];
+    return dx * dx + dz * dz <= stage.radius * stage.radius && at[1] >= stage.centre[1] - stage.below;
+}
+
+std::uint32_t FilterStage(std::span<Candidate> candidates, const Stage& stage, bool our_link_up) {
+    std::uint32_t on = 0;
+    for (const Candidate& c : candidates) {
+        if (c.ok && c.player < 32 && (c.player != 0 || our_link_up) && OnStage(stage, c.at)) on |= 1u << c.player;
+    }
+    if (on == 0) return 0;
+    for (Candidate& c : candidates) {
+        if (!StageAllows(on, c.player)) c.ok = false;
+    }
+    return on;
+}
+
+bool StageAllows(std::uint32_t on, std::uint8_t player) {
+    return on == 0 || (player < 32 && (on >> player & 1u) != 0);
+}
+
+bool StageDrops(std::uint32_t on, std::optional<std::uint8_t> held) { return held && !StageAllows(on, *held); }
+
 void FilterOurLink(std::span<Candidate> candidates) {
     for (Candidate& c : candidates) {
         if (c.player != 0) c.ok = false;
+    }
+}
+
+void FilterGrab(std::span<Candidate> candidates, std::uint32_t runners) {
+    for (Candidate& c : candidates) {
+        if (c.player != 0 && (c.player >= 32 || (runners >> c.player & 1u) == 0)) c.ok = false;
+    }
+}
+
+void FilterVillains(std::span<Candidate> candidates, std::uint32_t villains) {
+    for (Candidate& c : candidates) {
+        if (c.player < 32 && (villains >> c.player & 1u) != 0) c.ok = false;
     }
 }
 
@@ -383,8 +948,17 @@ void Board::Own(std::uint64_t boss, std::optional<std::uint8_t> player) {
     owned_[boss].player = player;
 }
 
+std::optional<std::uint8_t> Board::OwnedAt(std::uint64_t boss) const {
+    const std::uint8_t self = Self();
+    std::lock_guard lock(mutex_);
+    const auto it = owned_.find(boss);
+    if (it == owned_.end() || !it->second.player) return std::nullopt;
+    return *it->second.player == 0 ? self : *it->second.player;
+}
+
 std::uint32_t Board::Hit(std::uint64_t boss, std::uint8_t player, std::int32_t quarters, const proto::Vec3& at,
-                         std::uint64_t now_us) {
+                         std::uint64_t now_us,
+                         const std::optional<std::array<std::uint32_t, proto::kStrikeKindWords>>& kind) {
     std::lock_guard lock(mutex_);
     Owned& o = owned_[boss];
     proto::BossAimHit h;
@@ -393,6 +967,7 @@ std::uint32_t Board::Hit(std::uint64_t boss, std::uint8_t player, std::int32_t q
     h.player = player;
     h.quarters = std::clamp<std::int32_t>(quarters, 0, proto::kMaxBossAimQuarters);
     h.at = at;
+    h.kind = kind;
     o.hits.emplace_back(now_us + kHitShowUs, h);
     while (o.hits.size() > proto::kMaxBossAimHits) o.hits.erase(o.hits.begin());
     return h.seq;
@@ -429,8 +1004,28 @@ void Board::KeepOwned(std::span<const std::uint64_t> bosses) {
 void Board::HitBy(std::uint64_t boss, std::uint8_t player, std::uint64_t now_us) {
     std::lock_guard lock(mutex_);
     Marks& m = marks_[boss];
-    m.hitter = player;
-    m.hit_at = std::max<std::uint64_t>(now_us, 1);
+    now_us = std::max<std::uint64_t>(now_us, 1);
+    if (m.hitter == player && HasTurn(m, now_us)) {
+        m.hit_at = now_us;
+    } else {
+        m.next = player;
+        m.next_at = now_us;
+    }
+    TakeOver(m, now_us);
+}
+
+bool Board::Counts(std::uint64_t at, std::uint64_t now_us) {
+    return at != 0 && now_us >= at && now_us - at < kHitterUs;
+}
+
+void Board::TakeOver(Marks& m, std::uint64_t now_us) {
+    if (m.next_at == 0 || (HasTurn(m, now_us) && now_us - m.since < kHitterUs)) return;
+    if (Counts(m.next_at, now_us)) {
+        m.hitter = m.next;
+        m.hit_at = m.next_at;  // (its own time: a player who came close after it keeps the boss, Policy)
+        m.since = now_us;
+    }
+    m.next_at = 0;
 }
 
 void Board::Stunned(std::uint64_t boss, bool stunned) {
@@ -439,16 +1034,24 @@ void Board::Stunned(std::uint64_t boss, bool stunned) {
     marks_[boss].stunned = stunned;
 }
 
-Mood Board::MoodOf(std::uint64_t boss, std::uint64_t now_us) const {
+Mood Board::MoodOf(std::uint64_t boss, std::uint64_t now_us) {
     std::lock_guard lock(mutex_);
     Mood mood;
     const auto it = marks_.find(boss);
     if (it == marks_.end()) return mood;
     mood.stunned = it->second.stunned;
-    if (it->second.hit_at != 0 && now_us >= it->second.hit_at && now_us - it->second.hit_at < kHitterUs) {
+    TakeOver(it->second, now_us);
+    if (HasTurn(it->second, now_us)) {
         mood.hitter = it->second.hitter;
+        mood.hit_at = it->second.hit_at;
+        mood.newest_at = std::max(it->second.hit_at, it->second.next_at);
     }
     return mood;
+}
+
+std::optional<std::array<std::uint32_t, proto::kStrikeKindWords>> Board::NativeKind(const Given& given) {
+    if (!given.kind || ((*given.kind)[0] == 0 && (*given.kind)[1] == 0)) return std::nullopt;
+    return given.kind;
 }
 
 void Board::In(std::uint64_t copy, const proto::BossAim& aim, std::uint8_t self, const proto::Vec3& from,
@@ -465,7 +1068,7 @@ void Board::In(std::uint64_t copy, const proto::BossAim& aim, std::uint8_t self,
         if (h.seq <= c.seq_in) continue;
         c.seq_in = h.seq;
         if (self != 0 && h.player == self && h.quarters > 0 && ours_.size() < 16) {
-            ours_.push_back(Given{h.seq, h.quarters, h.at, from});
+            ours_.push_back(Given{h.seq, h.quarters, h.at, from, h.kind});
         }
     }
 }
@@ -493,6 +1096,41 @@ void Board::Forget() {
 Board& TheBoard() {
     static Board board;
     return board;
+}
+
+ShotsEach ShotsForEach(std::string_view ours, const std::optional<coop::protocol::Vec3>& boss,
+                       const std::vector<ShotPlayer>& others) {
+    ShotsEach out;
+    bool any = false;
+    std::string key, why;
+    for (const ShotPlayer& p : others) {
+        const float metres = p.place && boss ? Distance(*p.place, *boss) : 0.0f;
+        const std::string reason = p.villain            ? "a villain"
+                                   : p.downed           ? "downed"
+                                   : p.away             ? "away (an event, a menu, a load)"
+                                   : !p.place           ? "no place in our scene"
+                                   : !boss              ? "her place is not read"
+                                   : metres > kAreaM    ? "far"
+                                                        : "counts";
+        any = any || reason == "counts";
+        const std::string who = "P" + std::to_string(p.number) + " " + reason;
+        key += "; " + who;
+        why += "; " + who;
+        if (p.place && boss) {
+            why += ", " + std::to_string(static_cast<int>(metres)) + " m from her";
+        }
+        if (!p.body.empty()) {
+            why += ", body not aimable: " + p.body;
+        }
+    }
+    if (others.empty()) {
+        key = why = "; nobody else here";
+    }
+    out.on = ours.empty() && any;
+    const std::string head = (out.on ? "yes: we are " : "no: we are ") + std::string(ours.empty() ? "up" : ours);
+    out.key = head + key;
+    out.why = head + why;
+    return out;
 }
 
 }  // namespace CoopBossAim

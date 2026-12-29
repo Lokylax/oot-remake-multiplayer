@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,6 +23,7 @@ class Session;
 }
 namespace coop::net {
 class Client;
+class LinkLoopRule;
 struct Event;
 }
 
@@ -77,11 +79,15 @@ struct PlayerSeen {
 struct Seen {
     bool connected = false;              // the session took this game in (WELCOME came)
     std::string refused;                 // why the session turned this game away, in full ("" it did not)
+    std::string refused_next;            // what to do then, a sentence (coop::net::refuse_next_step); "" none of its own
     bool banned = false;                 // that reason is the host's ban (joining again cannot work)
+    bool mods_differ = false;            // that reason is a public game's mods gate (RefuseReason::mods_differ)
     bool host_ended = false;             // that reason is the host's own stop (RefuseReason::host_ended): no tries
+    bool link_loop = false;              // that reason is a link that kept dropping (EventKind::link_loop): the client
+                                         // stopped by itself, counted in `refusals` too
     // How many times the session turned this game away for a reason joining again by itself cannot undo
-    // (StopsRejoin: the host's Kick or ban or no, a wrong password, another version) since co-op started. It only
-    // grows (Forget keeps it), so a caller that looks less often than events come still sees each one: `refused` is
+    // (StopsRejoin: the host's Kick or ban or no, a wrong password, another version; or any refusal that took it out
+    // of a session it was in) since co-op started. It only grows (Forget keeps it), so a caller that looks less often than events come still sees each one: `refused` is
     // cleared again by the disconnect that follows a kick.
     std::uint32_t refusals = 0;
     // How many times the session refused this game's name as in use there, after the client's own retries (the
@@ -99,15 +105,20 @@ struct Seen {
     bool no_host = false;
 };
 Seen Now();
+// fix-reconnect-loop-breaker-0152: the one count of links welcomed and dropped, for every join of this game run
+// (coop::net::ClientConfig::link_loop); the player's own Host, Join or Leave starts it over. Any thread.
+const std::shared_ptr<coop::net::LinkLoopRule>& LinkLoop();
 // A refusal auto-rejoin must not try again after (Seen::refusals): the host's own choice (kicked, banned, not let in)
 // or one a retry cannot change (a wrong password, another protocol version or game build). A full server or a name
 // taken may be gone a few seconds later: those still retry. Seed gate (docs/seed-gate.md): another randomizer seed than
 // the host's (wrong_world) stops it too (the Join page offers what to do); the host's seed not checked yet
-// (world_not_ready) retries.
+// (world_not_ready) retries. fix-owner-online-kick-rejoin-loop-0152: mods unlike a public game's host's (mods_differ),
+// no player key, a blank name and a server that did not encrypt stay as they are until the player does something.
 inline bool StopsRejoin(coop::protocol::RefuseReason r) {
     using R = coop::protocol::RefuseReason;
     return r == R::kicked || r == R::banned || r == R::not_let_in || r == R::bad_password ||
            r == R::wrong_protocol_version || r == R::wrong_game_build || r == R::wrong_coop_version ||
+           r == R::mods_differ || r == R::no_player_key || r == R::bad_name || r == R::not_encrypted ||
            r == R::host_ended || r == R::wrong_world;   // (the host's own stop: nothing to join again, defaults-0130)
 }
 // Who asks to join this host now (the JOIN_KNOCKs not answered yet), oldest first, by nickname. Any thread.

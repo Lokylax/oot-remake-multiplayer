@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CoopLifeGauge (row 238, hearts-238-01112-2): when to ask the game's own heart and magic gauge refresh after co-op
-// wrote life, max life or magic. The refresh itself is a game call (coop_hook.cpp, AddLifeGaugeCaller).
+// wrote life, max life or magic. The refresh itself is a game call (coop_hook.cpp, UseLifeGaugeCaller).
 #include <doctest/doctest.h>
 
 #include "coop_life_gauge.h"
@@ -566,4 +566,15 @@ TEST_CASE("life gauge: the magic watch says each change, then only bounces") {
     // After kChangeLines plain lines only bounces are said.
     for (int i = 0; i < CoopLifeGauge::MagicWatch::kChangeLines; ++i) w.See(i, 480, 100000 + 2000 * i);
     CHECK_FALSE(w.See(1, 480, 900000));
+}
+
+TEST_CASE("life gauge: a life over 20 hearts shows its share of a full row") {
+    using CoopLifeGauge::FormPair;
+    using CoopLifeGauge::RowPair;
+    CHECK(RowPair({9, 9}) == FormPair{9, 9});
+    CHECK(RowPair({72, 80}) == FormPair{72, 80});
+    CHECK(RowPair({200, 200}) == FormPair{80, 80});
+    CHECK(RowPair({100, 200}) == FormPair{40, 80});
+    CHECK(RowPair({1, 200}) == FormPair{1, 80});  // alive: never an empty row
+    CHECK(RowPair({0, 200}) == FormPair{0, 80});
 }

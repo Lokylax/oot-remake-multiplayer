@@ -9,7 +9,7 @@
 #pragma once
 
 #include <cstdint>
-#include <string_view>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -43,6 +43,15 @@ std::span<const Flag> Flags();
 // (where they stand, Navi) or a one-way ride, and stay out.
 std::span<const Flag> LiveFlags();
 
+// LiftUp_Ruto, a saved Bool: the input of child Ruto's IsLiftable in Jabu-Jabu (Logic/InsideJabuJabuBelly_Prefab_0b28).
+// Only her first talk (Get_StoneOfWater, Step10_Npc_Zora_Ruto_Child_001_Talk) sets it, with Step11, and that talk is gone
+// at Step11. The step is shared, so without this flag nobody but the player who talked to her could ever lift her.
+// Shared by the pickup rule (FlagWatcher::share_pickup_named: a 1 crosses, a load's 0 is put back, the game's own 0 stays
+// that game's): the game lowers it for the length of its own event when Link leaves without her
+// (Gimmick_InsideJabujabu_GetoutRuto) and when she gets the stone. A shared 0 would be left for the whole party by a
+// player who quit in that event.
+inline constexpr Flag kLiftUpRuto{0xe69f1eb9u, false, "LiftUp_Ruto"};
+
 // A saved Bool with no name in GameDataList: the game makes it for one
 // placement (OperateGameDataAllocAutogenGameData in the room's logic graph) and
 // the room reads it at load and live. Flags() cannot list it (it is found by
@@ -68,11 +77,11 @@ struct LockDoorFlag {
     bool boss;           // a boss door (its lock wants the boss key, spends no small key)
 };
 
-// Shared as the named flags are (Merge).
+// Shared as the named flags are (Merge), but for Ganondorf's (IsOwnLock).
 std::span<const LockDoorFlag> LockDoorFlags();
 
 // A Song of Time sign's saved Bool (sot-blocks, sync-coverage "Song of Time blocks"): one per
-// Obj_SongOfTimeSign_A_01 placement with isSaveGameData, named
+// Obj_SongOfTimeSign_A_01 placement, named
 // "IsSongOfTimeSymbolChangeState.<the sign placement's Hash, decimal>", a member of the GameDataList struct
 // IsSongOfTimeSymbolChangeState (13 members, one per sign in the game). The sign's AI
 // (AI/Obj_SongOfTimeSign_A_01.root) reads it for its state and, when Link plays the Song of Time at it, writes
@@ -89,6 +98,37 @@ struct SongOfTimeFlag {
 // Shared as the named flags are (Merge).
 std::span<const SongOfTimeFlag> SongOfTimeFlags();
 
+// The Spirit Temple's turning mirrors' saved direction (design-sync-holes-sweep phase 3). Each
+// Obj_SpiritTemple_CapstanMirror_A_01 keeps a saved Int (ResetTypeValue 8), a member of the GameDataList struct
+// `CapstanMirrorDirIndex`: "CapstanMirrorDirIndex.<the mirror placement's Hash, decimal>". The mirror's AI reads it
+// (QueryGetGameDataInt) and writes it (OneShotSetGameDataInt); the live turn is a shared shifter (coop_world.cpp
+// IsCapstan), so without this a reload or a late join put each game's mirror back to its own saved direction.
+// Shared as the water level is: the last write wins. Room 19's mirror (Logic/SpiritTemple_Level_Room_19_Prefab_c32c)
+// also has a ResetRotate input: a game whose own player is off the stage while a switch is lit and not solved yet puts
+// it back to 0. That 0 is shared as well; the games still agree and a solved switch keeps its own flag.
+// Generated and checked by autogen_flags.py --capstans.
+struct CapstanDir {
+    std::uint32_t hash;    // the Int
+    std::uint8_t room;     // the placement's DefaultDungeonRoomIndex
+    std::uint64_t mirror;  // the mirror placement's Hash
+};
+
+std::span<const CapstanDir> CapstanDirs();
+
+// A hole of Jabu-Jabu's room 2 that opened (design-census-families-rest phase 11). Each Obj_InsideJabu_Jabu_Hole_A_01
+// keeps a saved Bool, "IsOpenHole.<the hole placement's Hash, decimal>", a member of the GameDataList struct
+// IsOpenHole: its AI writes it once it has opened and reads it when it is made (true -> it is made open). Three of the
+// four also open from a shared flag (InsideJabuJabuBelly_HoleOpend_01..03); without this one a hole another player had
+// opened played its opening again after a reload.
+struct OpenHole {
+    std::uint32_t hash;  // the Bool
+    const char* scene;   // Banc folder
+    std::uint64_t hole;  // the hole placement's Hash
+};
+
+// Shared as the named flags are (Merge). Generated and checked by autogen_flags.py --instances.
+std::span<const OpenHole> OpenHoles();
+
 // One lock placement and its door's Bool. A door has one or two locks.
 struct LockDoor {
     std::uint64_t lock;  // the lock placement's Hash
@@ -102,6 +142,10 @@ std::span<const LockDoor> LockDoors();
 // The lock placement's entry, or nullptr when `lock` is no dungeon lock.
 const LockDoor* LockDoorOf(std::uint64_t lock);
 
+// Ganondorf's chain lock: each player opens their own (kNotShared in the .cpp says why). Its Bool, its break and its
+// animations are not shared; the boss key is.
+bool IsOwnLock(std::uint64_t lock);
+
 // The locks of the door whose Bool is `flag` (empty when it is none).
 std::span<const LockDoor> LocksOfDoorFlag(std::uint32_t flag);
 
@@ -112,10 +156,18 @@ std::span<const LockDoor> LocksOfDoorFlag(std::uint32_t flag);
 // flags are held while our Link is in that dungeon and written when we are
 // out of it or loading (the room then loads with them). Meanwhile our own
 // switch still plays the event. Also the Forest Temple corridor's state
-// flags (its twist must never turn under a player). Returns the dungeon
+// flags (its twist must never turn under a player; its turn flags wait less:
+// coop_hallway.h TurnWaits, asked first in coop_hook.cpp). Returns the dungeon
 // scene the flag belongs to ("" for a gimmick event of no one dungeon: held
 // in any dungeon), or nothing for a flag that is not held.
 std::optional<std::string_view> HeldIn(std::uint32_t hash);
+
+// Whether a flag from another player waits now, with our Link in `scene`:
+// HeldIn, less two cases its scene alone does not tell (held-scenes-rest).
+// `room`: our Link's dungeon room, if known (unknown: held, as HeldIn).
+// `ours`: a Bool of our own save by its hash.
+bool HoldsHere(std::uint32_t hash, std::string_view scene, std::optional<int> room,
+               const std::function<bool(std::uint32_t)>& ours);
 
 // The played event a held flag stands for ("HavePlayedEvent.<event>" ->
 // "<event>"), or "" when the flag is not one (issue 129, live events).
@@ -146,6 +198,13 @@ std::span<const Key> Keys();
 // (CoopPickups), chests (CoopChests), Boss Rush (DreamWorld) or the minigames' targets: each player's own. One-time,
 // as Keys(): `dungeon` is the area (Banc folder) here.
 std::span<const Key> WorldKeys();
+
+// Placement keys the game resets with their area (ResetTypeValue 88, as a pot's) whose object stays and only its state
+// changes: the cow bones of Gerudo's Fortress and the Training Ground. A hit gives one rupee (a red one in the Training
+// Ground) and the bone's AI writes its key; while it is 1 the bone only shakes. Shared one way, as LiveFlags(): the
+// first hit is everyone's, each game's own reset gives the next visit its rupee again. Not the dream battles' two
+// (one player's own). Generated and checked by autogen_flags.py --instances.
+std::span<const Key> LiveKeys();
 
 // Adds the dungeon flags and keys to `shared` when `on`, making the list when there is
 // none. Flags already there are kept once. Returns how many it added.

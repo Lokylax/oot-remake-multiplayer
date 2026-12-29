@@ -391,7 +391,8 @@ function Read-KitHostSession([string]$Kit, $Servers) {
 # $true for 'approve_joins = on': each new player waits for the host's /allow or /deny (issue 261). Pvp: $true
 # without a pvp line (row 309: PvP is on by default, as the game's own Host) or for 'pvp = on' (or yes, 1, true);
 # any other value on a pvp line is off. PartyWait: $true (wait for the party, docs/party-wait.md, on as the game's own
-# Host) unless 'party_wait = off' (or no, false, 0). BossOneOwner: $true (one owner per boss for the whole fight,
+# Host) unless 'party_wait = off' (or no, false, 0). Enhance: the same for the fights' multiplayer changes
+# ('enhance = off'). BossOneOwner: $true (one owner per boss for the whole fight,
 # coop_server --boss-one-owner) unless 'boss_one_owner = off' (or no, false, 0): the way back. BossPartsFollowRoot: the same for a boss's own parts
 # (coop_server --boss-parts-follow-root, 'boss_parts_follow_root = off'). Relay: the project's own
 # ($script:KitDefaultRelay, as the game's CoopTitleMenu::kDefaultRelay) without a relay line, or with an empty one: it is
@@ -414,7 +415,7 @@ function Get-KitPublicRoom($Access, [string]$Override = '') {
     return '{0}-{1}' -f ($words | Get-Random), (Get-Random -Minimum 1000 -Maximum 10000)
 }
 function Read-KitServerAccess([string]$Path) {
-    $access = [ordered]@{ Allow = ''; Bind = ''; Password = $null; Upnp = $true; Invite = $true; Stun = ''; Relay = $script:KitDefaultRelay; RelayKey = ''; RelayRoom = ''; ApproveJoins = $false; PublicApproveJoins = $true; Pvp = $true; PartyWait = $true; BossOneOwner = $true; BossPartsFollowRoot = $true; SameNetworkOpen = $true; PublicGame = $false; FriendsOnly = $false; KeptPassword = ''; KeptPasswordRoom = '' }
+    $access = [ordered]@{ Allow = ''; Bind = ''; Password = $null; Upnp = $true; Invite = $true; Stun = ''; Relay = $script:KitDefaultRelay; RelayKey = ''; RelayRoom = ''; ApproveJoins = $false; PublicApproveJoins = $true; Pvp = $true; PartyWait = $true; Enhance = $true; BossOneOwner = $true; BossPartsFollowRoot = $true; SameNetworkOpen = $true; PublicGame = $false; FriendsOnly = $false; KeptPassword = ''; KeptPasswordRoom = '' }
     if (-not (Test-Path -LiteralPath $Path)) { return $access }
     foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
         if ($line -match '^\s*server_allow\s*=\s*(.*?)\s*$') { $access.Allow = $Matches[1] }
@@ -433,6 +434,7 @@ function Read-KitServerAccess([string]$Path) {
         elseif ($line -match '^\s*public_approve_joins\s*=\s*(.*?)\s*$') { $access.PublicApproveJoins = $Matches[1] -notmatch '^(off|no|false|0)$' }
         elseif ($line -match '^\s*pvp\s*=\s*(.*?)\s*$') { $access.Pvp = $Matches[1] -match '^(on|yes|1|true)$' }
         elseif ($line -match '^\s*party_wait\s*=\s*(.*?)\s*$') { $access.PartyWait = $Matches[1] -notmatch '^(off|no|false|0)$' }
+        elseif ($line -match '^\s*enhance\s*=\s*(.*?)\s*$') { $access.Enhance = $Matches[1] -notmatch '^(off|no|false|0)$' }
         elseif ($line -match '^\s*boss_one_owner\s*=\s*(.*?)\s*$') { $access.BossOneOwner = $Matches[1] -notmatch '^(off|no|false|0)$' }
         elseif ($line -match '^\s*boss_parts_follow_root\s*=\s*(.*?)\s*$') { $access.BossPartsFollowRoot = $Matches[1] -notmatch '^(off|no|false|0)$' }
         elseif ($line -match '^\s*public_game\s*=\s*(.*?)\s*$') { $access.PublicGame = $Matches[1] -match '^(on|yes|1|true)$' }
@@ -1229,7 +1231,7 @@ function Get-KitLogGameExes([string]$Kit, [string[]]$Running = $null) {
     }
     $exes = @($games | ForEach-Object { Get-KitHookshotExe $_ })
     if ($null -eq $Running) {
-        $Running = @(Get-Process longshot, hookshot -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })
+        $Running = @(Get-Process longshot, hookshot -ErrorAction SilentlyContinue | ForEach-Object { Get-KitProcessExe $_ } | Where-Object { $_ })
     }
     $exes += $Running
     $seen = @{}
@@ -1390,6 +1392,62 @@ function Test-KitOotrrRuns([string]$Exe, [int]$WaitMs = 1500) {
     return ''
 }
 
+# The folder of extra enemy files beside an OOTRR program (extra-behaviors: enemies/extra in the repository), '' when there
+# is none or it holds no enemy file (a .json that is not one of the builder's two own names). There: every seed build with
+# that program gets --extra-behaviors <it> (coop_rando.cpp ExtraBehaviors, lib.sh kit_extra_behaviors: one rule).
+function Get-KitExtraBehaviors([string]$Ootrr) {
+    $dir = Join-Path (Split-Path -Parent $Ootrr) 'extra-behaviors'
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+        if (@('fight_cards.json', 'multiplayer.schema.json') -notcontains $f.Name) { return $dir }
+    }
+    return ''
+}
+
+# A folder's files, one "<path, '/'> <sha256>" line each in ordinal order ('' for no folder or an empty one).
+function Get-KitFolderText([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return '' }
+    $root = ([System.IO.Path]::GetFullPath($Dir)).TrimEnd('\') + '\'
+    $rows = [string[]]@(Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
+        "$($_.FullName.Substring($root.Length) -replace '\\', '/') $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+    })
+    [Array]::Sort($rows, [StringComparer]::Ordinal)
+    return ($rows -join "$([char]10)")
+}
+
+# The kit's extra enemy files (hookshot\enemies-extra) into <OotrrDir>\extra-behaviors, or that folder away: they go in
+# only when the pin says extra_behaviors=1 (its release knows the option) and hold an enemy file. '' or why it failed
+# (the folder is then as it was).
+function Set-KitExtraBehaviors([string]$From, [string]$OotrrDir, [bool]$On) {
+    $to = Join-Path $OotrrDir 'extra-behaviors'
+    $new = Join-Path $OotrrDir 'extra-behaviors.new'
+    $old = Join-Path $OotrrDir 'extra-behaviors.old'
+    try {
+        # (a swap stopped between its two moves: the old folder goes back first)
+        if (-not (Test-Path -LiteralPath $to) -and (Test-Path -LiteralPath $old)) { [System.IO.Directory]::Move($old, $to) }
+        foreach ($d in $new, $old) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop } }
+        $want = ''
+        if ($On -and (Test-Path -LiteralPath $From -PathType Container)) {
+            Copy-Item -LiteralPath $From -Destination $new -Recurse -Force -ErrorAction Stop
+            # (the same rule as the builds', asked of the copy)
+            $hasEnemy = @(Get-ChildItem -LiteralPath $new -File -Filter '*.json' | Where-Object { @('fight_cards.json', 'multiplayer.schema.json') -notcontains $_.Name }).Count -gt 0
+            if ($hasEnemy) { $want = Get-KitFolderText $new }
+        }
+        if ($want -cne (Get-KitFolderText $to) -or (-not $want -and (Test-Path -LiteralPath $to))) {
+            if (Test-Path -LiteralPath $to) { [System.IO.Directory]::Move($to, $old) }
+            if ($want) {
+                try { [System.IO.Directory]::Move($new, $to) }
+                catch { if (Test-Path -LiteralPath $old) { [System.IO.Directory]::Move($old, $to) }; throw }
+            }
+        }
+        foreach ($d in $new, $old) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+    } catch {
+        $msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force -ErrorAction SilentlyContinue }
+        return "$msg".Trim()
+    }
+    return ''
+}
+
 # The randomizer the kit pins (hookshot\OOTRR.txt) into <ExeDir>\tools\ootrr, all or nothing: the zip is downloaded
 # (or taken from $Downloads when its SHA-256 is the pinned one), unpacked into tools\ootrr.new, tried
 # (Test-KitOotrrRuns), and only then swapped for the old folder. A failure at any step leaves the OOTRR that was
@@ -1398,10 +1456,11 @@ function Test-KitOotrrRuns([string]$Exe, [int]$WaitMs = 1500) {
 # back first. Never touches saves, seeds or other mods. Returns @{ Ok; Why; Release; Had; Lines }:
 #   Ok  $true when the pinned OOTRR is in place (already, or now); Why '' or why not ('offline': no internet, no try)
 #   Had the release that was there before ('' for none); Lines what to show.
+#   ExtraHad, Extra: the extra enemy files that release had and has now (Get-KitFolderText of tools\ootrr\extra-behaviors).
 # $ExeDir is the folder that gets tools\ootrr: the game folder on 0.13, the Squadala home on Longshot 4
 # (design-v4-kit-mods P3; the module looks there: coop_rando.cpp FindOotrr, OotrrMissingText).
 function Install-KitOotrr([string]$Kit, [string]$ExeDir, [string]$Downloads = '') {
-    $r = @{ Ok = $false; Why = ''; Release = ''; Had = ''; Lines = @() }
+    $r = @{ Ok = $false; Why = ''; Release = ''; Had = ''; ExtraHad = ''; Extra = ''; Lines = @() }
     $pin = Join-Path $Kit 'hookshot\OOTRR.txt'
     if (-not (Test-Path -LiteralPath $pin)) { $r.Ok = $true; return $r }   # (a kit without OOTRR brings none)
     $op = @{}
@@ -1427,9 +1486,19 @@ function Install-KitOotrr([string]$Kit, [string]$ExeDir, [string]$Downloads = ''
     }
     $have = if (Test-Path -LiteralPath $stamp) { "$(Get-Content -LiteralPath $stamp -TotalCount 1)".Trim() } else { '' }
     $r.Had = if ($have) { ($have -split ' ')[0] } else { '' }
+    $extraDir = Join-Path $dir 'extra-behaviors'
+    $r.ExtraHad = Get-KitFolderText $extraDir
+    $r.Extra = $r.ExtraHad
+    # (once the pinned OOTRR is in place)
+    $putExtra = {
+        $bad = Set-KitExtraBehaviors (Join-Path $Kit 'hookshot\enemies-extra') $dir ("$($op.extra_behaviors)" -eq '1')
+        if ($bad) { $r.Lines += "The extra enemy files could not be put in place ($bad): close the game and start again." }
+        $r.Extra = Get-KitFolderText $extraDir
+    }
     if ($have -eq $want -and (Test-Path -LiteralPath (Join-Path $dir 'ootrr.exe'))) {
         $r.Ok = $true
         $r.Lines += "randomizer: OOTRR $($op.release) -> $dir (there already)"
+        . $putExtra
         Write-KitOotrrStatus $ExeDir "ok $($op.release)"
         return $r
     }
@@ -1488,6 +1557,7 @@ function Install-KitOotrr([string]$Kit, [string]$ExeDir, [string]$Downloads = ''
     } else {
         $r.Ok = $true
         $r.Lines += "randomizer: OOTRR $($op.release) -> $dir"
+        . $putExtra
         Write-KitOotrrStatus $ExeDir "ok $($op.release)"
     }
     return $r
@@ -2541,6 +2611,36 @@ function Get-KitCharacterSelectModels([string]$Dir, $Doc) {
     return (@($out | Sort-Object { [int]($_ -split '=')[0] }) -join ',')
 }
 
+# The folders under $Root (names with '/') a Character Select characters.json is looked for in, as the pack tool's
+# character_select_folders: each folder in $Root, then each mod folder deeper down as the game and the merge tool find
+# them (merge_tables.py find_mods: romfs or exefs in it, up to four deep, not under a mod folder or a mod.toml folder, none
+# of its folders starting with '-', '_' or '.'). Row 2095: his release zip extracted into mods puts the mod at
+# <zip folder>/mods/OoT Character Select; the pack and this key missed it. -not $Contents: no contents/<title> folders
+# (the mods root of the contents layout: the pack's own title folder is looked in as a root of its own).
+function Get-KitCharacterSelectDirs([string]$Root, [bool]$Contents = $true) {
+    $top = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    [string[]]$top = $top; [Array]::Sort($top, [System.StringComparer]::Ordinal)
+    $deeper = [System.Collections.Generic.List[string]]::new()
+    $walk = {
+        param([string]$dir, [string]$rel, [int]$depth)
+        foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+            if ($d.Name -match '^[-_.]') { continue }
+            $name = if ($rel) { "$rel/$($d.Name)" } else { $d.Name }
+            if ((Test-Path -LiteralPath (Join-Path $d.FullName 'romfs') -PathType Container) -or
+                (Test-Path -LiteralPath (Join-Path $d.FullName 'exefs') -PathType Container)) {
+                if ($rel) { $deeper.Add($name) }
+            } elseif (Test-Path -LiteralPath (Join-Path $d.FullName 'mod.toml') -PathType Leaf) {
+                continue
+            } elseif ($depth -lt 4 -and ($Contents -or $rel -or $d.Name -ine 'contents')) {
+                & $walk $d.FullName $name ($depth + 1)
+            }
+        }
+    }
+    & $walk $Root '' 1
+    [string[]]$deep = $deeper.ToArray(); [Array]::Sort($deep, [System.StringComparer]::Ordinal)
+    return @($top) + @($deep)
+}
+
 # The Character Select mod the pack tool would find for the pack at $Manifest, as the pack records it
 # ("<mod folder>|<colours offset>|<colours head>|<models>", or "<mod folder>||<models>" without colours; models:
 # Get-KitCharacterSelectModels): '' when there is none, $null when the pack is not in a mods\contents\<title>\<pack>
@@ -2559,20 +2659,23 @@ function Get-KitCharacterSelectSeen([string]$Manifest, [switch]$Folder) {
     elseif ($title -and (Split-Path -Leaf $title) -ieq 'mods' -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $title) 'profile.json') -PathType Leaf)) {
         $mods = $title; $roots = @($title)
     } else { return $null }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($root in $roots) {
-        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            if ($d.Name -match '^[-_.]') { continue }
+        foreach ($name in @(Get-KitCharacterSelectDirs $root ($root -eq $roots[0]))) {
+            if ($name -match '^[-_.]') { continue }
+            $d = Get-Item -LiteralPath (Join-Path $root ($name -replace '/', '\')) -ErrorAction SilentlyContinue
+            if (-not $d -or -not $seen.Add($d.FullName.TrimEnd('\'))) { continue }
             $file = Join-Path $d.FullName 'characters.json'
             if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (-not $Folder -and -not (Test-Path -LiteralPath (Join-Path $d.FullName 'romfs\Model')))) { continue }
             try { $doc = [System.IO.File]::ReadAllText($file) | ConvertFrom-Json -ErrorAction Stop } catch { continue }
             if ($doc.mod -ne 'OoT Character Select' -or $doc.format -ne 1) { continue }
-            $listName = if ($root -eq $title -and $roots.Count -gt 1) { "contents/$(Split-Path -Leaf $title)/$($d.Name)" } else { $d.Name }
+            $listName = if ($root -eq $title -and $roots.Count -gt 1) { "contents/$(Split-Path -Leaf $title)/$name" } else { $name }
             if (Test-KitModListOff $mods $listName) { continue }
             if ($Folder) { return $d.FullName }   # (-Folder: the mod's folder, on, models or not: Test-KitCharselNative)
             $models = Get-KitCharacterSelectModels $d.FullName $doc
             if (-not $models) { continue }
             $c = $doc.puppet_colours
-            return "$($d.Name)|$(if ($c) { "$($c.offset)|$("$($c.head)".ToLowerInvariant())" } else { '|' })|$models"
+            return "$name|$(if ($c) { "$($c.offset)|$("$($c.head)".ToLowerInvariant())" } else { '|' })|$models"
         }
     }
     return ''
@@ -2595,7 +2698,7 @@ function Test-KitCharselNative([string]$Manifest) {
 # The SHA-256 (lower case) of $Rel (a romfs path) in the Character Select folder $Mod, looked for where
 # Get-KitCharacterSelectSeen looks (beside the pack, and in mods for the contents layout); '' when it is not there.
 function Get-KitCharacterSelectFileHash([string]$Manifest, [string]$Mod, [string]$Rel) {
-    if (-not $Mod -or $Mod -match '[\\/]' -or $Mod -eq '.' -or $Mod -eq '..' -or -not $Rel -or $Rel -match '(^|[\\/])\.\.([\\/]|$)') { return '' }
+    if (-not $Mod -or $Mod -match '\\' -or $Mod -match '^/|/$' -or @($Mod -split '/' | Where-Object { $_ -in '', '.', '..' }).Count -or -not $Rel -or $Rel -match '(^|[\\/])\.\.([\\/]|$)') { return '' }
     $title = Split-Path -Parent (Split-Path -Parent $Manifest)
     $roots = @($title)
     $contents = Split-Path -Parent $title
@@ -2954,15 +3057,22 @@ function Get-KitOtherSizeTables([string]$ModsDir) {
 # Longshot 4 (design-v4-kit-mods P3, round 2 R2): the seeds are in the profile's mods ($ModsDir) and each one is an entry
 # of Longshot's list, so $RemoveSeed (a scriptblock taking the seed folder's name, '' when gone, else why not) removes
 # it with Longshot's own `mod remove` (entry and folder together); deleting the folder by hand would leave a stale entry.
-function Remove-KitRandoSeeds([string]$ExeDir, [string]$Release, [string]$Was = '', [string]$ModsDir = '', [scriptblock]$RemoveSeed = $null) {
+# $Enemies: the same OOTRR, but its extra enemy files are others than before (Install-KitOotrr ExtraHad / Extra): the seeds
+# are made again the same way, as the same worlds; a seed kept before (coop-seed-kept.txt) stays as it is.
+function Remove-KitRandoSeeds([string]$ExeDir, [string]$Release, [string]$Was = '', [string]$ModsDir = '', [scriptblock]$RemoveSeed = $null, [switch]$Enemies) {
     $lines = @()
     $mods = if ($ModsDir) { $ModsDir } else { Join-Path $ExeDir 'mods' }
     $control = Join-Path $mods 'oot-remake-randomizer'
     foreach ($d in @(Get-ChildItem -LiteralPath $mods -Directory -Filter 'randomizer-*' -ErrorAction SilentlyContinue)) {
         if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'coop-seed.txt'))) { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'coop-rando.txt'))) { continue }   # (put in by hand)
+        if ($Enemies -and (Test-Path -LiteralPath (Join-Path $d.FullName $script:KitSeedKeptFile))) { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $control "$($d.Name).ootrr"))) {
             Set-KitSeedKeptMark $d.FullName
+            if ($Enemies) {
+                $lines += "randomizer: seed $($d.Name) kept (made with other extra enemy files, and this PC has no seed file to make it again): it may not match the other players' any more; type its seed $(Get-KitSeedWord $d.FullName) in Mods > Randomizer."
+                continue
+            }
             $lines += "randomizer: seed $($d.Name) kept (made with OOTRR $(if ($Was) { $Was } else { 'of before' }), and this PC has no seed file to make it again with $Release): it may not match the other players' any more; ask the host for the seed made with the new OOTRR, or type its seed $(Get-KitSeedWord $d.FullName) in Mods > Randomizer."
             continue
         }
@@ -2971,7 +3081,9 @@ function Remove-KitRandoSeeds([string]$ExeDir, [string]$Release, [string]$Was = 
         else { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath (Join-Path $control "$($d.Name).ootrr") -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Join-Path $control "$($d.Name).spoiler.txt") -Force -ErrorAction SilentlyContinue
-        if ($notGone -or (Test-Path -LiteralPath $d.FullName)) { $lines += "randomizer: seed $($d.Name) could not be removed for OOTRR $Release$(if ($notGone) { " ($notGone)" })" }
+        $for = if ($Enemies) { 'the new extra enemy files' } else { "OOTRR $Release" }
+        if ($notGone -or (Test-Path -LiteralPath $d.FullName)) { $lines += "randomizer: seed $($d.Name) could not be removed for $for$(if ($notGone) { " ($notGone)" })" }
+        elseif ($Enemies) { $lines += "randomizer: seed $($d.Name) removed for $for`: the game makes it again at its next start (the same world)" }
         else { $lines += "randomizer: seed $($d.Name) removed for OOTRR $Release`: the game makes it again at its next start (another world: start a new save)" }
     }
     return $lines
@@ -3148,7 +3260,9 @@ function Update-KitRandoSeeds([string]$ExeDir, [string]$Ootrr = '', [string]$Mod
                     Copy-Item -LiteralPath $t.FullName -Destination (Join-Path $to $t.Name)
                     $n++
                 }
-                & $ootrr build $seedFile $romfs $stage $name --host hookshot *> (Join-Path $control 'last-build.txt')
+                $extra = Get-KitExtraBehaviors $ootrr
+                $extraArgs = @(if ($extra) { '--extra-behaviors', $extra })
+                & $ootrr build $seedFile $romfs $stage $name --host hookshot @extraArgs *> (Join-Path $control 'last-build.txt')
                 $code = $LASTEXITCODE
                 $built = Join-Path $stage $name
                 if ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $built 'coop-seed.txt'))) {
@@ -3539,6 +3653,12 @@ function Get-PuppetPackHint([string]$Manifest, [string]$ToolDir) {
         if ($json.tunics -and $json.tunics.PSObject.Properties['green'] -and -not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Manifest) $script:KitPackOwnGreen) -PathType Leaf)) {
             return "Puppet pack: older than this module (no own green tunic copies, $script:KitPackOwnGreen). $script:KitPackRemake"
         }
+        # design-trial-hud-icons-0152 phase 2: the pack tool writes "hud_icons" (the Trial HUD's pick icons it made, 0 when
+        # it made none) into every pack; a manifest without the key is from an older tool, so the Trial HUD shows names
+        # only. Made again, with or without the tool. Only the key counts, never the icon files (0 made never loops).
+        if ($null -eq $json.PSObject.Properties['hud_icons']) {
+            return "Puppet pack: older than this module (no Trial HUD icons). $script:KitPackRemake"
+        }
     } catch {
         return "Puppet pack: coop_puppet.json could not be read. $script:KitPackRemake"
     }
@@ -3865,7 +3985,10 @@ function Get-KitCoopModelArgs([string]$ProfileDir) {
 # romfs\Pack\Actor\Player_<Age>.pack.zs for you only, as your own tunic is (Set-KitSelfTunic). What was there before
 # (the pack's own liftable Player_Child, or nothing) is kept in coop_skin_self\_base and put back when you wear Link
 # again. Phase 3: a model's tunics too (self_files Pack/Actor/Armor_<Age>_<name>.pack.zs, the game's tunic naming the
-# model's), kept and put back the same way. Returns the files put in.
+# model's), kept and put back the same way; and its swords and shields (design-model-folder-weapons-0152:
+# Pack/Actor/Weapon_Sword_*, Weapon_Shield_*).
+# PouchPlayer_<Age>: the pause menu's own Link, an actor beside Player_<Age> (without it the menu showed Link while the
+# world showed the model). Returns the files put in.
 function Set-KitSelfModel([string]$PackDir, [string]$Id) {
     $romfs = Join-Path $PackDir 'romfs'
     $base = Join-Path $PackDir 'coop_skin_self\_base'
@@ -3876,7 +3999,7 @@ function Set-KitSelfModel([string]$PackDir, [string]$Id) {
             foreach ($s in @($json.skins)) {
                 if ("$($s.id)" -ine $Id -or -not $s.self_files) { continue }
                 foreach ($f in $s.self_files.PSObject.Properties) {
-                    if ($f.Name -match '^Pack/Actor/(Player_(Adult|Child)|Armor_(Adult|Child)_[A-Za-z0-9_]+)\.pack\.zs$' -and "$($f.Value)" -match '^coop_skin_self/[A-Za-z0-9]{1,20}/(Player_(Adult|Child)|Armor_(Adult|Child)_[A-Za-z0-9_]+)\.pack\.zs$' -and (Split-Path -Leaf $f.Name) -eq (Split-Path -Leaf "$($f.Value)")) {
+                    if ($f.Name -match '^Pack/Actor/((Pouch)?Player_(Adult|Child)|Armor_(Adult|Child)_[A-Za-z0-9_]+|Weapon_(Sword|Shield)_[A-Za-z0-9_]+)\.pack\.zs$' -and "$($f.Value)" -match '^coop_skin_self/[A-Za-z0-9]{1,20}/((Pouch)?Player_(Adult|Child)|Armor_(Adult|Child)_[A-Za-z0-9_]+|Weapon_(Sword|Shield)_[A-Za-z0-9_]+)\.pack\.zs$' -and (Split-Path -Leaf $f.Name) -eq (Split-Path -Leaf "$($f.Value)")) {
                         $src = Join-Path $PackDir $f.Value
                         if (Test-Path -LiteralPath $src -PathType Leaf) { $put[$f.Name] = $src }
                     }
@@ -3885,11 +4008,11 @@ function Set-KitSelfModel([string]$PackDir, [string]$Id) {
         } catch { $put = [ordered]@{} }
     }
     # Every name worn now or kept from before (a tunic of the model worn last time is put back too).
-    $names = [ordered]@{ 'Player_Adult' = $true; 'Player_Child' = $true }
+    $names = [ordered]@{ 'Player_Adult' = $true; 'Player_Child' = $true; 'PouchPlayer_Adult' = $true; 'PouchPlayer_Child' = $true }
     foreach ($k in $put.Keys) { $names[[System.IO.Path]::GetFileNameWithoutExtension([System.IO.Path]::GetFileNameWithoutExtension($k))] = $true }
     if (Test-Path -LiteralPath $base -PathType Container) {
         foreach ($f in @(Get-ChildItem -LiteralPath $base -File -ErrorAction SilentlyContinue)) {
-            if ($f.Name -match '^(Armor_(Adult|Child)_[A-Za-z0-9_]+)\.(pack\.zs|none)$') { $names[$Matches[1]] = $true }
+            if ($f.Name -match '^(Armor_(Adult|Child)_[A-Za-z0-9_]+|Weapon_(Sword|Shield)_[A-Za-z0-9_]+)\.(pack\.zs|none)$') { $names[$Matches[1]] = $true }
         }
     }
     foreach ($n in @($names.Keys)) {
@@ -3917,6 +4040,23 @@ function Set-KitSelfModel([string]$PackDir, [string]$Id) {
     return @($put.Keys)
 }
 
+# What of you a worn model shows, for the start's line: 'child, adult; 2 tunics; Kokiri Sword' ($Files: the romfs paths
+# Set-KitSelfModel put in).
+function Get-KitModelPieces([string[]]$Files) {
+    $n = @($Files | ForEach-Object { ("$_" -replace '^Pack/Actor/', '') -replace '\.pack\.zs$', '' })
+    $out = @()
+    $ages = @(@('Child', 'Adult') | Where-Object { $n -contains "Player_$_" } | ForEach-Object { $_.ToLowerInvariant() })
+    if ($ages.Count) { $out += ($ages -join ', ') }
+    $tunics = @($n | Where-Object { $_ -like 'Armor_*' }).Count
+    if ($tunics) { $out += $(if ($tunics -eq 1) { '1 tunic' } else { "$tunics tunics" }) }
+    $names = [ordered]@{ Weapon_Sword_Kokiri = 'Kokiri Sword'; Weapon_Sword_Master = 'Master Sword'; Weapon_Sword_Biggoron = "Biggoron's Sword"
+        Weapon_Sword_Giant = "Giant's Knife"; Weapon_Sword_BrokenGiant = "broken Giant's Knife"
+        Weapon_Shield_Deku = 'Deku Shield'; Weapon_Shield_Hylian = 'Hylian Shield'; Weapon_Shield_Mirror = 'Mirror Shield' }
+    $w = @($names.Keys | Where-Object { $n -contains $_ } | ForEach-Object { $names[$_] })
+    if ($w.Count) { $out += ($w -join ', ') }
+    return ($out -join '; ')
+}
+
 # The model you wear: <profile>\coop-model.txt (its first line, an installed model's id; empty or no file: Link). The
 # game gets it as LICHII_COOP_SKIN (CoopPuppetConfig: it sends that model's hash as MOD_DATA coop/skin). Returns the id
 # or ''. LICHII_COOP_SKINS=0: off (nothing worn, nothing sent, nobody shown in a model).
@@ -3933,7 +4073,7 @@ function Set-KitCoopModelEnv([string]$ProfileDir, [string]$PackDir = '') {
     # Phase 2: your own Link in it (its Player packs over the pack's), or back to the pack's own.
     $own = if ($PackDir -and (Test-Path -LiteralPath (Join-Path $PackDir 'coop_puppet.json'))) { @(Set-KitSelfModel $PackDir $id) } else { @() }
     if ($id -and -not $own.Count) { Write-Host "Your model: $id is not in the puppet pack yet (it is made at the next pack make): you stay Link for now." }
-    if ($id) { $env:LICHII_COOP_SKIN = $id; Write-Host "Your model: $id (the others see it when they have the same model installed)." }
+    if ($id) { $env:LICHII_COOP_SKIN = $id; $pieces = Get-KitModelPieces $own; Write-Host "Your model: $id$(if ($pieces) { " ($pieces)" }). The others see it when they have the same model installed." }
     elseif ($env:LICHII_COOP_SKIN) { Remove-Item env:LICHII_COOP_SKIN }
     # Phase 2: the menu's Model row: the models the pack has (LICHII_COOP_MODELS, "A,B") and the file its choice goes to.
     $ids = @()
@@ -4149,6 +4289,54 @@ function Get-KitCrashPendingDir([string]$GameDir) {
     if (Test-Path -LiteralPath (Join-Path $GameDir 'diagnostics')) { return $v4 }
     return (Join-Path $GameDir 'bug-reports\pending')
 }
+# Where the module puts the reports the player sends from the game's Report page, one folder each (coop_problem_ask.h
+# ReportsFolder; player-report.ps1 takes them): v4 and v3, whether they are there or not.
+function Get-KitPlayerReportDirs([string]$GameDir) {
+    foreach ($sub in 'diagnostics\bug-reports\coop-player', 'bug-reports\coop-player') { [System.IO.Path]::Combine($GameDir, $sub) }
+}
+
+# (fix-devlost-w5700-over-share-r2-0152, row 2147) Whether a crash record says the GPU device was lost: its first 'reason:' line is
+# 'device lost', or an unclean record's 'log_tail_device_lost:' says yes. $Name: the record's file name; only those lines are
+# read (the record is data). longshot-install.ps1 Test-SquadalaDevLostRecent and problem-send.ps1 Add-ProblemSentCrashes.
+function Test-KitDevLostRecordText([string]$Name, [string[]]$Lines) {
+    foreach ($line in @($Lines)) {
+        if ($Name -like 'unclean-*') {
+            if ($line -match '^\s*log_tail_device_lost:\s*(\S+)') { return ($Matches[1] -ieq 'yes') }
+        } elseif ($line -match '^\s*reason:\s*(.*?)\s*$') { return ($Matches[1] -match '^(?i)device[ _]lost$') }
+    }
+    $false
+}
+
+# The durable mark of a lost GPU device: devlost_seen = <UTC yyyy-MM-dd> in install.json (the records it came from are pushed
+# out by newer ones or go with the game's folder). '' when there is none. The Linux kit: problem_report.py mark_devlost_seen.
+$script:KitV4DevLostSeenDays = 60
+function Get-KitV4DevLostSeen([string]$SqHome) {
+    try { $text = [System.IO.File]::ReadAllText((Join-Path $SqHome 'install.json')) } catch { return '' }
+    if ($text -match '"devlost_seen"\s*:\s*"(\d{4}-\d{2}-\d{2})"') { return $Matches[1] }
+    ''
+}
+# Writes it (only that value: the rest of the file stays as it is; beside, then moved over). $false with no install.json.
+function Set-KitV4DevLostSeen([string]$SqHome, [datetime]$When = [DateTime]::UtcNow) {
+    $path = Join-Path $SqHome 'install.json'
+    try { $text = [System.IO.File]::ReadAllText($path) } catch { return $false }
+    if ($text -notmatch '^\s*\{\s*"') { return $false }
+    $day = $When.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    $had = Get-KitV4DevLostSeen $SqHome
+    if ($had -and [string]::CompareOrdinal($had, $day) -ge 0) { return $true }
+    $new = if ($text -match '"devlost_seen"\s*:') { ([regex]'"devlost_seen"\s*:\s*(?:"[^"]*"|null)').Replace($text, "`"devlost_seen`": `"$day`"", 1) }
+           else { ([regex]'^\s*\{').Replace($text, "{`n    `"devlost_seen`": `"$day`",", 1) }
+    $tmp = "$path.seen"
+    [System.IO.File]::WriteAllText($tmp, $new, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+    $true
+}
+# Whether that mark is under $KitV4DevLostSeenDays days old
+function Test-KitV4DevLostSeen([string]$SqHome, [datetime]$Now = [DateTime]::UtcNow) {
+    $day = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact((Get-KitV4DevLostSeen $SqHome), 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$day)) { return $false }
+    ($Now.ToUniversalTime().Date - $day).TotalDays -lt $script:KitV4DevLostSeenDays
+}
 
 # A comma list with $Entry added (once; a LONGSHOT_SET entry for the same mod:key is replaced).
 function Add-KitEnvEntry([string]$List, [string]$Entry) {
@@ -4253,6 +4441,23 @@ function Set-KitV4VramShare([string]$ProfileDir, [int]$MB) {
     } catch { return $false }
 }
 
+# The hidden window beside every game that sends what the player reports from the game's Report page (problem-send.ps1
+# -PlayerWatch, player-report.ps1): it ends with $Process, the game's builder, which stays through a restart from the game's
+# menu. Never holds the start up or stops it. Its folder is the temp folder, so no kit folder is held open by it.
+# $script:KitPlayerWatchRun (tests): a scriptblock taking the arguments, in place of the window.
+$script:KitPlayerWatchRun = $null
+function Start-KitPlayerReportWatch($Process) {
+    try {
+        $script = Join-Path $PSScriptRoot 'problem-send.ps1'
+        if (-not $Process -or -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'player-report.ps1') -PathType Leaf)) { return }
+        $ticks = 0
+        try { $ticks = $Process.StartTime.ToUniversalTime().Ticks } catch { }
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$script`"", '-PlayerWatch', '-GamePid', "$($Process.Id)", '-GameStart', "$ticks")
+        if ($script:KitPlayerWatchRun) { [void](& $script:KitPlayerWatchRun $a); return }
+        Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -WindowStyle Hidden -WorkingDirectory ([System.IO.Path]::GetTempPath()) | Out-Null
+    } catch { }
+}
+
 # Run values outlive Longshot's own restart (fix-v4-restart-runset, patch-v4 0032): the builder starts the game again
 # without LONGSHOT_SET (build-driver play.rs ONE_OFF_VARS), so the whole run list (LONGSHOT_SET's and $Set's, $Set winning)
 # also goes in LONGSHOT_KEEP, with LONGSHOT_KEEP_BASE from the profile's settings.toml (Get-KitV4KeepBase), for this start's
@@ -4300,7 +4505,9 @@ function Start-KitV4Play($Layout, [string[]]$Set = @()) {
         }
         if ($script:KitV4PlayRun) { return (& $script:KitV4PlayRun $Layout.Program $a $run) }
         if ($Layout.Cache) { $env:LONGSHOT_CACHE = $Layout.Cache }
-        return (Start-Process -FilePath $Layout.Program -ArgumentList (ConvertTo-KitArgLine $a) -WorkingDirectory $Layout.Version -RedirectStandardError $run -PassThru)
+        $played = Start-Process -FilePath $Layout.Program -ArgumentList (ConvertTo-KitArgLine $a) -WorkingDirectory $Layout.Version -RedirectStandardError $run -PassThru
+        Start-KitPlayerReportWatch $played
+        return $played
     } finally {
         foreach ($k in $had.Keys) {
             if ($null -eq $had[$k]) { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath "Env:$k" -Value $had[$k] }
@@ -4337,6 +4544,23 @@ function Get-KitV4GameProcess($Builder, [int]$Seconds = 120) {
         if ($Builder.HasExited -or (Get-Date) -ge $until) { return $null }
         Start-Sleep -Milliseconds 500
     }
+}
+
+# The program (.exe) process $Process (Get-Process's) runs; '' when it is not known (no access, or not yet). Windows
+# PowerShell's Path is the first module the process has loaded: for a moment after its start that is none, or ntdll.dll
+# (3 of 300 starts measured), before its own .exe is listed. So a Path that is no .exe says nothing about the program.
+function Get-KitProcessExe($Process) {
+    $path = "$($Process.Path)"
+    if ($path -notlike '*.exe') { return '' }
+    return $path
+}
+
+# Whether process $Process runs program $Exe: its .exe's path; when that is not known (Get-KitProcessExe), its name, which
+# Windows gives from the process's creation on and for every process (right in 300 of 300 starts, path known or not).
+function Test-KitProcessIs($Process, [string]$Exe) {
+    $path = Get-KitProcessExe $Process
+    if (-not $path) { return "$($Process.ProcessName)" -ieq [System.IO.Path]::GetFileNameWithoutExtension($Exe) }
+    try { return [string]::Equals([System.IO.Path]::GetFullPath($path), [System.IO.Path]::GetFullPath($Exe), [StringComparison]::OrdinalIgnoreCase) } catch { return $false }
 }
 
 # Games (longshot-game.exe) running from $GameDir.

@@ -267,7 +267,7 @@ void EnetServer::send_small(ENetPeer* peer, const std::string& why) {
   drop_now(peer, net::kDisconnectSmallDatagrams, why);
 }
 
-void EnetServer::drop_now(ENetPeer* peer, enet_uint32 code, const std::string& why) {
+void EnetServer::drop_now(ENetPeer* peer, enet_uint32 code, const std::string& why, bool tell) {
   const ConnectionId id = id_of(peer);
   std::string link = why;
   if (auto seen = links_.find(id); seen != links_.end()) {
@@ -283,8 +283,12 @@ void EnetServer::drop_now(ENetPeer* peer, enet_uint32 code, const std::string& w
   delay_.forget(in_lane(id));
   delay_.forget(out_lane(id));
   peer->data = nullptr;
-  enet_peer_disconnect_now(peer, code);
-  session_.disconnected(id, now_us(), link);
+  if (tell) {
+    enet_peer_disconnect_now(peer, code);
+  } else {
+    enet_peer_reset(peer);
+  }
+  session_.disconnected(id, now_us(), link, net::is_drop_code(code));
   apply_actions();
 }
 
@@ -354,10 +358,11 @@ void EnetServer::handle(const ENetEvent& event) {
         // After what it sent before it left; nothing more goes to it.
         held_.drop_if([id](const Held& h) { return h.id == id && h.kind >= Held::Kind::send; });
         delay_.forget(out_lane(id));
-        held_.push((std::max)(now_us(), delay_.last(in_lane(id))), Held{Held::Kind::leave, id, 0, {}, std::move(link)});
+        held_.push((std::max)(now_us(), delay_.last(in_lane(id))),
+                   Held{Held::Kind::leave, id, 0, {}, std::move(link), 0, net::is_drop_code(event.data)});
         break;
       }
-      session_.disconnected(id, now_us(), link);
+      session_.disconnected(id, now_us(), link, net::is_drop_code(event.data));
       break;
     }
     case ENET_EVENT_TYPE_NONE:
@@ -385,12 +390,21 @@ std::uint32_t packet_flags(std::uint8_t channel) {
              : static_cast<std::uint32_t>(ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
 }
 
+std::uint32_t packet_flags(std::uint8_t channel, std::uint16_t type) {
+  std::uint32_t flags = packet_flags(channel);
+  if ((flags & ENET_PACKET_FLAG_RELIABLE) == 0 && protocol::order_free(static_cast<protocol::MessageType>(type))) {
+    flags |= ENET_PACKET_FLAG_UNSEQUENCED;  // (one longer than a datagram still goes as unreliable fragments)
+  }
+  return flags;
+}
+
 // The message type of a plain message's bytes (u16 little-endian first, codec.hpp); 0 when too short.
 static std::uint16_t type_on_wire(const std::vector<std::uint8_t>& plain) {
   return plain.size() >= 2 ? static_cast<std::uint16_t>(plain[0] | (plain[1] << 8)) : 0;
 }
 
 void EnetServer::apply_actions() {
+  std::vector<ENetPeer*> left;   // closed at once (DisconnectAction::now), after the loop: drop_now applies actions too
   for (Action& action : session_.take_actions()) {
     if (auto* send = std::get_if<SendAction>(&action)) {
       auto it = peers_.find(send->to);
@@ -418,6 +432,10 @@ void EnetServer::apply_actions() {
     } else if (auto* drop = std::get_if<DisconnectAction>(&action)) {
       auto it = peers_.find(drop->who);
       if (it == peers_.end()) continue;
+      if (drop->now && !options_.test_delay.on()) {
+        left.push_back(it->second);
+        continue;
+      }
       // After what is queued for it (a REFUSED) has gone out.
       if (options_.test_delay.on()) {
         held_.push(delay_.due(out_lane(drop->who), now_us()), Held{Held::Kind::drop, drop->who, 0, {}, {}});
@@ -426,12 +444,15 @@ void EnetServer::apply_actions() {
       }
     }
   }
+  for (ENetPeer* peer : left) {
+    if (peer->data != nullptr) drop_now(peer, 0, "its game came back on a new connection", false);
+  }
   drop_refused();
 }
 
 void EnetServer::send_now(ENetPeer* peer, std::uint8_t channel, std::uint16_t type,
                           const std::vector<std::uint8_t>& bytes) {
-  const std::uint32_t flags = packet_flags(channel);
+  const std::uint32_t flags = packet_flags(channel, type);
   auto seen = links_.find(id_of(peer));
   // Row 260: to a peer that has a backlog, an unreliable message (the next one replaces it) is not queued at all.
   if ((flags & ENET_PACKET_FLAG_RELIABLE) == 0 && seen != links_.end() &&
@@ -506,7 +527,7 @@ void EnetServer::release_held() {
       case Held::Kind::leave:
         delay_.forget(in_lane(h.id));
         ciphers_.erase(h.id);
-        session_.disconnected(h.id, now_us(), h.link);
+        session_.disconnected(h.id, now_us(), h.link, h.drop);
         apply_actions();
         break;
       case Held::Kind::send:

@@ -12,7 +12,9 @@
 #include <string>
 #include <vector>
 
+#include "coop_pane_alpha.h"
 #include "coop_party_hud.h"
+#include "coop_rogue_hud.h"
 
 namespace party = CoopPartyHud;
 namespace ui = CoopNativeUi;
@@ -59,7 +61,11 @@ struct FakeGame final : party::Game {
     bool pack = true;
     int pack_slots = 3;                                  // party_hud.py SLOTS
     bool foe_pack = true;                                // the enemy hearts' set (party_hud.py foe_names, phase 3)
+    bool bar_pack = true;                                // the health bars (party_hud.py bar_names)
+    bool functional_listed = true;                       // the game's lookup lists the gauge's code-made animations
     std::int32_t gauge_last = 100;
+    std::uint64_t scale_pane = 0;                         // the parent of every pane, when a test gives one
+    std::vector<std::uint64_t> again;                    // panes the game was asked to work out again
     int calls = 0;
     // The game's own heart part (Pa_HeartGauge_00 under N_ScaleL_00): run-time gauges can be made from it (R2/R3).
     bool game_gauge = false;
@@ -71,6 +77,17 @@ struct FakeGame final : party::Game {
     std::map<std::uint64_t, int> heart_set;                // controller -> its last state (f_833dca10)
     std::map<std::uint64_t, int> gauge_frame;              // part heart -> its last frame (f_833dcb60)
     int made = 0, attached = 0, unlinked = 0;
+    // Screens at the top of the picture (the game's timer, its mini-game counter, the trial's HUD): the class, open or
+    // not, and the boxes of its drawn panes on the canvas (centre 0, y up).
+    struct Top {
+        std::uint64_t vtable = 0;
+        std::uint8_t state = 2;
+        std::map<std::string, std::array<float, 4>> boxes;   // left, right, bottom, top
+        float alpha = 1.0f;         // the drawn one (+0x78)
+        float own = 1.0f;
+    };
+    std::vector<Top> tops;
+    static constexpr std::uint64_t kTops = 0x7a000000;     // screen i at + i * 0x100000, its layout + 0x10000, panes + 0x20000
     bool menu_overlay = false;                             // MenuOverlay_00 runs (Pa_Category_00 + T_BtnL_00)
     std::uint64_t hud_layout = 0;                          // the layout Hud() put on the status screen
     std::map<std::uint64_t, std::uint64_t> attached_to;    // clone root -> the HUD layout it was attached in
@@ -141,6 +158,24 @@ struct FakeGame final : party::Game {
         if (std::uint64_t out = 0; game_gauge && Live(f, x, out)) return out;
         if (f == At(ui::addr::kPaneByName)) {
             const std::string name = Str(x[1]);
+            for (std::size_t i = 0; i < tops.size(); ++i) {
+                const std::uint64_t screen = kTops + i * 0x100000;
+                if (x[0] != screen + 0x10000) continue;
+                const auto it = tops[i].boxes.find(name);
+                if (it == tops[i].boxes.end()) return 0;
+                const std::uint64_t pane = screen + 0x20000 +
+                    0x1000 * static_cast<std::uint64_t>(std::distance(tops[i].boxes.begin(), it));
+                const auto& b = it->second;
+                const std::uint32_t flags = 1u | party::addr::kOwnAlphaUsed;
+                const float size[2] = {b[1] - b[0], b[3] - b[2]};
+                const float m[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, (b[0] + b[1]) / 2, (b[2] + b[3]) / 2, 0};
+                Write(pane + party::addr::kPaneFlags, &flags, sizeof flags);
+                Write(pane + party::addr::kPaneOwnAlpha, &tops[i].own, sizeof(float));
+                Write(pane + party::addr::kPaneDrawnAlpha, &tops[i].alpha, sizeof(float));
+                Write(pane + ui::addr::kPaneSizeAt, size, sizeof size);
+                Write(pane + party::addr::kPaneMatrix, m, sizeof m);
+                return pane;
+            }
             if (x[0] == kOverlayLayout) {   // (MenuOverlay_00: its category part and its own top-level text)
                 if (name == "Pa_Category_00") return Put(kOverlayPanes + party::addr::kPartLayout, kBareSource), kOverlayPanes;
                 return name == "T_BtnL_00" ? kOverlayPanes + 0x100 : 0;
@@ -155,7 +190,8 @@ struct FakeGame final : party::Game {
             }
             if (!pack || name.rfind("Pa_Coop", 0) != 0) return 0;
             if (!foe_pack && name.rfind("Pa_CoopFoe", 0) == 0) return 0;
-            for (const char* slotted : {"Pa_CoopHeart_", "Pa_CoopGauge_", "Pa_CoopName_"}) {
+            if (!bar_pack && name.rfind("Pa_CoopBar_", 0) == 0) return 0;
+            for (const char* slotted : {"Pa_CoopHeart_", "Pa_CoopGauge_", "Pa_CoopName_", "Pa_CoopBar_"}) {
                 const std::size_t n = std::string(slotted).size();
                 if (name.rfind(slotted, 0) == 0 && std::stoi(name.substr(n)) >= pack_slots) return 0;
             }
@@ -174,6 +210,7 @@ struct FakeGame final : party::Game {
         }
         if (f == At(party::addr::kAnimFind)) {
             const std::string name = Str(x[1]);
+            if (!functional_listed && name.find("/FunctionalAnim") != std::string::npos) return 0;
             // (as the game's layouts, the owner's rc4 log: no IsDoubleDefense; a whole heart has no gauge anims)
             const bool whole = name.rfind("Pa_CoopHeart_", 0) == 0 || name.rfind("Pa_CoopFoeHeart_", 0) == 0;
             if (!pack || name.find("IsDoubleDefense") != std::string::npos ||
@@ -191,6 +228,8 @@ struct FakeGame final : party::Game {
         if (f == At(party::addr::kAnimLastFrame)) {
             return static_cast<std::uint64_t>(static_cast<std::uint32_t>(gauge_last));
         }
+        if (f == At(CoopPaneAlpha::kParent)) return scale_pane;
+        if (f == At(CoopPaneAlpha::kMarkAgain)) return again.push_back(x[0]), 0;
         if (f == At(party::addr::kPaneShow)) {
             // Row 379: the game's calc skips a hidden pane, so what it last calculated is drawn for one frame when it
             // is shown again: a pane hidden while lit (shown, its own alpha not 0) comes back one frame as it was.
@@ -201,13 +240,19 @@ struct FakeGame final : party::Game {
             if (x[1] != 0 && (a == alphas.end() || a->second != 0.0f)) ++show_while_lit;
             if (x[1] != 0) ++show_calls[x[0]];
             for (const auto& [n, p] : panes) {
-                if (p == x[0] && n.rfind("Pa_Coop", 0) == 0) ++(x[1] != 0 ? pack_shows : pack_hides);
+                // (a part itself: the band's own texts, "part/T_Message_00", are hidden for good and never shown)
+                if (p == x[0] && n.rfind("Pa_Coop", 0) == 0 && n.find('/') == std::string::npos) ++(x[1] != 0 ? pack_shows : pack_hides);
             }
             shown[x[0]] = static_cast<int>(x[1]);
             std::uint32_t flags = 0;   // (bit 0 of +0xa8: what Hud reads)
             Read(x[0] + party::addr::kPaneFlags, &flags, sizeof flags);
             flags = (flags & ~1u) | (x[1] != 0 ? 1u : 0u);
             Write(x[0] + party::addr::kPaneFlags, &flags, sizeof flags);
+            return 0;
+        }
+        if (f == At(0x152b220)) {   // (the game's SetSize: w, h in s0, s1, which this call does not give: 0)
+            const float size[2] = {};
+            Write(x[0] + ui::addr::kPaneSizeAt, size, sizeof size);
             return 0;
         }
         if (f == At(ui::addr::kSetPaneText)) {   // (a pane of the layout itself only: a path matches nothing)
@@ -261,6 +306,11 @@ struct FakeGame final : party::Game {
         if (f == At(party::addr::kPaneAlpha)) {
             alphas[x0] = s0;
             Write(x0 + party::addr::kPaneOwnAlpha, &s0, sizeof s0);   // (main+0x2d8ac0: str s0, [x0, #0x74])
+            // (the game's calc before the next step: drawn = own alpha when flag bit 3 is set, else 1; parent at 1)
+            std::uint32_t flags = 0;
+            Read(x0 + CoopPaneAlpha::kFlags, &flags, sizeof flags);
+            const float drawn = (flags & CoopPaneAlpha::kOwnUsed) != 0 ? s0 : 1.0f;
+            Write(x0 + CoopPaneAlpha::kDrawn, &drawn, sizeof drawn);
             return 0;
         }
         if (f != At(party::addr::kAnimStopAt)) return std::nullopt;
@@ -271,7 +321,7 @@ struct FakeGame final : party::Game {
     void Hud(std::uint64_t layout = kLayout) {
         Put(At(ui::addr::kUiManagerGot), kManager - 8);
         Put(kManager - 8, kManager);
-        const std::uint32_t count = menu_overlay ? 2 : 1;
+        const std::uint32_t count = (menu_overlay ? 2 : 1) + static_cast<std::uint32_t>(tops.size());
         Write(kManager + ui::addr::kUiCount, &count, sizeof count);
         Put(kManager + ui::addr::kUiScreens, kScreens);
         Put(kScreens, kStatus);
@@ -284,6 +334,13 @@ struct FakeGame final : party::Game {
             Put(kOverlay + ui::addr::kScreenLayout, kOverlayLayout);
             Put(layout, kLayoutType);
             Put(kOverlayLayout, kLayoutType);
+        }
+        for (std::size_t i = 0; i < tops.size(); ++i) {
+            const std::uint64_t screen = kTops + i * 0x100000;
+            Put(kScreens + 8 * ((menu_overlay ? 2 : 1) + i), screen);
+            Put(screen, At(tops[i].vtable));
+            Put(screen + ui::addr::kScreenLayout, screen + 0x10000);
+            Write(screen + ui::addr::kScreenState, &tops[i].state, 1);
         }
     }
     float Alpha(const std::string& pane) { return alphas.at(panes.at(pane)); }
@@ -480,6 +537,7 @@ TEST_CASE("party hud: shows, sets and hides the copies") {
     for (const auto& [name, pane] : game.panes) CHECK_FALSE(game.Shown(name));
     REQUIRE(hud.Step(game, {}, 0.15, &log));       // (row 434: out by their own alpha, never hidden: still calculated)
     for (const auto& [name, pane] : game.panes) {
+        if (name.find('/') != std::string::npos) continue;   // (a pane inside a part: goes with its part)
         CHECK(game.shown[pane] == 1);
         CHECK(game.alphas[pane] == 0.0f);
     }
@@ -666,6 +724,30 @@ TEST_CASE("party hud: double defence on every heart, and off") {
     blocks[0].double_defence = false;
     REQUIRE(hud.Step(game, blocks, 0.15));
     CHECK(game.Frame(HeartName(0, 0) + "/DefenceBorn") == 0.0f);
+}
+
+TEST_CASE("party hud: a line lit while the HUD fades in after a load is worked out again once the HUD is in") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    hud.AllowRunTimeClones(true);
+    const std::vector<party::Block> blocks = {{"Saria", Quarters(12, 12)}};
+    REQUIRE(hud.Step(game, blocks, 0.15));
+    const std::uint64_t name = game.panes["Pa_CoopName_0"];
+    REQUIRE(name != 0);
+    game.scale_pane = 0x9b900000;
+    const auto drawn = [&](std::uint64_t pane, float a) { game.Write(pane + CoopPaneAlpha::kDrawn, &a, sizeof a); };
+    const std::uint32_t flags = CoopPaneAlpha::kShown | CoopPaneAlpha::kOwnUsed;
+    game.Write(name + CoopPaneAlpha::kFlags, &flags, sizeof flags);
+    game.Write(game.scale_pane + CoopPaneAlpha::kFlags, &flags, sizeof flags);
+    const auto asked = [&] { return std::count(game.again.begin(), game.again.end(), name); };
+    drawn(name, 0.3f);
+    drawn(game.scale_pane, 0.3f);
+    REQUIRE(hud.Step(game, blocks, 0.15));
+    CHECK(asked() == 0);   // (as the HUD itself)
+    drawn(game.scale_pane, 1.0f);
+    REQUIRE(hud.Step(game, blocks, 0.15));
+    CHECK(asked() == 1);
 }
 
 TEST_CASE("party hud: a player not connected is dimmed, and lit again") {
@@ -957,6 +1039,44 @@ TEST_CASE("party hud: the slots the pack has, the rest in +N (row R3)") {
 // party-hud-crash-c126 (reports/party-hud-crash-c126-4.md): the game's part clone, called from the module outside a
 // screen's own set-up, crashed every game that ran it. The module's HUD makes none: the pack's slots show, the rest
 // go to "+N" (0.11.12's rule), and without a pack nothing is shown; not one clone call, with the game's gauge there.
+TEST_CASE("party hud: a Villain in no enemy: the game's own heart row put out, and shown again") {
+    FakeGame game;
+    game.Hud();
+    game.game_gauge = true;
+    party::Hud hud;
+    std::vector<std::string> log;
+    const std::vector<party::Block> blocks = {{"Saria", Quarters(11, 20)}};
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.alphas.count(game.panes.at("Pa_HeartGauge_00")) == 0);  // (never touched for anyone else)
+    const auto row = [&game]() -> int& { return game.shown[game.panes.at("Pa_HeartGauge_00")]; };
+    row() = 1;
+    hud.HideOwnHearts(true);
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Alpha("Pa_HeartGauge_00") == 0.0f);
+    CHECK(row() == 0);  // (not drawn, whatever alpha the game's own calc gives it)
+    game.alphas[game.panes.at("Pa_HeartGauge_00")] = 1.0f;   // (the game sets it back, as after a warp)
+    row() = 1;
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Alpha("Pa_HeartGauge_00") == 0.0f);
+    CHECK(row() == 0);
+    CHECK(game.Shown(HeartName(0, 0)));  // the other players' stay
+    hud.HideOwnHearts(false);
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Alpha("Pa_HeartGauge_00") == 1.0f);
+    CHECK(row() == 1);
+    // A Hero again (or the session ended) while the status screen was away in a load, back with the same layout.
+    hud.HideOwnHearts(true);
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Alpha("Pa_HeartGauge_00") == 0.0f);
+    game.Put(kStatus + ui::addr::kScreenLayout, 0);
+    hud.HideOwnHearts(false);
+    CHECK_FALSE(hud.Step(game, blocks, 0.15, &log));
+    game.Hud();
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Alpha("Pa_HeartGauge_00") == 1.0f);
+    CHECK(row() == 1);
+}
+
 TEST_CASE("party hud: run-time clones are off by default: the pack's slots and +N, no clone call") {
     FakeGame game;
     game.Hud();
@@ -1501,6 +1621,24 @@ TEST_CASE("party hud: row 434 watch, ours or the game's: a heart drawn at the ca
     CHECK(log.back().find("pause closed: 1 of our HUD parts") != std::string::npos);
 }
 
+// The owner, 0.15.2: no dark band behind the players' list nor behind the enemy's line and hearts. The pack still has both
+// parts, stored at alpha 0: they stay so because the module never even looks for them.
+TEST_CASE("party hud: no dark band behind the list nor the foe's line and hearts, whatever the pack has") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    std::vector<party::Block> blocks = {{"Saria", Quarters(11, 12)}, {"Ruto", Quarters(12, 12)}};
+    const party::Foe foe{Quarters(8, 8), 2, 77}, plain{Quarters(8, 8), 1, 78};
+    std::uint64_t now = 0;
+    for (const party::Foe* f : {&foe, &plain, static_cast<const party::Foe*>(nullptr), &foe}) {
+        for (int i = 0; i < 2; ++i) REQUIRE(hud.Step(game, blocks, 0.15, nullptr, now += 100, {}, f));
+        for (const auto& [name, pane] : game.panes) CHECK_MESSAGE(name.find("Back_0") == std::string::npos, name);
+    }
+    CHECK(game.Shown("Pa_CoopName_0"));
+    CHECK(game.Shown("Pa_CoopFoeName_0"));   // (the line and the hearts themselves as before)
+    CHECK(game.Shown("Pa_CoopFoeHeart_00"));
+}
+
 // design-enemy-health-display: our Z-target's hearts (the foe) in the pack's own enemy hearts' set (phase 3), top middle.
 TEST_CASE("party hud: the foe at the top middle of a 16:9 picture, its line only for xN, not in covered()") {
     FakeGame game;
@@ -1524,7 +1662,12 @@ TEST_CASE("party hud: the foe at the top middle of a 16:9 picture, its line only
     CHECK(game.Where("Pa_CoopFoeName_0")[0] == doctest::Approx(1920.0f));   // centred over the hearts
     for (int s = 0; s < 3; ++s) CHECK_FALSE(game.Shown(HeartName(s, 0)));
     CHECK_FALSE(game.Shown("Pa_CoopMore_0"));
-    CHECK_FALSE(hud.covered());   // (the tags' keep-out box is the party blocks' only)
+    CHECK_FALSE(hud.covered());   // (the party blocks' box; the foe has its own, for the name tags to keep out of)
+    REQUIRE(hud.foe_covered());
+    CHECK(hud.foe_covered()->left == doctest::Approx(-5.0f * party::kStepX));   // (the canvas: centre 0)
+    CHECK(hud.foe_covered()->right == doctest::Approx(5.0f * party::kStepX));
+    CHECK(hud.foe_covered()->top == doctest::Approx(1080.0f + party::FoeTop()));   // (its line over the rows)
+    CHECK(hud.foe_covered()->bottom == doctest::Approx(1080.0f + party::kFoeRowY - 1.5f * party::kStepY));
 
     foe = party::Foe{Quarters(8, 8), 1, 78};                 // another target: 2 hearts, no line
     REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1100, {}, &foe));
@@ -1533,11 +1676,72 @@ TEST_CASE("party hud: the foe at the top middle of a 16:9 picture, its line only
     CHECK(game.Shown(FoeHeartName(1)));
     CHECK_FALSE(game.Shown(FoeHeartName(2)));
     CHECK(game.Where(FoeHeartName(0))[0] == doctest::Approx(1920.0f - party::kStepX / 2.0f));
+    REQUIRE(hud.foe_covered());
+    CHECK(hud.foe_covered()->right == doctest::Approx(party::kStepX));
+    CHECK(hud.foe_covered()->top == doctest::Approx(1080.0f + party::kFoeRowY + party::kStepY / 2.0f));
 
     REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1300));       // gone: nothing of ours
     REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1400));
     CHECK_FALSE(hud.foe_shown());
+    CHECK_FALSE(hud.foe_covered());
     for (const auto& [name, pane] : game.panes) CHECK_FALSE(game.Shown(name));
+}
+
+// The boxes as the game's layouts have them (MiniGameTimer_00 W_Base_01, NumDisplayMiniGame_00 P_NumBaseArchery_00, our
+// CoopRogueHud_00), on the 16:9 canvas.
+TEST_CASE("party hud: the foe's hearts keep clear of the game's timer, its counter and the trial's HUD") {
+    using Top = FakeGame::Top;
+    const Top timer{party::addr::kTimerVtable, 2, {{"W_Base_01", {-495, 495, 839, 969}}}};
+    const Top counter{party::addr::kCounterVtable, 2, {{"P_NumBaseArchery_00", {-210, 210, 694, 814}}}};
+    const party::Foe foe{Quarters(80, 80), 2, 77};   // the largest: two rows of 10 and "x2"
+    struct At { float left, right, bottom, top; };
+    const auto show = [&](std::vector<Top> tops) {
+        FakeGame game;
+        game.tops = std::move(tops);
+        game.Hud();
+        party::Hud hud;
+        REQUIRE(hud.Step(game, {}, 0.15, nullptr, 1000, {}, &foe));
+        REQUIRE(hud.foe_shown());
+        const auto first = game.Where(FoeHeartName(0)), last = game.Where(FoeHeartName(19));
+        const auto line = game.Where("Pa_CoopFoeName_0");
+        CHECK(line[0] == doctest::Approx((first[0] + last[0]) / 2));   // the line stays centred over its hearts
+        return At{first[0] - party::kStepX / 2 - 1920, last[0] + party::kStepX / 2 - 1920,
+                  1080 + last[1] - party::kStepY / 2, 1080 + line[1] + party::kLabelHeight / 2};
+    };
+    const At home = show({});
+    CHECK(home.top == doctest::Approx(1080 + party::FoeTop()));
+    CHECK(home.bottom < 969);   // (in the timer's place: why they must move)
+
+    const At under = show({timer});
+    CHECK(under.top < 839);
+    CHECK(under.bottom > 636);   // above the banner's plate (SimpleInfo_00 W_Bg_00)
+    CHECK(under.left == doctest::Approx(home.left));
+
+    const At both = show({timer, counter});   // a shooting game: the counter hangs under the timer
+    CHECK(both.top < 694);
+    CHECK(show({counter}).top == doctest::Approx(home.top));   // the counter alone is not in their place
+
+    Top closed = timer, faded = timer, stale = timer;        // loaded but not up: nothing to keep clear of
+    closed.state = 0;
+    faded.alpha = 0.0f;
+    stale.own = 0.0f;   // (gone by its own alpha: the drawn one can stay at 1, coop_chat_log.h)
+    CHECK(show({closed}).top == doctest::Approx(home.top));
+    CHECK(show({faded}).top == doctest::Approx(home.top));
+    CHECK(show({stale}).top == doctest::Approx(home.top));
+
+    Top trial{ui::addr::kInfoVtable, 2, {{"W_Base_01", {-495, 495, 839, 969}}, {"T_RogueHud_00", {-800, 800, 775, 835}},
+                                         {"T_RogueHud_01", {-800, 800, 711, 771}}}};
+    CHECK(show({trial}).top < 711);           // the lines alone: under them
+    for (int i = 0; i < 6; ++i) {             // the row of icons, -800..552
+        const float left = -800.0f + 226.6f * static_cast<float>(i);
+        trial.boxes["Pa_RogueIcon_0" + std::to_string(i)] = {left, left + 219, 424, 707};
+    }
+    trial.boxes["T_RogueHud_02"] = {560, 800, 535, 595};
+    trial.boxes["Pa_RogueBar_00"] = {-826, 430, 261, 416};
+    const At beside = show({trial});          // under all of it is the middle of the screen: beside it
+    CHECK(beside.left > 800);
+    CHECK(beside.right < 1464);               // left of the item button (PlayerStatus_00 Pa_SelectItem_00)
+    CHECK(beside.top < 796);                  // under the item choices (P_SubItemBg_00)
 }
 
 TEST_CASE("party hud: the foe centred on a wider picture and on 8:9 halves, never over the game's own hearts") {
@@ -1635,4 +1839,193 @@ TEST_CASE("party hud: no foe given, the HUD makes exactly the calls it made befo
     CHECK(game.Frame("Pa_CoopFoeGauge_0/GlowState") == 0.0f);
     CHECK(party::FoeText(1).empty());
     CHECK(party::FoeText(20) == "x20");
+    CHECK(party::FoeText(1, "Elite ReDead") == "Elite ReDead");
+    CHECK(party::FoeText(20, "Elite Gibdo") == "Elite Gibdo x20");
+}
+
+TEST_CASE("party health bar: the fill is life over most life, full at 0 and empty at the last frame") {
+    CHECK(party::BarFrame(Quarters(20, 20), 100) == doctest::Approx(0.0f));
+    CHECK(party::BarFrame(Quarters(0, 20), 100) == doctest::Approx(100.0f));   // down
+    CHECK(party::BarFrame(Quarters(11, 20), 100) == doctest::Approx(45.0f));   // quarters count
+    CHECK(party::BarFrame(Quarters(12, 16), 100) == doctest::Approx(25.0f));   // a new heart, not filled yet
+    CHECK(party::BarFrame({}, 100) == doctest::Approx(100.0f));                // no life known yet
+    CHECK(party::BarFrame(Quarters(12, 12), 0) == 0.0f);
+    CHECK(party::BarBlockHeight() < party::BlockHeight(1));                    // closer together than hearts
+    // whole pixels from bar to bar at 1280 x 720 and 1920 x 1080: every bar has the same edges
+    CHECK(party::BarBlockHeight() / 6.0f == doctest::Approx(std::round(party::BarBlockHeight() / 6.0f)));
+}
+
+TEST_CASE("party health bar: switched at once both ways, dimmed, and gone with its player") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    std::vector<std::string> log;
+    std::vector<party::Block> blocks = {{"Saria", Quarters(11, 20)}, {"Ruto", Quarters(48, 48), true}};
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Shown(HeartName(0, 0)));
+    CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
+
+    hud.ShowBars(true);
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    const float top = party::TopFrom(0.15);
+    CHECK(game.Shown("Pa_CoopName_0"));
+    CHECK(game.Shown("Pa_CoopBar_0"));
+    CHECK_FALSE(game.Shown(HeartName(0, 0)));
+    CHECK_FALSE(game.Shown("Pa_CoopGauge_0"));
+    CHECK_FALSE(game.Shown(HeartName(1, 11)));
+    CHECK(game.Where("Pa_CoopBar_0") == party::BarAt(top));
+    CHECK(game.Where("Pa_CoopBar_1") == party::BarAt(top - party::BarBlockHeight()));
+    // the body starts 6 units (2 px at 1280 x 720) left of the line's edge: its seen end is under the first letter
+    CHECK(party::BarAt(top)[0] + party::kBarBodyLeft * party::kBarScale == doctest::Approx(party::kLabelLeft - 6.0f));
+    CHECK(game.Frame("Pa_CoopBar_0/FunctionalAnimGaugeRatio") == doctest::Approx(45.0f));
+    CHECK(game.Frame("Pa_CoopBar_0/FunctionalAnimTraceRatio") == doctest::Approx(45.0f));
+    CHECK(game.Frame("Pa_CoopBar_0/GaugeMax") == 100.0f);
+    CHECK(game.Alpha("Pa_CoopBar_1") == party::kDimAlpha);
+    CHECK_FALSE(game.Shown("Pa_CoopBar_2"));
+
+    blocks[0].hearts = Quarters(0, 24);   // down, with a new heart
+    blocks.pop_back();                    // and the other player leaves
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Frame("Pa_CoopBar_0/FunctionalAnimGaugeRatio") == 100.0f);
+    CHECK(game.Shown("Pa_CoopBar_0"));
+    CHECK_FALSE(game.Shown("Pa_CoopBar_1"));
+
+    game.Hud(kLayout + 0x100000);   // the HUD made again (a save's load, title and back, a warp): bars at once on it
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK(game.Shown("Pa_CoopBar_0"));
+    CHECK_FALSE(game.Shown(HeartName(0, 0)));
+    CHECK(game.Frame("Pa_CoopBar_0/FunctionalAnimGaugeRatio") == 100.0f);
+
+    hud.ShowBars(false);
+    REQUIRE(hud.Step(game, blocks, 0.15, &log));
+    CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
+    CHECK(game.Shown(HeartName(0, 5)));
+}
+
+// PlayerStatus_00 is Resident: a load does not close it, and nothing is called into it meanwhile.
+TEST_CASE("party health bar: bars lit when a load begins are put out after it when their player is gone") {
+    const party::Block saria{"Saria", Quarters(11, 20)}, ruto{"Ruto", Quarters(48, 48)};
+    for (const int left : {0, 1, 2}) {            // players still there after the load
+        for (const bool on : {true, false}) {     // Party health still on Bar, or switched to Hearts during the load
+            CAPTURE(left);
+            CAPTURE(on);
+            FakeGame game;
+            game.Hud();
+            party::Hud hud;
+            hud.ShowBars(true);
+            REQUIRE(hud.Step(game, {saria, ruto}, 0.15, nullptr, 1000));
+            REQUIRE(hud.Step(game, {saria, ruto}, 0.15, nullptr, 1100));
+            REQUIRE(game.Shown("Pa_CoopBar_0"));
+            REQUIRE(game.Shown("Pa_CoopBar_1"));
+            ui::SetSceneLoading(true);
+            CHECK_FALSE(hud.Step(game, {saria, ruto}, 0.15, nullptr, 1200));
+            ui::SetSceneLoading(false);
+            ui::SetRunningScreens(std::vector<std::uint64_t>{}, true);   // (the game's HUD screen ran after the load)
+            hud.ShowBars(on);
+            std::vector<party::Block> blocks = {saria, ruto};
+            blocks.resize(static_cast<std::size_t>(left));
+            REQUIRE(hud.Step(game, blocks, 0.15, nullptr, 5000));   // the same layout
+            CHECK(game.Shown("Pa_CoopBar_0") == (on && left > 0));
+            CHECK(game.Shown("Pa_CoopBar_1") == (on && left > 1));
+            CHECK(game.Shown(HeartName(0, 0)) == (!on && left > 0));
+        }
+    }
+}
+
+TEST_CASE("party health bar: a pack without the bars, or without their fill, keeps the hearts and says so once") {
+    for (const bool pack : {false, true}) {
+        FakeGame game;
+        game.Hud();
+        game.bar_pack = pack;
+        game.functional_listed = false;
+        party::Hud hud;
+        hud.ShowBars(true);
+        std::vector<std::string> log;
+        for (int i = 0; i < 3; ++i) REQUIRE(hud.Step(game, {{"Saria", Quarters(11, 20)}}, 0.15, &log));
+        CHECK(game.Shown(HeartName(0, 0)));
+        CHECK(std::count_if(log.begin(), log.end(), [](const std::string& l) {
+                  return l.find("the hearts stay") != std::string::npos;
+              }) == 1);
+        if (pack) CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
+    }
+}
+
+TEST_CASE("party health bar: a fill the lookup does not list comes from the bar's TraceGauge") {
+    namespace rogue = CoopRogueHud::addr;
+    FakeGame game;
+    game.Hud();
+    game.functional_listed = false;
+    constexpr std::uint64_t kList = 0xb0000000;   // the HUD layout's screen, then a part and its fill for each slot
+    game.Put(kLayout + rogue::kLayoutScreen, kList);
+    const std::uint64_t head = kList + rogue::kScreenParts;
+    const auto part = [&](int s) { return kList + 0x1000 * static_cast<std::uint64_t>(s + 1); };
+    game.Put(head + 8, part(0) + rogue::kPartLink);
+    for (int s = 0; s < party::kSlots; ++s) {
+        const std::string name = "Pa_CoopBar_" + std::to_string(s);
+        game.Put(part(s), game.At(rogue::kTraceGaugeVtable));
+        game.Put(part(s) + rogue::kPartName, part(s) + 0x100);
+        game.Write(part(s) + 0x100, name.c_str(), name.size() + 1);
+        game.Put(part(s) + rogue::kGaugeFill, part(s) + 0x200);
+        game.Put(part(s) + 0x200 + party::addr::kAnimPlayer, part(s) + 0x300);
+        game.Put(part(s) + rogue::kPartLink + 8, s + 1 < party::kSlots ? part(s + 1) + rogue::kPartLink : head);
+    }
+    party::Hud hud;
+    hud.ShowBars(true);
+    REQUIRE(hud.Step(game, {{"Saria", Quarters(20, 20)}, {"Ruto", Quarters(3, 12)}}, 0.15));
+    CHECK(game.Shown("Pa_CoopBar_1"));
+    CHECK(game.frames[part(1) + 0x200] == doctest::Approx(75.0f));
+    CHECK_FALSE(game.Shown(HeartName(1, 0)));
+}
+
+TEST_CASE("party health bar: a player gone while the same HUD layout was away leaves no lit bar") {
+    for (const bool bars_after : {true, false}) {
+        FakeGame game;
+        game.Hud();
+        party::Hud hud;
+        hud.ShowBars(true);
+        REQUIRE(hud.Step(game, {{"Saria", Quarters(20, 20)}, {"Ruto", Quarters(12, 12)}}, 0.15));
+        REQUIRE(game.Shown("Pa_CoopBar_1"));
+        game.Hud(0);   // (a scene load: the HUD away, then the same layout again)
+        CHECK_FALSE(hud.Step(game, {}, 0.15));
+        game.Hud();
+        hud.ShowBars(bars_after);
+        REQUIRE(hud.Step(game, {{"Saria", Quarters(20, 20)}}, 0.15));
+        CHECK(game.Shown("Pa_CoopBar_0") == bars_after);
+        CHECK_FALSE(game.Shown("Pa_CoopBar_1"));
+        game.Hud(0);
+        CHECK_FALSE(hud.Step(game, {}, 0.15));
+        game.Hud();
+        REQUIRE(hud.Step(game, {}, 0.15));   // (alone again)
+        CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
+        CHECK_FALSE(game.Shown("Pa_CoopBar_1"));
+    }
+}
+
+TEST_CASE("party hud: an enemy gone while the same HUD layout was away leaves no lit enemy hearts") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    const party::Foe foe{Quarters(8, 8), 1, 7};
+    REQUIRE(hud.Step(game, {}, 0.15, nullptr, 0, {}, &foe));
+    REQUIRE(game.Shown(FoeHeartName(0)));
+    game.Hud(0);
+    CHECK_FALSE(hud.Step(game, {}, 0.15));
+    game.Hud();
+    REQUIRE(hud.Step(game, {}, 0.15));
+    CHECK_FALSE(game.Shown(FoeHeartName(0)));
+}
+
+TEST_CASE("party health bar: a player whose life is not known yet shows the name alone, not an empty bar") {
+    FakeGame game;
+    game.Hud();
+    party::Hud hud;
+    hud.ShowBars(true);
+    REQUIRE(hud.Step(game, {{"Saria", {}}, {"Ruto", Quarters(12, 12)}}, 0.15));
+    CHECK(game.Shown("Pa_CoopName_0"));
+    CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
+    CHECK(game.Where("Pa_CoopBar_1") == party::BarAt(party::TopFrom(0.15) - party::BlockHeight(0)));
+    REQUIRE(hud.Step(game, {{"Saria", Quarters(4, 12)}, {"Ruto", Quarters(12, 12)}}, 0.15));   // (it came)
+    CHECK(game.Shown("Pa_CoopBar_0"));
+    REQUIRE(hud.Step(game, {{"Saria", {}}, {"Ruto", Quarters(12, 12)}}, 0.15));
+    CHECK_FALSE(game.Shown("Pa_CoopBar_0"));
 }

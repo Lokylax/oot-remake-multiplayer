@@ -59,6 +59,9 @@ inline constexpr std::uint64_t kPrepareList = 0x18;    // the overwrite list
 inline constexpr std::uint64_t kEmptyName = 0x3ee4f8c; // main+: the "" the nodes start with (main+0x284fc94)
 inline constexpr std::uint64_t kShootList = 0x8;       // the overwrite list, after the vtable pointer
 inline constexpr std::uint64_t kShootPlain = 0x1920;   // plain words from here to the class's end
+inline constexpr std::uint64_t kShootLayer = 0x1920;   // u32: the sensor layer of the shot's hits, with the bit below set
+inline constexpr std::uint64_t kShootLayerSet = 0x1939;  // u8, bit 0x04: kShootLayer counts (else the shot's own layer)
+inline constexpr std::uint8_t kLayerSetBit = 0x04;
 inline constexpr std::uint64_t kShootTableA = 0x4981588;  // main+: class 1, 0x1980 bytes (OneShotShooterShoot, main+0x2940c9c)
 inline constexpr std::uint64_t kShootTableB = 0x49df468;  // main+: class 2, 0x1998 bytes (the ground shots, main+0x2941a28)
 // The overwrite list (main+0xc218a0 appends one to another): u32 capacity, entries pointer, u32 count, entries inline.
@@ -82,7 +85,7 @@ inline constexpr std::size_t kTailSize = kPrepareTailSize;
 inline constexpr std::size_t kMaxShots = 8;  // in one sample
 
 using Kind = coop::protocol::BossShooterKind;
-constexpr bool ValidKind(std::uint8_t k) { return k >= 1 && k <= 3; }
+constexpr bool ValidKind(std::uint8_t k) { return k >= 1 && k <= 4; }  // 4: reflect (protocol 28)
 
 // One call the owner's game took, and the owner's list (OBJECT_SAMPLE component 30, coop::protocol: `asked`, `index`,
 // `tail` and `seq` as there).
@@ -157,6 +160,13 @@ Bodies FitBodies(const std::vector<Body>& bodies);
 bool PatchPrepare(std::vector<std::uint8_t>& block, const Shot& shot);
 bool PatchShoot(std::vector<std::uint8_t>& block, const Shot& shot, std::int32_t local_index);
 
+// fix-rally-ball-origin-0152: a prepare's place (the tail's first 3 f32). The game wakes a bullet asleep at that place
+// when the prepare names no bone or socket (main+0x2eb50a8: the params' place for "", else the maker's), and takes no
+// place at all for a bullet that is awake (main+0x2eb5100: only actor states 6 and 3 get the wake request). So a node
+// that prepares a ball in flight (a boss's parry of a returned rally ball) leaves it 0 0 0: unset.
+bool PlaceUnset(const Shot& shot);
+void SetPlace(Shot& shot, const std::array<float, 3>& place);
+
 // A copy's record for each of the owner's: (key, the owner's index) -> ours, from the prepares we ran.
 class IndexMap {
 public:
@@ -165,7 +175,12 @@ public:
     // Nothing: we never prepared it (it was before we came, or our prepare was refused): the call is not made.
     std::optional<std::int32_t> Local(std::uint32_t key, std::int32_t owner_index) const;
     void Slept(std::uint32_t key, std::int32_t owner_index);
+    // The other way: the owner's index of our record `local_index` of `key` (nothing: not the owner's).
+    std::optional<std::int32_t> Owner(std::uint32_t key, std::int32_t local_index) const;
     void Clear();
+    void Add(const IndexMap& other);  // `other`'s records too, the newer ones
+    // A record prepared anew, by the owner's index or ours: what we knew of either is over.
+    void Forget(std::uint32_t key, std::int32_t owner_index, std::int32_t local_index);
     std::size_t Size() const { return map_.size(); }
 
 private:

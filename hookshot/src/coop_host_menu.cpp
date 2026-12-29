@@ -355,6 +355,44 @@ std::vector<nat::Addr> Menu::StunServers() const {
     return out;
 }
 
+namespace {
+// coop-options.ini's server_allow and server_bind by the start scripts' rules (start-server.ps1): a comma list of IPv4
+// addresses or ranges, and one address. False: a value that is neither, and then nothing may be hosted.
+bool ParseAccess(const std::string& allow, const std::string& bind,
+                 std::vector<coop::server::AddressRange>& allowed, std::optional<std::uint32_t>& address) {
+    for (std::size_t start = 0; !allow.empty() && start <= allow.size();) {
+        const std::size_t comma = std::min(allow.find(',', start), allow.size());
+        const std::string one = Trim(allow.substr(start, comma - start));
+        start = comma + 1;
+        if (one.empty()) continue;
+        const auto range = coop::server::parse_address_range(one);
+        if (!range) return false;
+        allowed.push_back(*range);
+    }
+    if (!allow.empty() && allowed.empty()) return false;
+    if (!bind.empty()) {
+        const auto range = coop::server::parse_address_range(bind);
+        if (!range || bind.find('/') != std::string::npos || range->first == 0) return false;   // (0.0.0.0: every adapter)
+        address = range->first;
+    }
+    return true;
+}
+std::string Dotted(std::uint32_t ip) {
+    return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 255) + "." + std::to_string((ip >> 8) & 255) +
+           "." + std::to_string(ip & 255);
+}
+// Is `ip` an address of this PC now? (server_bind with its VPN off is not: said as that, not as a taken port)
+bool AddressIsHere(std::uint32_t ip) {
+    const ENetSocket socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+    if (socket == ENET_SOCKET_NULL) return true;   // (no saying: the server's own start tells)
+    ENetAddress at{};
+    at.host = ENET_HOST_TO_NET_32(ip);
+    const bool here = enet_socket_bind(socket, &at) == 0;
+    enet_socket_destroy(socket);
+    return here;
+}
+}  // namespace
+
 int Menu::HostStart(const HosCoopHostOptions* o) {
     const bool loopback = loopback_next_.exchange(false);   // (LoopbackNextHost: this start only, refused or not)
     if (o == nullptr || o->size < sizeof(std::uint32_t)) {
@@ -374,6 +412,7 @@ int Menu::HostStart(const HosCoopHostOptions* o) {
     job.invite = COOP_HAS(o, HosCoopHostOptions, invite) && o->invite != 0;
     job.pvp = COOP_HAS(o, HosCoopHostOptions, pvp) && o->pvp != 0;
     job.party_wait = COOP_HAS(o, HosCoopHostOptions, party_wait) && o->party_wait != 0;
+    job.enhance = COOP_HAS(o, HosCoopHostOptions, enhance) && o->enhance != 0;
     if (COOP_HAS(o, HosCoopHostOptions, difficulty_enemies)) {   // (an older caller: automatic)
         job.difficulty = o->difficulty;
         job.difficulty_life = o->difficulty_life;
@@ -409,6 +448,32 @@ int Menu::HostStart(const HosCoopHostOptions* o) {
     // Steam friends only (design-lobby-sections-0144 phase 2): the Steam link's lobby is the one door, so this PC's
     // other doors stay shut (RunHost binds 127.0.0.1). Local co-op's game 1 stays this-PC-only whatever it says.
     job.friends_only = !loopback && COOP_HAS(o, HosCoopHostOptions, friends_only) && o->friends_only != 0;
+    // coop-options.ini's server_allow and server_bind. Local co-op's game 1 is this PC's alone: they change nothing.
+    const std::string allow = Trim(COOP_HAS(o, HosCoopHostOptions, server_allow) ? Text(o->server_allow) : "");
+    const std::string bind = Trim(COOP_HAS(o, HosCoopHostOptions, server_bind) ? Text(o->server_bind) : "");
+    if (!loopback && (!allow.empty() || !bind.empty())) {
+        if (!ParseAccess(allow, bind, job.allowed, job.bind)) {
+            Fail("server_allow or server_bind in coop-options.ini is not an IPv4 address (25.1.2.3; server_allow also "
+                 "a list or a range as 26.0.0.0/8): nothing is hosted", HOS_COOP_PROBLEM_BAD_ACCESS);
+            return 0;
+        }
+        if (job.public_game || job.friends_only) {
+            Fail("server_allow and server_bind cannot limit a public or Steam friends only game: nothing is hosted",
+                 HOS_COOP_PROBLEM_ACCESS_KIND);
+            return 0;
+        }
+        // Relay and Steam guests reach the server as 127.0.0.1, this PC, which is let in for this PC's own games: they
+        // would get past server_allow, so neither is opened. (Stricter than the scripts' server, which lets relay
+        // guests in: server/main.cpp.)
+        job.relay_via.clear();
+        job.relay_key.clear();
+        job.relay_room.clear();
+        job.relay_list.clear();
+        Say("coop: host: coop-options.ini: " + std::string(job.allowed.empty() ? "" : "server_allow (" +
+            std::to_string(job.allowed.size()) + " address range(s) and this PC may join)") +
+            std::string(job.allowed.empty() || !job.bind ? "" : ", ") +
+            std::string(job.bind ? "server_bind (one address)" : "") + ": no relay and no Steam link");
+    }
     if (job.friends_only) {
         if (!hooks_.steam_helper || hooks_.steam_helper().empty()) {
             Fail("Steam friends only needs Steam: turn on Settings > Use Steam (and the Steam link next to the co-op module)",
@@ -477,9 +542,16 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
         config.port_tries = kPortTries;
         config.bind = coop::net::test_bind();         // (none: all addresses; tests: 127.0.0.1)
         config.helper_bind = coop::net::test_bind();
+        if (job.bind) config.bind = job.bind;
+        if (!job.allowed.empty()) {   // (this PC's games are always let in: docs/play-lan.md)
+            config.session.allowed = job.allowed;
+            config.session.allowed.push_back(*coop::server::parse_address_range("127.0.0.1"));
+            if (job.bind) config.session.allowed.push_back({*job.bind, 32});
+        }
         config.session.join_password = job.password;
         config.session.pvp = job.pvp;
         config.session.party_wait = job.party_wait;
+        config.session.enhance = job.enhance;
         config.session.difficulty = HostDifficulty(job.difficulty, job.difficulty_life, job.difficulty_damage,
                                                    job.difficulty_enemies, job.difficulty_no_scale,
                                                    job.difficulty_boss_life, job.difficulty_boss_damage);
@@ -487,6 +559,10 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
         // design-boss-sync-plus-0151 E1 fallback (as coop_server's): the stun hand-over of a steered boss back on.
         if (const char* v = std::getenv("LICHII_COOP_BOSS_STUN_HANDOVER"); v != nullptr && std::strcmp(v, "1") == 0) {
             config.session.boss_steered_stun_stays = false;
+        }
+        // design-sync-all-0152 S5 fallback (as coop_server's): the entry state in a sample of its own again.
+        if (const char* v = std::getenv("LICHII_COOP_ENTRY_STATE"); v != nullptr && std::strcmp(v, "0") == 0) {
+            config.session.entry_state = false;
         }
         config.session.seed_gate = hooks_.seed_gate;
         config.session.same_network_open = job.same_network_open;
@@ -542,6 +618,11 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
         }
         coop::server::HostService host(config);
         std::string why;
+        if (job.bind && config.bind == job.bind && !AddressIsHere(*job.bind)) {
+            Fail("server_bind in coop-options.ini is no address of this PC now (is its VPN on?): nothing is hosted",
+                 HOS_COOP_PROBLEM_BIND_NOT_HERE);
+            return;
+        }
         if (!host.start(why)) {
             Fail(why, host.port_failed() ? HOS_COOP_PROBLEM_PORT_TAKEN : HOS_COOP_PROBLEM_NO_PASSWORD);
             return;
@@ -554,7 +635,9 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
         }
         bool connected = false;
         if (hooks_.connect) {
-            connected = hooks_.connect(Target{"127.0.0.1", port, job.name, job.password, /*own=*/true});
+            // (a server bound to one address does not hear 127.0.0.1; a test host and local co-op bind that)
+            const std::string own = job.bind && config.bind == job.bind ? Dotted(*job.bind) : std::string("127.0.0.1");
+            connected = hooks_.connect(Target{own, port, job.name, job.password, /*own=*/true});
             if (!connected) {
                 std::lock_guard lock(mutex_);
                 status_.problem = HOS_COOP_PROBLEM_CLIENT_FAILED;
@@ -567,7 +650,7 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
         std::unique_ptr<CoopSteamLink::Helper> steam;
         const bool friends_only = job.friends_only && !local_only;   // (a test host stays this PC's)
         std::string stop_why;   // (Steam friends only whose link failed before READY: hosting ends with this)
-        if (!local_only && hooks_.steam_helper) {
+        if (!local_only && job.allowed.empty() && !job.bind && hooks_.steam_helper) {
             if (std::string program = hooks_.steam_helper(); !program.empty()) {
                 steam = std::make_unique<CoopSteamLink::Helper>(std::move(program), hooks_.steam_spawn);
                 std::string why;
@@ -616,7 +699,6 @@ void Menu::RunHost(HostJob job, const std::atomic<bool>& stop) {
                     }
                 }
             }
-            host.set_ngplus(hooks_.ngplus_level ? hooks_.ngplus_level() : 0);   // (Navi) New Game+ (Hooks)
             host.service(kRoundMs);
             // Row 260: what the host holds, every 30 s (the host's game only; a run reads the trend from the log).
             if (const auto now = std::chrono::steady_clock::now();
@@ -776,7 +858,7 @@ int Menu::Join(const HosCoopJoinOptions* o, const std::string& asker) {
         return 1;
     }
     if (invite.error != nat::CodeError::kNotACode) {
-        Fail("invite code not used: " + nat::explain(invite.error), HOS_COOP_PROBLEM_BAD_CODE);
+        Fail("invite code not used: " + nat::explain_invite(invite.error), HOS_COOP_PROBLEM_BAD_CODE);
         return 0;
     }
     // Through a relay (issue 261): "<join code or room>@relay[:port]". The relay lets this PC's address in
@@ -876,8 +958,8 @@ void Menu::RunJoin(JoinJob job, const std::atomic<bool>& stop) {
         nat::JoinHelper helper(config);
         std::string why;
         if (!helper.start(why)) {
-            // Join.bat's helper window may have the port.
-            Fail(why + " (is a Join.bat helper window open? close it)", HOS_COOP_PROBLEM_HELPER_PORT_TAKEN);
+            // Another game's join helper (or an older kit's Join.bat window) may have the port.
+            Fail(why + " (is another co-op window open? close it, then press Join again)", HOS_COOP_PROBLEM_HELPER_PORT_TAKEN);
             return;
         }
         {
@@ -1315,7 +1397,7 @@ int Menu::Answer(const char* code) {
     return 1;
 }
 
-int Menu::SetPassword(const char* password) {
+int Menu::SetPassword(const char* password, std::string* reason) {
     const std::string text = Trim(Text(password));
     std::lock_guard lock(mutex_);
     const char* why = status_.state != HOS_COOP_HOSTING ? "the join password changes only while hosting"
@@ -1324,10 +1406,11 @@ int Menu::SetPassword(const char* password) {
                                                             : coop::server::host_password_problem(text);
     if (why != nullptr) {
         status_.problem = HOS_COOP_PROBLEM_BAD_PASSWORD;
-        CopyText(status_.message, sizeof status_.message,
-                 status_.state != HOS_COOP_HOSTING || text.empty() || text.find(' ') != std::string::npos
-                     ? std::string(why)
-                     : std::string("the join password is ") + why);
+        const std::string says = status_.state != HOS_COOP_HOSTING || text.empty() || text.find(' ') != std::string::npos
+                                     ? std::string(why)
+                                     : std::string("the join password is ") + why;
+        CopyText(status_.message, sizeof status_.message, says);
+        if (reason != nullptr) *reason = says;
         return 0;
     }
     new_password_ = text;
@@ -1425,7 +1508,18 @@ void Menu::StopThread() {
     if (direct_connected_) {
         direct_connected_ = false;
         if (hooks_.disconnect) {
-            hooks_.disconnect();
+            // fix-menu-step-stall-0152: a plain address' session has no thread of its own, and its goodbye joins the
+            // network's thread: on one here, as the others' ends (it ran on the game's thread, under the menu's lock).
+            // The next start waits for it (Launch, Reap). (what it throws stays here, as in the others' runs: out of a
+            // thread it would end the game)
+            retired_ = std::thread([this, old = std::move(retired_)]() mutable {
+                if (old.joinable()) old.join();
+                try {
+                    hooks_.disconnect();
+                } catch (const std::exception& e) {
+                    if (hooks_.warn) hooks_.warn(std::string("coop: join: the goodbye stopped: ") + e.what());
+                }
+            });
         }
     }
     std::lock_guard lock(mutex_);

@@ -88,6 +88,11 @@ inline std::vector<Message> object_messages() {
   all.push_back(HandoverState{0, kPlacedId, 9, full_object_state()});
   all.push_back(ObjectSpawn{0, kMadeId, "NormalArrow", object_spawn::projectile, full_object_state()});
   all.push_back(ObjectSample{1, kPlacedId, 65535, full_object_state()});
+  {
+    PoseBone whole{0, 0x40, 0x20080200u, {{8192, -8192, 1}}, {{8192, 8192, 8192}}};
+    PoseBone lean{236, 0, 0u, {}, {}};
+    all.push_back(ObjectPose{1, kPlacedId, 65535, {123456789012ull, 7}, 0x1234u << 9 | 237u, 237, {whole, lean}});
+  }
   ObjectSample minimal;
   minimal.id = kMadeId;
   minimal.state.time = {1, 2};
@@ -116,6 +121,11 @@ inline std::vector<Message> object_messages() {
   all.push_back(FlagDigestAsk{0, 0, {5}});
   all.push_back(FlagLoad{0x9e3779b9u, 0xfffffffeu});
   all.push_back(FlagLoad{});
+  all.push_back(FlagDelta{2, 0x0123456789abcdefull, 7, 3, FlagEntry{0x11223344u, 5, FlagKind::count_delta, 1}});
+  all.push_back(FlagDelta{0, 1, 0xffffffffu, 0, FlagEntry{8, 0, FlagKind::count_delta, 0xffffffffu}});
+  all.push_back(FlagDelta{3, 9, 2, 1, FlagEntry{8, 0, FlagKind::count_back, 1}});
+  all.push_back(FlagDeltaAck{16, 0x0123456789abcdefull, 7, FlagEntry{0x11223344u, 5, FlagKind::int32, 4}});
+  all.push_back(FlagDeltaAck{1, 1, 1, FlagEntry{8, 0, FlagKind::count_delta, 0}});
   all.push_back(VoiceFrame{2, 65535, 0, {0xf8, 0xff, 0xfe}});
   all.push_back(VoiceFrame{0, 7, voice::end, {}});
   all.push_back(LinkSound{2, "Pl_Voice_Attack_00"});
@@ -126,9 +136,12 @@ inline std::vector<Message> object_messages() {
   all.push_back(LinkEffect{2, 0, "RotationCut_ChargeFull"});
   all.push_back(LinkEffect{3, 0, "Blur_Default", 1});  // a held piece's key: slot 0's sword
   all.push_back(LinkEffect{0, kLinkEffectEnd, "DinFire"});
+  all.push_back(RogueWave{2, kWaveFrost, 7, {1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, -6.0f}, 255});
+  all.push_back(RogueWave{0, 200, 0, {}, {}, 0});  // (an element of a later build)
   all.push_back(Emote{2, 5});
   all.push_back(Emote{0, 1});
   all.push_back(PlayerName{2, "Zelda"});
+  all.push_back(ReportOffer{2, {0x5f, 0x0c, 0x2a, 0x7b, 0xe1, 0x9d, 0x4c, 0x3f, 0x8a, 0x61, 0xd2, 0xe4, 0xb7, 0x09, 0x3c, 0x15}});
   all.push_back(PlayerLook{0, {}});
   all.push_back(PlayerLook{3, {{0, 0xC83020}, {4, 0x2050FF}, {63, 0}}});
   all.push_back(DropSpawn{0, kMadeId, "Graveyard", "Obj_Rupee_Green", {1.0f, 2.0f, 3.0f}, 123456789, drop_spawn::owned});
@@ -142,11 +155,19 @@ inline std::vector<Message> object_messages() {
   all.push_back(PvpMode{2, false});
   all.push_back(PartyWaitMode{0, true});
   all.push_back(PartyWaitMode{1, false});
+  all.push_back(EnhanceMode{0, true});
+  all.push_back(EnhanceMode{1, false});
+  all.push_back(EnhanceFight{EnhanceKind::boss_room, 7, EnhanceState::start, true, 3});
+  all.push_back(EnhanceFight{EnhanceKind::enemy, 0x1234567890abcdefull, EnhanceState::over, false, 0});
+  all.push_back(BossRing{3, BossRingWhat::touched, BossRingKind::ice, 123456, 9, {1.0f, 2.0f, 3.0f}});
   all.push_back(Difficulty{});
   all.push_back(Difficulty{3, false, DifficultyPreset::custom, {500, 25, 300}});
   all.push_back(Difficulty{1, true, DifficultyPreset::custom, {150, 125, 200}, {175, 150, 125, 200, 75}});
   all.push_back(BossDifficulty{});
   all.push_back(BossDifficulty{16, 1600, 400});
+  all.push_back(SceneEnemies{});
+  all.push_back(SceneEnemies{"HyruleField", 0});
+  all.push_back(SceneEnemies{"HyruleField", 300});
   all.push_back(PvpHit{0, 2, static_cast<std::uint8_t>(DamageCause::sword), 4, {1.0f, 2.0f, 3.0f}, {0.5f, 2.0f, 3.5f}});
   all.push_back(PvpHit{3, 1, 200, kMaxPvpLife, {0.0f, 0.0f, 0.0f}, {-1.0f, -2.0f, -3.0f}});
   all.push_back(PvpHurt{0, 1, 4, 8, 0});
@@ -184,6 +205,7 @@ inline std::vector<Message> every_message() {
   all.push_back(PickupShare{0, 1, 0, 8, kMaxPickupShareAmount});
   all.push_back(StoryEnd{1, 0x12345678u, story_end::skipped});
   all.push_back(StoryEnd{0, 7, 0});
+  all.push_back(StoryRuns{1, "ForestTemple", "Dm_ForestTemple_0015", {0.0f, 100.0f, -3.5f}, story_runs::running});
   all.push_back(BossScene{2, "InsideTheDekuTree", 0, BossSceneKind::intro_start, {6.7f, 47.0f, 67.6f}});
   all.push_back(BossScene{0, "InsideGanonCastle", 9, BossSceneKind::outro_end, {}});
   all.push_back(BossHeart{0, 3, false, 16});
@@ -237,11 +259,20 @@ inline std::vector<Message> every_message() {
     all.push_back(FormMoves{2, 1, 0, {}});
     all.push_back(KillCredit{0, 2, "Enemy_Stalchild"});
     all.push_back(KillCredit{3, 1, "Enemy_Moblin"});
+    all.push_back(KillOwed{0, 2, 0x1122334455667788u, 1, false, "Enemy_MiddleBoss_BigOcta"});
+    all.push_back(KillOwed{2, 1, 0x1122334455667788u, 1, true, "Enemy_MiddleBoss_BigOcta"});
     all.push_back(GrabState{0, 2, 5, 1, kGrabOn});
     all.push_back(GrabState{3, 1, 9, 4, static_cast<std::uint8_t>(static_cast<std::uint8_t>(GrabEnd::holder_gone) << 1)});
     all.push_back(SidePick{kHvSideOther});
     all.push_back(SideSet{3, 1});
     all.push_back(HvScore{{{1, 2, 0}, {3, 0, 4}}});
+    all.push_back(MaliceState{2, 250, 0, PossessReason::none});
+    all.push_back(MaliceState{3, 40, 7, PossessReason::no_malice});
+    all.push_back(RaiseAsk{0, 255, "Enemy_Moblin", {1.0f, 2.0f, 3.0f}});
+    all.push_back(SaveOffer{0, 1, 0x0123456789abcdefull, 7200, 170'000, 0xDEADBEEFu, 0x1234u, true});
+    all.push_back(SaveOffer{3, 9, 1, 0, 1, 0, 0, false, true});
+    all.push_back(SaveOfferAnswer{2, 1, SaveAnswer::take});
+    all.push_back(SaveOfferAnswer{4, 9, SaveAnswer::keep});
     all.push_back(HvReady{3, 0});
     all.push_back(HvReady{0, 3});
     all.push_back(HvPreflight{0x05, {{1, 0}, {2, 0x11}}});

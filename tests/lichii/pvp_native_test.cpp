@@ -251,7 +251,11 @@ TEST_CASE("pvp native: review-b213-1: the 242 hand-over is per item kind and per
     SUBCASE("the victim knows a shot's kind from the attacker's OBJECT_SPAWN") {
         MadePaths paths;
         const proto::ObjectId nut{proto::ObjectKind::made, 2, 7};
-        paths.Spawn(nut, Vec3{0, 1, 0}, 1'000'000, c(proto::DamageCause::nut));
+        proto::ObjectSpawn spawn;
+        spawn.id = nut;
+        spawn.actor = "Item_DekuNut";
+        spawn.state.position = Vec3{0, 1, 0};
+        paths.See(spawn, 1'000'000);
         CHECK(paths.Cause(nut, 2, 1'500'000) == c(proto::DamageCause::nut));
         CHECK_FALSE(paths.Cause(nut, 3, 1'500'000));
         CHECK_FALSE(paths.Cause(nut, 2, 1'000'001 + MadePaths::kKeepUs));
@@ -1121,55 +1125,72 @@ TEST_CASE("pvp native gap 4: a copy's sword may hit our Link only while every ga
     CHECK(kPartsControllerSet == 0x3b8);
 }
 
-TEST_CASE("pvp native gap 4: whose hit on our Link: a body or its sword exactly, else the nearest body's place") {
+TEST_CASE("pvp native gap 4: whose hit on our Link: only a body or sword the game names as the attacker") {
     std::vector<NativeBody> bodies;
-    bodies.push_back(NativeBody{1, 0x1000, 0x1100, Vec3{5, 0, 0}});
-    bodies.push_back(NativeBody{1, 0x1200, 0, Vec3{50, 0, 0}});  // P1's parked twin, no sword in hand
-    bodies.push_back(NativeBody{3, 0x3000, 0x3100, Vec3{0, 0, 0}});
-    const Vec3 far{100, 0, 0};
-    auto m = NativeHitFrom(bodies, 0x1100, far);  // P1's sword
-    CHECK(m.number == 1);
-    CHECK(m.exact);
-    m = NativeHitFrom(bodies, 0x3000, far);  // P3's body
-    CHECK(m.number == 3);
-    CHECK(m.exact);
-    m = NativeHitFrom(bodies, 0xdead, Vec3{5.5f, 0, 0});  // a sensor word: the place, P1 at 0.5 m
-    CHECK(m.number == 1);
-    CHECK_FALSE(m.exact);
-    m = NativeHitFrom(bodies, 0, Vec3{0.2f, 0, 0.1f});  // nearer P3
-    CHECK(m.number == 3);
-    CHECK(NativeHitFrom(bodies, 0xdead, Vec3{2.5f, 0, 0}).number == 0);  // nobody within 1 m: an enemy's
-    const float nan = std::numeric_limits<float>::quiet_NaN();
-    CHECK(NativeHitFrom(bodies, 0xdead, Vec3{nan, 0, 0}).number == 0);
-    CHECK(NativeHitFrom({}, 0x1100, Vec3{5, 0, 0}).number == 0);
-    // A body without a sword (0) never matches an attacker word of 0.
-    std::vector<NativeBody> bare{NativeBody{2, 0x2000, 0, Vec3{nan, nan, nan}}};
-    CHECK(NativeHitFrom(bare, 0, far).number == 0);
+    bodies.push_back(NativeBody{1, 0x1000, 0x1100});
+    bodies.push_back(NativeBody{1, 0x1200, 0});  // P1's parked twin, no sword in hand
+    bodies.push_back(NativeBody{3, 0x3000, 0x3100});
+    CHECK(NativeHitFrom(bodies, 0x1100) == 1);  // P1's sword
+    CHECK(NativeHitFrom(bodies, 0x1200) == 1);  // its twin's body
+    CHECK(NativeHitFrom(bodies, 0x3000) == 3);  // P3's body
+    CHECK(NativeHitFrom(bodies, 0x3100) == 3);
+    CHECK(NativeHitFrom(bodies, 0xdead) == 0);  // an enemy, a boss, a bomb, a shot: nobody's, wherever it stands
+    CHECK(NativeHitFrom({}, 0x1100) == 0);
+    // No attacker named (the emptied record after a hit): nobody's, also beside a body with no sword (0).
+    CHECK(NativeHitFrom(bodies, 0) == 0);
+}
+
+TEST_CASE("pvp native fix-larva-hit-as-pvp-0152: an enemy's hit beside a copy is never that player's") {
+    // rc4 4313f3027, both players fighting Gohma, PvP on: larva 0x1050e23ad0 bit our Link (2 quarters) within 1 m of
+    // P2's copy, then the emptied record (no attacker, sum 0) came in the next step. Both were P2's by place.
+    const std::uint64_t larva = 0x1050e23ad0;
+    const std::vector<NativeBody> bodies{NativeBody{2, 0x1050d00000, 0x1050da6458}, NativeBody{3, 0x1051000000, 0}};
+    NativeLedger ledger;
+    for (const std::uint32_t open : {0u, 1u << 2, (1u << 2) | (1u << 3), ~0u}) {
+        for (const std::int32_t owed : {0, 8}) {  // a strike of P2 just taken: the larva's hit does not carry it
+            for (const std::uint64_t attacker : {larva, std::uint64_t{0}}) {
+                for (const std::int32_t sum : {0, 2, 80}) {
+                    const std::uint8_t number = NativeHitFrom(bodies, attacker);
+                    const auto c = NativeStep(number, sum, open, owed);
+                    CHECK(number == 0);
+                    CHECK(c.take == sum);  // the enemy's damage stays, also while P2's gate is closed
+                    CHECK_FALSE(c.credit);
+                    CHECK_FALSE(c.refused);
+                    CHECK_FALSE(c.carried);
+                    if (c.credit) ledger.Note(number, c.take, 1000);
+                }
+            }
+        }
+    }
+    CHECK_FALSE(ledger.Settle(2, 1500).has_value());  // no credit waits to swallow P2's next real strike
+    // P2's own sword is still P2's.
+    CHECK(NativeStep(NativeHitFrom(bodies, 0x1050da6458), 2, 1u << 2).credit);
 }
 
 TEST_CASE("pvp native gap 4: the Life step credits an open gate, refuses a closed one's sword, leaves the rest") {
     const std::uint32_t open1 = 1u << 1;
-    auto c = NativeStep(NativeMatch{1, true}, 12, open1, 0);
+    auto c = NativeStep(1, 12, open1);
     CHECK(c.take == 12);
     CHECK(c.credit);
     CHECK_FALSE(c.refused);
-    c = NativeStep(NativeMatch{1, false}, 12, open1, 0);  // by place, gate open: credited
-    CHECK(c.take == 12);
-    CHECK(c.credit);
-    c = NativeStep(NativeMatch{3, true}, 12, open1, 0);  // P3's own sword while its gate is closed: refused
+    c = NativeStep(3, 12, open1);  // P3's own sword while its gate is closed: refused
     CHECK(c.take == 0);
     CHECK(c.refused);
     CHECK_FALSE(c.credit);
-    c = NativeStep(NativeMatch{3, false}, 12, open1, 0);  // an enemy's hit beside P3's copy: untouched, no credit
+    c = NativeStep(0, 12, ~0u);  // nobody's
     CHECK(c.take == 12);
     CHECK_FALSE(c.credit);
     CHECK_FALSE(c.refused);
-    c = NativeStep(NativeMatch{}, 12, ~0u, 0);  // nobody's
-    CHECK(c.take == 12);
-    CHECK_FALSE(c.credit);
-    c = NativeStep(NativeMatch{1, true}, 0, open1, 0);  // a guarded touch: credit 0 (settles the strike as guarded)
+    c = NativeStep(1, 0, open1);  // a guarded touch: credit 0 (settles the strike as guarded)
     CHECK(c.take == 0);
     CHECK(c.credit);
+    // A heal or raise in the same step (a negative sum, HealInStep's) is never touched, gate open or closed.
+    for (const std::uint32_t open : {0u, open1}) {
+        c = NativeStep(1, -8, open);
+        CHECK(c.take == -8);
+        CHECK_FALSE(c.credit);
+        CHECK_FALSE(c.refused);
+    }
 }
 
 TEST_CASE("pvp native gap 4: the ledger settles oldest first, expires after 2 s, and remembers a paid strike 1 s") {
@@ -1330,42 +1351,17 @@ TEST_CASE("pvp native gap 4: each copy sword's layer is asked once per change, a
 
 TEST_CASE("pvp native gap 4 (review-b213-1 #2): a strike first, then the same swing's touch before layer 7 lands") {
     // The usual order: P1's strike arrives, path B takes it, P1's gate closes (Paid). Our ask for 7 is made but not
-    // landed, so P1's sword still touches our Link; the record's attacker word is a hit-sensor object (row 230), so
-    // only the place matches. Old: untouched, the game took it a second time. Now: refused while P1 is hot.
-    const std::uint32_t closed = 0;
-    const NativeMatch by_place{1, false};
-    BladeGate gate;
-    std::vector<Blade> live{Blade{1, 0xa, 0xa8, kLayerEnemyAttack}};
-    gate.Called(live[0], 1000);                // P1's sword on 8
-    CHECK(gate.Hot(live, 1500) == (1u << 1));  // still on 8: hot
-    live[0].layer = kLayerPlayerAttack;        // the gate closed (Paid)
-    gate.Called(live[0], 2000);                // our ask for 7 returned
-    CHECK(gate.Hot(live, 2000 + kLayerLandMs - 1) == (1u << 1));  // not landed yet
-    auto c = NativeStep(by_place, 12, closed, gate.Hot(live, 2010));
-    CHECK(c.take == 0);
-    CHECK(c.refused);
-    CHECK(gate.Hot(live, 2000 + kLayerLandMs) == 0);  // landed: P1's sword cannot touch us any more
-    // ... and from then on a place match beside P1's copy is an enemy's hit: untouched.
-    c = NativeStep(by_place, 12, closed, gate.Hot(live, 2000 + kLayerLandMs));
+    // landed, so P1's sword still touches our Link: refused by the sword or body the game names, not taken twice.
+    const std::vector<NativeBody> bodies{NativeBody{1, 0x1000, 0x1100}};
+    for (const std::uint64_t attacker : {0x1000ull, 0x1100ull}) {
+        const auto c = NativeStep(NativeHitFrom(bodies, attacker), 12, 0);
+        CHECK(c.take == 0);
+        CHECK(c.refused);
+    }
+    // An enemy's hit in that same moment is the game's own: taken.
+    const auto c = NativeStep(NativeHitFrom(bodies, 0xdead), 12, 0);
     CHECK(c.take == 12);
     CHECK_FALSE(c.refused);
-    // A sword never asked has the game's own 7: not hot. Another player's hot bit does not refuse P1.
-    std::vector<Blade> fresh{Blade{3, 0xc, 0xc8, kLayerEnemyAttack}};
-    CHECK(gate.Hot(fresh, 5000) == 0);
-    c = NativeStep(by_place, 12, closed, 1u << 3);
-    CHECK(c.take == 12);
-    // A heal or raise in the same step (a negative sum, HealInStep's) is never touched, even by a closed hot sword.
-    c = NativeStep(by_place, -8, closed, 1u << 1);
-    CHECK(c.take == -8);
-    CHECK_FALSE(c.refused);
-    CHECK_FALSE(c.credit);
-    c = NativeStep(NativeMatch{1, true}, -8, 1u << 1, 0);
-    CHECK(c.take == -8);
-    CHECK_FALSE(c.credit);
-    // The open gate still credits (hot or not).
-    c = NativeStep(by_place, 12, 1u << 1, 1u << 1);
-    CHECK(c.credit);
-    CHECK(c.take == 12);
 }
 
 TEST_CASE("pvp native gap 4 (review-b213-1 #1): a sword credit settles only a sword strike") {
@@ -2041,16 +2037,13 @@ TEST_CASE("pvp native: our arrow and seed hit naming our Link goes as a shot, a 
     }
     // A slash, a finisher and a spin are no shot.
     for (const std::uint32_t word : {0x03010102u, 0x03010302u, 0x03020302u}) CHECK_FALSE(ri::ShotCauseOfWord(word));
-    // Left a sword strike: no shot of ours known, one that is not ours, a 0 count (a shot's 0 would take nothing).
+    // Left a sword strike: no shot of ours known, one that is not ours.
     CopyHit none = hit_of(0x03010106, 2);
     CHECK_FALSE(NameOurShot(none, std::nullopt, 2));
     CHECK(StrikeSource(none.from, 1) == proto::PvpSource::sword);
     CopyHit foreign = hit_of(0x03010106, 2);
     foreign.from.made = theirs;
     CHECK(StrikeSource(foreign.from, 1) == proto::PvpSource::sword);
-    CopyHit zero = hit_of(0x03010106, 0);
-    CHECK_FALSE(NameOurShot(zero, ours, 2));
-    CHECK(StrikeSource(zero.from, 1) == proto::PvpSource::sword);
     // Never over the nut's or the hook's stun, nor a hit that is not our Link's.
     CopyHit stun = hit_of(0x03000001, 1);
     stun.from.stun = true;
@@ -2064,6 +2057,65 @@ TEST_CASE("pvp native: our arrow and seed hit naming our Link goes as a shot, a 
     REQUIRE(NameOurShot(arrow, ours, 2));
     CHECK_FALSE(once.Again(arrow));
     CHECK(once.Again(hit_of(0x03010106, 0)));
+}
+
+// Issue 566 (a two-game run of 12-27): three ice arrows on a Villain's Moblin form. Each record said arrow (its strength
+// word 03010006), our game counted 0, and each went as a sword strike: a quarter heart and no ice.
+TEST_CASE("pvp native: a shot our game counted 0 for still goes as that shot, with its own item's amount") {
+    namespace ri = CoopRogueItems;
+    using C = proto::DamageCause;
+    const proto::ObjectId ours{proto::ObjectKind::made, 1, 60};
+    const auto hit_of = [](std::uint32_t word, std::uint32_t attack) {
+        CopyHit h;
+        h.victim = 2;
+        h.from.our_link = true;
+        h.kind = StrikeKind(proto::PvpKind{0, 0, 0x0a, 0, 0x200}, word);
+        h.amount = 0;
+        h.attack = attack;
+        return h;
+    };
+    const Tables t = FirstTables();
+    Scene sc;
+    SeqGate seq;
+    Mercy mercy;
+    PathBInput in;
+    in.weapon = kWeaponKokiri;
+    std::uint32_t n = 0;
+    for (const C cause : {C::arrow, C::fire_arrow, C::ice_arrow, C::light_arrow, C::seed, C::boomerang}) {
+        CAPTURE(static_cast<int>(cause));
+        if (cause != C::seed && cause != C::boomerang) CHECK(ri::ShotCauseOfWord(0x03010006) == std::uint8_t{2});
+        SwingOnce once;
+        CopyHit hit = hit_of(0x03010006, 0x3cc);
+        REQUIRE(NameOurShot(hit, ours, static_cast<std::uint8_t>(cause)));
+        auto s = MakeStrike(hit, 1, ++n, kSeen, Vec3{0, 0, 0});
+        REQUIRE(s);
+        CHECK(s->source == proto::PvpSource::shot);
+        CHECK(s->object == ours);
+        CHECK(s->amount == CoopPvp::AmountOf(cause));
+        CHECK(KeyOfStrike(s->source, hit.cause) != LegacyKey::melee);
+        CHECK((StrikeCondition(s->source, hit.cause) == BadCondition::frozen) == (cause == C::ice_arrow));
+        // The victim takes that amount, no stun and no sword's count.
+        auto judged = Strike(n);
+        judged.source = s->source;
+        judged.object = s->object;
+        judged.kind = s->kind;
+        judged.amount = s->amount;
+        const auto d = DecidePathB(judged, true, sc.view, in, t, seq, mercy, kNow);
+        REQUIRE(d);
+        CHECK_FALSE(d->stun);
+        CHECK(d->take == std::min(CoopPvp::AmountOf(cause), *sc.view.local.life));
+        // One strike a shot: the same shot touching again is not a second one, the next shot is.
+        CHECK_FALSE(once.Again(hit));
+        CopyHit again = hit_of(0x03010006, 0x3cc);
+        REQUIRE(NameOurShot(again, ours, static_cast<std::uint8_t>(cause)));
+        CHECK(once.Again(again));
+        CHECK_FALSE(once.Again(hit_of(0x03010006, 0x3d0)));
+    }
+    // What takes no life of its own (a nut) is not named by a 0 count: its flash has its own rule.
+    CopyHit nut = hit_of(0x03000001, 0x3d4);
+    CHECK_FALSE(NameOurShot(nut, ours, static_cast<std::uint8_t>(C::nut)));
+    // A sword's 0 stays a sword strike.
+    CHECK_FALSE(ri::ShotCauseOfWord(0x03010002));
 }
 
 TEST_CASE("pvp native: an arrow taken as a shot: the same life, the shield by its element, never a sword's credit") {
@@ -2472,43 +2524,31 @@ TEST_CASE("pvp native: p2b: fire on a raised Deku Shield lands as guard_broken, 
 }
 
 TEST_CASE("pvp native fix-pvp-gate-closed-hits-0142: a closed gate's hit carries the strike path B still owes") {
-    const NativeMatch by_place{1, false};
-    const NativeMatch exact{1, true};
     const std::uint32_t closed = 0;
-    const std::uint32_t hot1 = 1u << 1;
-    // Hot and owed: the game's own hit deals the strike's amount (not its own sum), once, with its reaction.
-    auto c = NativeStep(by_place, 12, closed, hot1, 8);
+    // Owed: the game's own hit deals the strike's amount (not its own sum), once, with its reaction.
+    auto c = NativeStep(1, 12, closed, 8);
     CHECK(c.carried);
     CHECK(c.take == 8);
     CHECK_FALSE(c.refused);
     CHECK_FALSE(c.credit);
-    // Exact (the copy's sword or body) while closed: the same.
-    c = NativeStep(exact, 12, closed, 0, 8);
-    CHECK(c.carried);
-    CHECK(c.take == 8);
     // Nothing owed: refused as before.
-    c = NativeStep(by_place, 12, closed, hot1, 0);
+    c = NativeStep(1, 12, closed, 0);
     CHECK(c.refused);
     CHECK_FALSE(c.carried);
     CHECK(c.take == 0);
     // Owed, but the game counted 0 (our guard): refused, nothing carried.
-    c = NativeStep(exact, 0, closed, hot1, 8);
+    c = NativeStep(1, 0, closed, 8);
     CHECK(c.refused);
     CHECK_FALSE(c.carried);
-    // Not hot, a place match: an enemy's hit beside the copy, untouched even while owed.
-    c = NativeStep(by_place, 12, closed, 0, 8);
-    CHECK(c.take == 12);
-    CHECK_FALSE(c.carried);
-    CHECK_FALSE(c.refused);
     // Open gate: credited as before; a heal is never touched.
-    c = NativeStep(by_place, 12, hot1, hot1, 8);
+    c = NativeStep(1, 12, 1u << 1, 8);
     CHECK(c.credit);
     CHECK(c.take == 12);
     CHECK_FALSE(c.carried);
-    c = NativeStep(exact, -8, closed, hot1, 8);
+    c = NativeStep(1, -8, closed, 8);
     CHECK(c.take == -8);
     CHECK_FALSE(c.carried);
-    // Another player's owed take is not this one's: the caller peeks P(m.number)'s only (OwedTakes below).
+    // Another player's owed take is not this one's: the caller peeks that player's only (OwedTakes below).
 }
 
 TEST_CASE("pvp native fix-pvp-gate-closed-hits-0142: an owed take is carried once and gone after kNetPaidUs") {
@@ -2542,15 +2582,15 @@ TEST_CASE("pvp native fix-pvp-gate-closed-hits-0142: an owed take is carried onc
     owed.Owe(0, 4, 5, 3000);
     owed.Owe(proto::kMaxPlayers + 1, 4, 5, 3000);
     CHECK_FALSE(owed.Peek(0, 3000).has_value());
-    // The flow: a strike paid at 1 s, its swing's touch 100 ms later while P1 is hot carries it, a second touch is
+    // The flow: a strike paid at 1 s, its swing's touch 100 ms later while its gate is closed carries it, a second touch is
     // refused.
     owed.Owe(1, 8, 7, 1'000'000);
     const auto first = owed.Peek(1, 1'100'000);
-    auto c = NativeStep(NativeMatch{1, false}, 12, 0, 1u << 1, first ? first->amount : 0);
+    auto c = NativeStep(1, 12, 0, first ? first->amount : 0);
     CHECK(c.carried);
     if (c.carried) owed.Take(1, 1'100'000);
     const auto second = owed.Peek(1, 1'150'000);
-    c = NativeStep(NativeMatch{1, false}, 12, 0, 1u << 1, second ? second->amount : 0);
+    c = NativeStep(1, 12, 0, second ? second->amount : 0);
     CHECK(c.refused);
     CHECK(c.take == 0);
 }
@@ -2676,4 +2716,75 @@ TEST_CASE("pvp native fix-pvp-copy-drop-line-0144: a dropped copy hit is counted
     CHECK_FALSE(note.Due(6'500));
     CHECK(note.Due(60'000));
     CHECK(note.Dropped() == 6);
+}
+
+// Issue 566: the ice arrow reached the victim as a plain one, because the arrow's type was dropped on the way to the cause.
+// From the messages the shooter's game sends (the arrow's type in them) to the condition the freeze asks for.
+TEST_CASE("pvp native: an arrow's own type, as its shooter sent it, gives the strike's cause and condition") {
+    using C = proto::DamageCause;
+    using S = proto::PvpSource;
+    const auto c = [](C cause) { return std::optional<std::uint8_t>(static_cast<std::uint8_t>(cause)); };
+    const proto::ObjectId id{proto::ObjectKind::made, 1, 12};
+    constexpr std::uint64_t t0 = 50'000'000;
+    const auto spawn_of = [&](std::optional<std::uint8_t> type) {
+        proto::ObjectSpawn m;
+        m.id = id;
+        m.actor = "NormalArrow";
+        m.state.time = {9'000'000, 0};
+        m.state.position = Vec3{10, 1, 0};
+        m.state.arrow_type = type;
+        return m;
+    };
+    const auto sample_of = [&](std::uint8_t type, std::uint64_t sent_us) {
+        proto::ObjectSample m;
+        m.id = id;
+        m.state.time = {sent_us, 1};
+        m.state.position = Vec3{9, 1, 0};
+        m.state.arrow_type = type;
+        return m;
+    };
+    struct Row {
+        std::uint8_t type;
+        C cause;
+        std::optional<BadCondition> condition;
+    };
+    for (const Row& row : {Row{0, C::arrow, std::nullopt}, Row{1, C::fire_arrow, BadCondition::burning},
+                           Row{2, C::ice_arrow, BadCondition::frozen}, Row{6, C::light_arrow, std::nullopt},
+                           Row{11, C::arrow, std::nullopt}}) {
+        CAPTURE(int(row.type));
+        MadePaths paths;
+        paths.See(spawn_of(row.type), t0);
+        const auto cause = paths.Cause(id, 1, t0 + 100'000);
+        CHECK(cause == c(row.cause));
+        CHECK(StrikeCondition(S::shot, cause) == row.condition);
+        CHECK(KeyOfStrike(S::shot, cause) == LegacyKey::arrow);
+        CHECK(paths.ArrowType(id, 1, t0 + 100'000) == std::optional<std::uint8_t>(row.type));
+        CHECK_FALSE(paths.Cause(id, 3, t0 + 100'000));  // another player's word names nothing of P1's
+    }
+    MadePaths paths;
+    paths.See(spawn_of(std::nullopt), t0);
+    CHECK(paths.Cause(id, 1, t0) == c(C::arrow));  // no type yet
+    paths.See(sample_of(2, 9'100'000), t0 + 100'000);  // ice picked with the arrow nocked, or read a walk later
+    CHECK(StrikeCondition(S::shot, paths.Cause(id, 1, t0 + 100'000)) == BadCondition::frozen);
+    paths.See(sample_of(0, 9'050'000), t0 + 120'000);  // sent before it, here after it: not its newest word
+    CHECK(paths.Cause(id, 1, t0 + 120'000) == c(C::ice_arrow));
+    paths.Remove(id, Vec3{8, 1, 0}, t0 + 150'000);  // the strike can come after the arrow's end
+    CHECK(paths.Cause(id, 1, t0 + 200'000) == c(C::ice_arrow));
+    MadePaths early;  // a sample that outran the spawn holds the newer type
+    early.See(sample_of(2, 9'100'000), t0);
+    early.See(spawn_of(std::uint8_t{0}), t0 + 10'000);
+    CHECK(early.Cause(id, 1, t0 + 20'000) == c(C::ice_arrow));
+}
+
+TEST_CASE("pvp native: a late object sample (order-free) does not set the shot's path back") {
+    MadePaths paths;
+    const proto::ObjectId arrow{proto::ObjectKind::made, 1, 11};
+    constexpr std::uint64_t t0 = 50'000'000;
+    paths.Spawn(arrow, Vec3{10, 1, 0}, t0);
+    paths.Sample(arrow, Vec3{7, 1, 0}, Vec3{-30, 0, 0}, t0 + 100'000, 9'100'000);
+    // Sent 50 ms before the one above, here after it (design-sync-smoothness-0152 P2): not its newest place.
+    paths.Sample(arrow, Vec3{9, 1, 0}, Vec3{-30, 0, 0}, t0 + 120'000, 9'050'000);
+    const auto gap = paths.Gap(arrow, 1, Vec3{5.5f, 1, 0}, t0 + 150'000);  // carried on from (7, 1, 0)
+    REQUIRE(gap);
+    CHECK(*gap < 0.3f);
 }

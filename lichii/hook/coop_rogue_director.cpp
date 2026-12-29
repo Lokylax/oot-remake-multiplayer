@@ -344,7 +344,7 @@ std::optional<Kill> Director::KillOf(const Entry& e) {
     if (row == nullptr) {
         return std::nullopt;
     }
-    Kill k{e.kind, e.elite, e.wave, CoopRogueWaves::XpOf(*row, e.elite)};
+    Kill k{e.kind, e.elite, e.wave, CoopRogueWaves::XpOf(*row, e.elite, e.wave)};
     if (const CoopRogueWaves::BossRow* boss = CoopRogueWaves::IsBossIndex(e.kind) ? CoopRogueWaves::BossAt(e.kind)
                                                                                     : nullptr;
         boss != nullptr && boss->pair && ++pair_downs_[{e.wave, e.kind}] < 2) {
@@ -437,9 +437,13 @@ void Director::End() {
 }
 
 std::optional<BarrenWave> Director::Barren(std::uint64_t now_ms, const WaveFacts& facts) {
+    if (facts.held) {
+        barren_from_ms_ = now_ms;
+        return std::nullopt;
+    }
     const auto wave = waves_.find(wave_);
     if (!running_ || wave_ == 0 || barren_said_ == wave_ || wave_binds_ != 0 || wave == waves_.end() ||
-        wave->second.planned == 0 || wave->second.made != 0 || now_ms < wave_ms_ + kBarrenMs) {
+        wave->second.planned == 0 || wave->second.made != 0 || now_ms < std::max(wave_ms_, barren_from_ms_) + kBarrenMs) {
         return std::nullopt;
     }
     barren_said_ = wave_;
@@ -455,6 +459,9 @@ std::optional<BarrenWave> Director::Barren(std::uint64_t now_ms, const WaveFacts
         why = "no spot (" + std::to_string(facts.candidates) + " candidates, our Link at " + at +
               (facts.refusals.empty() ? std::string() : "; " + facts.refusals) + ")";
         out.notice = "No room for enemies here: move around.";
+    } else if (facts.counts.slots_full) {
+        why = "no free slot (the other games' enemies hold them all)";
+        out.notice.clear();
     } else if (!queue_.empty() && !MayMake(facts.counts, facts.caps)) {
         const auto of = [](std::size_t n, std::size_t most) { return std::to_string(n) + "/" + std::to_string(most); };
         why = "cap awake " + of(facts.counts.awake, facts.caps.awake) + " own " + of(facts.counts.own, facts.caps.own) +

@@ -4,6 +4,7 @@
 #include "coop_boss_shooter.h"
 
 #include <algorithm>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 
@@ -43,6 +44,9 @@ std::vector<Shot> OpenPrepares(const std::vector<Shot>& recent) {
     std::vector<Shot> open;
     for (std::size_t i = WholeFrom(recent); i < recent.size(); ++i) {
         const Shot& s = recent[i];
+        if (s.kind == Kind::reflect) {
+            continue;  // design-boss-rally-0151 P-A: the ball is sent back, still in flight: its record stays open
+        }
         // A prepare's record is its answer (index); a shoot's or sleep's is what was asked (< 0: the first of the key).
         const std::int32_t record = s.kind == Kind::prepare ? s.index : s.asked;
         auto same = open.end();
@@ -124,6 +128,23 @@ bool PatchPrepare(std::vector<std::uint8_t>& block, const Shot& shot) {
     std::memcpy(block.data() + addr::kPrepareIndex, &shot.asked, 4);
     std::memcpy(block.data() + addr::kPrepareTail, shot.tail.data(), kPrepareTailSize);
     return true;
+}
+
+bool PlaceUnset(const Shot& shot) {
+    std::array<float, 3> place{};
+    std::memcpy(place.data(), shot.tail.data(), sizeof place);
+    return shot.kind == Kind::prepare && place[0] == 0.0f && place[1] == 0.0f && place[2] == 0.0f;
+}
+
+void SetPlace(Shot& shot, const std::array<float, 3>& place) {
+    std::memcpy(shot.tail.data(), place.data(), sizeof place);
+    // Its 3x3 (after the place) left all 0 with it: the plain one, so the bullet is not made flat.
+    std::array<float, 9> turn{};
+    std::memcpy(turn.data(), shot.tail.data() + sizeof place, sizeof turn);
+    if (std::all_of(turn.begin(), turn.end(), [](float v) { return v == 0.0f; })) {
+        turn[0] = turn[4] = turn[8] = 1.0f;
+        std::memcpy(shot.tail.data() + sizeof place, turn.data(), sizeof turn);
+    }
 }
 
 bool PatchShoot(std::vector<std::uint8_t>& block, const Shot& shot, std::int32_t local_index) {
@@ -288,6 +309,8 @@ Bodies FitBodies(const std::vector<Body>& bodies) {
 
 void IndexMap::Took(std::uint32_t key, std::int32_t owner_index, std::int32_t local_index) {
     if (owner_index >= 0 && local_index >= 0) {
+        // Our record is this owner's record from now on: an older one it was made for ended unsaid (row 2297).
+        std::erase_if(map_, [&](const auto& kv) { return kv.first.first == key && kv.second == local_index; });
         map_[{key, owner_index}] = local_index;
     }
 }
@@ -302,8 +325,30 @@ std::optional<std::int32_t> IndexMap::Local(std::uint32_t key, std::int32_t owne
     return it == map_.end() ? std::nullopt : std::optional<std::int32_t>(it->second);
 }
 
+std::optional<std::int32_t> IndexMap::Owner(std::uint32_t key, std::int32_t local_index) const {
+    for (auto it = map_.lower_bound({key, std::numeric_limits<std::int32_t>::min()}); it != map_.end() && it->first.first == key;
+         ++it) {
+        if (it->second == local_index) {
+            return it->first.second;
+        }
+    }
+    return std::nullopt;
+}
+
 void IndexMap::Slept(std::uint32_t key, std::int32_t owner_index) { map_.erase({key, owner_index}); }
 
 void IndexMap::Clear() { map_.clear(); }
+
+void IndexMap::Add(const IndexMap& other) {
+    for (const auto& [record, local] : other.map_) {
+        Took(record.first, record.second, local);
+    }
+}
+
+void IndexMap::Forget(std::uint32_t key, std::int32_t owner_index, std::int32_t local_index) {
+    std::erase_if(map_, [&](const auto& kv) {
+        return kv.first.first == key && (kv.first.second == owner_index || kv.second == local_index);
+    });
+}
 
 }  // namespace CoopBossShooter
